@@ -1,0 +1,163 @@
+name: Apply requested Dwains room layout
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply-dwains-room-layout.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Update exact room cards and visibility
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, copy, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          import websocket
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          if not token or u.scheme!="https" or not u.hostname or u.username or u.password or u.path or u.query or u.fragment:
+              sys.exit("Invalid credentials or URL")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(payload=None):
+              req=urllib.request.Request(base+"/api/dwain_addon/layout",data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json"})
+              with opener.open(req,timeout=35) as r:
+                  return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          counter=0
+          def ws(kind,**args):
+              global counter
+              counter+=1
+              w.send(json.dumps({"id":counter,"type":kind,**args},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==counter:
+                      if not d.get("success"):
+                          raise RuntimeError(kind+" rejected: "+str(d.get("error",{}).get("code","unknown")))
+                      return d.get("result")
+          snap=api()
+          assert not snap.get("pending"), "Pending layout transaction"
+          reg=snap["registry"]
+          conf=ws("dwains_dashboard/configuration/get")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          areas=conf["area_cards"]
+          settings=snap["configuration"]["entities"]
+          plans=[]
+          patch={}
+          def row(e,name=None):
+              return {"entity":e,**({"name":name} if name else {})}
+          def members(card):
+              return [v if isinstance(v,str) else v.get("entity") for v in card["entities"]]
+          def check_entity(e,area):
+              assert e in states and e in reg["entities"] and not reg["entities"][e]["disabled"] and reg["entities"][e]["area_id"]==area, "Entity mismatch: "+e
+          def hide(e,area):
+              check_entity(e,area)
+              patch[e]={"hidden_in_area":True}
+          def existing(area,filename,expected,newrows):
+              old=areas[area][filename]
+              assert old["type"]=="entities" and members(old)==expected, "Original card changed: "+area+"/"+filename
+              new=copy.deepcopy(old)
+              new["entities"]=newrows
+              for e in members(new): check_entity(e,area)
+              plans.append((area,filename,old,new))
+          def new_group(area,filename,rows,position):
+              assert filename not in areas.get(area,{}), "New card already exists: "+filename
+              for e in [x["entity"] for x in rows]: check_entity(e,area)
+              new={"type":"entities","entities":rows,"show_header_toggle":False,"state_color":True,"position":position,"col_span":"2","col_span_lg":"3","col_span_xl":"4","row_span":"1","row_span_lg":"1","row_span_xl":"1"}
+              plans.append((area,filename,None,new))
+          living=["fan.zhimi_v6_cdc5_air_purifier","sensor.zhimi_v6_cdc5_pm25_density","sensor.zhimi_v6_cdc5_relative_humidity","sensor.zhimi_v6_cdc5_indoor_temperature","sensor.zhimi_v6_cdc5_filter_life_level"]
+          lf="entities20230122224943.yaml"
+          lr=areas["geosil"][lf]["entities"]
+          existing("geosil",lf,living,[lr[0],row("fan.bestin_ventilation","환기"),row("sensor.geosil_aqi_2","AQI")]+lr[1:])
+          for e in ("fan.bestin_ventilation","sensor.geosil_aqi_2"): hide(e,"geosil")
+          leaks=["binary_sensor.nususenseo_singkeudae_water","binary_sensor.roceong_nususenseo_water"]
+          new_group("jubang","zz-dwain-leak-group.yaml",[row(leaks[0],"누수센서 싱크대"),row(leaks[1],"누수센서 로청")],"top")
+          for e in leaks: hide(e,"jubang")
+          motion="binary_sensor.jubang_jubangmosyeonsenseo_presence"
+          check_entity(motion,"jubang")
+          patch[motion]={"col_span":"2","col_span_lg":"3","col_span_xl":"4","row_span":"1","row_span_lg":"1","row_span_xl":"1"}
+          study=["switch.zigbee_switch_switch_3","sensor.zigbee_switch_power_3","switch.haneulibang_haneulibang_peulreogeu_socket"]
+          new_group("agibang","dd-dwain-study-group.yaml",[row(study[0],"공부스탠드"),row(study[1],"공부스탠드 전력"),row(study[2],"하늘이방 플러그")],"bottom")
+          for e in study: hide(e,"agibang")
+          sky=["fan.zhimi_m1_9401_air_purifier","sensor.zhimi_m1_9401_indoor_temperature","sensor.zhimi_m1_9401_relative_humidity","sensor.zhimi_m1_9401_pm25_density"]
+          sf="entities20251029105051.yaml"
+          sr=areas["agibang"][sf]["entities"]
+          existing("agibang",sf,sky,[sr[0],row("sensor.haneulibang_aqi","AQI")]+sr[1:])
+          hide("sensor.haneulibang_aqi","agibang")
+          motions=["binary_sensor.bogdomosyeonsenseo_presence","binary_sensor.hwajangsil_mosyeonsenseo_presence"]
+          new_group("bogdo","01-dwain-presence-group.yaml",[row(motions[0],"복도모션센서"),row(motions[1],"화장실 모션센서")],"top")
+          for e in motions: hide(e,"bogdo")
+          corridor="switch.bogdojeondeung_switch"
+          alias="light.bogdo_bogdojeondeung_switch"
+          check_entity(corridor,"bogdo")
+          if states[corridor]["state"] in ("unavailable","unknown"):
+              check_entity(alias,"bogdo")
+              assert states[alias]["state"] not in ("unavailable","unknown"), "Both corridor light entities unavailable"
+              corridor=alias
+          lights=[corridor,"light.hwajangsil_jeondeung_switch","light.hwajangsil_jeondeung_switch_2"]
+          new_group("bogdo","02-dwain-light-group.yaml",[row(lights[0],"복도전등"),row(lights[1],"화장실 전등 1"),row(lights[2],"화장실 전등 2")],"top")
+          for e in set(lights+[alias,"switch.bogdojeondeung_switch","event.st_mqtt_zcl_controls_button","event.st_mqtt_zcl_controls_button_2"]): hide(e,"bogdo")
+          print("Corridor group uses",corridor)
+          haedam=["fan.zhimi_mp4_8606_air_purifier_2","sensor.haedamibang_aqi","sensor.zhimi_mp4_8606_pm25_density_2","sensor.zhimi_mp4_8606_relative_humidity_2","sensor.zhimi_mp4_8606_temperature_2","sensor.zhimi_mp4_8606_filter_life_level_2"]
+          new_group("agibang_2","dd-dwain-purifier-group.yaml",[row(e,n) for e,n in zip(haedam,["해담이방 공기청정기","AQI","PM2.5","습도","온도","필터 수명"])],"bottom")
+          for e in haedam: hide(e,"agibang_2")
+          # Preserve existing global visibility, automations and every setting not listed.
+          req={"action":"preview","revision":snap["revision"],"patch":{"entities":patch}}
+          preview=api(req)
+          assert "error" not in preview
+          print("Preview accepted:",len(plans),"card updates and",len(patch),"entity layout settings")
+          def save(area,filename,card):
+              kwargs=dict(page="areas",area_id=area,filename=filename.removesuffix(".yaml"),card_data=json.dumps(card,ensure_ascii=False),position=card["position"],colSpan=card["col_span"],rowSpan=card["row_span"],colSpanLg=card["col_span_lg"],rowSpanLg=card["row_span_lg"],colSpanXl=card["col_span_xl"],rowSpanXl=card["row_span_xl"])
+              result=ws("dwains_dashboard/add_card",**kwargs)
+              assert result.get("card")==card, "Saved card differs: "+filename
+          attempted=[]
+          apply_started=False
+          try:
+              for area,filename,old,new in plans:
+                  attempted.append((area,filename,old,new))
+                  save(area,filename,new)
+                  print("Saved",area,filename)
+              observed=ws("dwains_dashboard/configuration/get")["area_cards"]
+              for area,filename,old,new in plans:
+                  assert observed[area][filename]==new, "Card reread mismatch: "+filename
+              apply_started=True
+              applied=api({**req,"action":"apply"})
+              assert "error" not in applied
+              saved=api()["configuration"]["entities"]
+              for e,values in patch.items():
+                  for k,v in values.items():
+                      assert saved[e][k]==v, "Entity setting reread mismatch: "+e+" "+k
+              print("Verified all seven custom card definitions and all requested entity layout fields.")
+          except Exception as exc:
+              print("Operation stopped:",type(exc).__name__,str(exc).replace(token,"[redacted]")[:250])
+              if not apply_started:
+                  for area,filename,old,new in reversed(attempted):
+                      try:
+                          if old is None:
+                              ws("dwains_dashboard/remove_card",page="areas",area_id=area,filename=filename.removesuffix(".yaml"))
+                          else:
+                              save(area,filename,old)
+                      except Exception:
+                          print("Manual rollback required:",area,filename)
+              else:
+                  print("Apply was attempted; inspect current configuration before retrying or rollback.")
+              sys.exit(1)
+          finally:
+              w.close()
+          print("Layout only. No device control or automation changes. Browser rendering not tested.")
+          PY
