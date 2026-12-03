@@ -1,0 +1,46 @@
+name: Read Dwains room layout
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-dwains-layout.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read selected room configuration only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, sys
+          from urllib.parse import urlsplit
+          base = os.environ["HA_URL"].strip().rstrip("/")
+          token = os.environ["HA_TOKEN"].strip()
+          u = urlsplit(base)
+          if not token or u.scheme != "https" or not u.hostname or u.username or u.password or u.path or u.query or u.fragment:
+              sys.exit("Invalid URL or credentials")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          req = urllib.request.Request(base + "/api/dwain_addon/layout", headers={"Authorization":"Bearer " + token, "Accept":"application/json"})
+          try:
+              with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as r:
+                  d = json.load(r)
+          except urllib.error.HTTPError as e:
+              sys.exit("Layout GET HTTP " + str(e.code))
+          except (OSError, ValueError) as e:
+              sys.exit("Layout GET failed: " + type(e).__name__)
+          reg = d["registry"]
+          conf = d["configuration"]
+          rooms = {k:v for k,v in reg["areas"].items() if any(s in v["name"] for s in ("거실","주방","하늘이","해담이","복도","안방"))}
+          print("ROOMS",json.dumps(rooms,ensure_ascii=False))
+          for eid, ent in reg["entities"].items():
+              if ent.get("area_id") in rooms and not ent.get("disabled"):
+                  if eid.split(".")[0] in ("light","switch","fan","sensor","binary_sensor","event","humidifier","climate","vacuum","button","automation"):
+                      print("ENTITY",json.dumps([eid,ent,conf.get("entities",{}).get(eid,{})],ensure_ascii=False))
+          print("PENDING", bool(d.get("pending_id")))
+          print("Read only; no HA configuration written.")
+          PY
