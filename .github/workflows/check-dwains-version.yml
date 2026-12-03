@@ -1,0 +1,40 @@
+name: Check installed Dwains version
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-dwains-version.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          w.send(json.dumps({"id":1,"type":"dwains_dashboard/configuration/get"}))
+          d=json.loads(w.recv())
+          assert d.get("success")
+          print("RUNNING_VERSION",d["result"].get("installed_version"))
+          w.send(json.dumps({"id":2,"type":"get_states"}))
+          d=json.loads(w.recv())
+          assert d.get("success")
+          for s in d["result"]:
+              a=s["attributes"]
+              if s["entity_id"].startswith("update.") and "dwain" in (s["entity_id"]+" "+str(a.get("title",""))+" "+str(a.get("friendly_name",""))).lower():
+                  print("UPDATE",json.dumps({"entity":s["entity_id"],"state":s["state"],"installed":a.get("installed_version"),"latest":a.get("latest_version")}))
+          w.close()
+          PY
