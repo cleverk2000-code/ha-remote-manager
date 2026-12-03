@@ -1,0 +1,83 @@
+name: Replace bathroom automation once
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/replace-bathroom-20261203.yml'
+permissions: {}
+concurrency:
+  group: ha-bathroom-replace
+  cancel-in-progress: false
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Replace and verify exact automation
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          base = os.environ["HA_URL"].strip().rstrip("/")
+          token = os.environ["HA_TOKEN"].strip()
+          u = urlsplit(base)
+          if not token or u.scheme != "https" or not u.hostname or u.username or u.password or u.path or u.query or u.fragment:
+              sys.exit("Invalid HA credentials or URL")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def api(path, payload=None):
+              data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
+              req = urllib.request.Request(base + path, data=data, headers={"Authorization":"Bearer " + token, "Content-Type":"application/json","Accept":"application/json"})
+              try:
+                  with opener.open(req, timeout=45) as r:
+                      print(req.get_method(), path, "HTTP", r.status)
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  print(req.get_method(), path, "HTTP", e.code)
+                  if e.code == 400:
+                      try:
+                          err = json.load(e)
+                          print("Validation message:", str(err.get("message",err.get("error",""))).replace(token,"[redacted]")[:1000])
+                      except Exception:
+                          pass
+                  sys.exit(1)
+              except (OSError, ValueError) as e:
+                  sys.exit("Request failed: " + type(e).__name__)
+          path = "/api/config/automation/config/1795960755275"
+          entity = "/api/states/automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          desired = json.loads("{\"alias\":\"화장실 재실·습도 통합 자동화-교체\",\"description\":\"07시~21시 재실 감지 시 스위치1,2 점등. 21시~익일 07시는 스위치2만 점등. 연속 미재실 10초 후 자동 점등 조명만 소등. 수동 점등은 자동 소등 제외. 습도 75% 이상에서 스위치2 소등 시 10초 후 재점등. 습도 점등은 스위치2만 15분 유지. 습도 반복 점등 방지 및 처리 중 재실 재감지 대응.\",\"triggers\":[{\"trigger\":\"state\",\"entity_id\":\"binary_sensor.hwajangsil_mosyeonsenseo_presence\",\"from\":\"off\",\"to\":\"on\",\"id\":\"motion\"},{\"trigger\":\"template\",\"value_template\":\"{{ is_state('light.hwajangsil_jeondeung_switch_2', 'off') and states('sensor.hwajangsil_mosyeonsenseo_humidity') | float(0) >= 75 }}\",\"id\":\"humidity\"}],\"conditions\":[{\"condition\":\"template\",\"value_template\":\"{{ trigger.id == 'motion' or (trigger.id == 'humidity' and this.attributes.current | int(0) == 0) }}\"}],\"actions\":[{\"variables\":{\"presence\":\"binary_sensor.hwajangsil_mosyeonsenseo_presence\",\"humidity\":\"sensor.hwajangsil_mosyeonsenseo_humidity\",\"switch1\":\"light.hwajangsil_jeondeung_switch\",\"switch2\":\"light.hwajangsil_jeondeung_switch_2\",\"owned1\":false,\"owned2\":false,\"humidity_used\":false,\"pending_since\":0,\"hold_until\":0,\"seen_motion\":0,\"running\":true}},{\"if\":[{\"condition\":\"trigger\",\"id\":\"motion\"}],\"then\":[{\"condition\":\"template\",\"value_template\":\"{{ is_state(presence, 'on') and trigger.to_state.last_changed == states[presence].last_changed }}\"}]},{\"repeat\":{\"while\":[{\"condition\":\"template\",\"value_template\":\"{{ running }}\"}],\"sequence\":[{\"variables\":{\"observed_presence\":\"{{ as_timestamp(states[presence].last_changed) }}\",\"observed_switch1\":\"{{ states(switch1) }}\",\"observed_switch2\":\"{{ states(switch2) }}\",\"observed_humidity\":\"{{ states(humidity) }}\"}},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ owned1 and is_state(switch1, 'off') }}\"}],\"then\":[{\"variables\":{\"owned1\":false}}]},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ owned2 and is_state(switch2, 'off') }}\"}],\"then\":[{\"variables\":{\"owned2\":false,\"hold_until\":0}}]},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ is_state(presence, 'on') and observed_presence != seen_motion }}\"}],\"then\":[{\"variables\":{\"seen_motion\":\"{{ observed_presence }}\",\"daytime\":\"{{ 7 <= now().hour < 21 }}\"}},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ is_state(switch1, 'off') or owned1 }}\"}],\"then\":[{\"variables\":{\"turn_on_targets\":\"{% set ns = namespace(items=[]) %}\\n{% if daytime and is_state(switch1, 'off') %}{% set ns.items = ns.items + [switch1] %}{% endif %}\\n{% if is_state(switch2, 'off') %}{% set ns.items = ns.items + [switch2] %}{% endif %}\\n{{ ns.items }}\"}},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ turn_on_targets | count > 0 }}\"}],\"then\":[{\"action\":\"light.turn_on\",\"continue_on_error\":true,\"target\":{\"entity_id\":\"{{ turn_on_targets }}\"}},{\"wait_template\":\"{{ expand(turn_on_targets) | selectattr('state', 'eq', 'on') | list | count == turn_on_targets | count }}\",\"timeout\":\"00:00:05\",\"continue_on_timeout\":true},{\"variables\":{\"owned1\":\"{{ owned1 or (switch1 in turn_on_targets and is_state(switch1, 'on')) }}\",\"owned2\":\"{{ owned2 or (switch2 in turn_on_targets and is_state(switch2, 'on')) }}\"}}]}]}]},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ hold_until | float(0) > 0 and as_timestamp(now()) >= hold_until | float(0) }}\"}],\"then\":[{\"variables\":{\"hold_until\":0}}]},{\"if\":[{\"condition\":\"state\",\"entity_id\":\"binary_sensor.hwajangsil_mosyeonsenseo_presence\",\"state\":\"off\",\"for\":\"00:00:10\"}],\"then\":[{\"variables\":{\"turn_off_targets\":\"{% set ns = namespace(items=[]) %}\\n{% if owned1 and is_state(switch1, 'on') %}{% set ns.items = ns.items + [switch1] %}{% endif %}\\n{% if owned2 and is_state(switch2, 'on') and hold_until | float(0) == 0 %}{% set ns.items = ns.items + [switch2] %}{% endif %}\\n{{ ns.items }}\"}},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ turn_off_targets | count > 0 }}\"},{\"condition\":\"state\",\"entity_id\":\"binary_sensor.hwajangsil_mosyeonsenseo_presence\",\"state\":\"off\",\"for\":\"00:00:10\"}],\"then\":[{\"action\":\"light.turn_off\",\"continue_on_error\":true,\"target\":{\"entity_id\":\"{{ turn_off_targets }}\"}},{\"wait_template\":\"{{ expand(turn_off_targets) | selectattr('state', 'eq', 'off') | list | count == turn_off_targets | count }}\",\"timeout\":\"00:00:05\",\"continue_on_timeout\":true},{\"variables\":{\"owned1\":\"{{ owned1 and not is_state(switch1, 'off') }}\",\"owned2\":\"{{ owned2 and not is_state(switch2, 'off') }}\"}}]}]},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ not humidity_used and is_state(switch2, 'off') and states(humidity) | float(0) >= 75 }}\"}],\"then\":[{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ pending_since | float(0) == 0 }}\"}],\"then\":[{\"variables\":{\"pending_since\":\"{{ as_timestamp(now()) }}\"}}]},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ as_timestamp(now()) - pending_since | float(0) >= 10 and is_state(switch2, 'off') and states(humidity) | float(0) >= 75 }}\"}],\"then\":[{\"variables\":{\"humidity_used\":true,\"pending_since\":0}},{\"action\":\"light.turn_on\",\"continue_on_error\":true,\"target\":{\"entity_id\":\"{{ switch2 }}\"}},{\"wait_template\":\"{{ is_state(switch2, 'on') }}\",\"timeout\":\"00:00:05\",\"continue_on_timeout\":true},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ is_state(switch2, 'on') }}\"}],\"then\":[{\"variables\":{\"owned2\":true,\"hold_until\":\"{{ as_timestamp(now()) + 900 }}\"}}]}]}],\"else\":[{\"variables\":{\"pending_since\":0}}]},{\"variables\":{\"running\":\"{{ owned1 or owned2 or pending_since | float(0) > 0 or (is_state(presence, 'on') and as_timestamp(states[presence].last_changed) != seen_motion) }}\"}},{\"if\":[{\"condition\":\"template\",\"value_template\":\"{{ running }}\"}],\"then\":[{\"wait_template\":\"{{ as_timestamp(states[presence].last_changed) != observed_presence or states(switch1) != observed_switch1 or states(switch2) != observed_switch2 or states(humidity) != observed_humidity }}\",\"timeout\":{\"seconds\":\"{% set t = as_timestamp(now()) %}\\n{% set ns = namespace(times=[t + 60]) %}\\n{% if pending_since | float(0) > 0 %}{% set ns.times = ns.times + [pending_since | float(0) + 10] %}{% endif %}\\n{% if hold_until | float(0) > 0 %}{% set ns.times = ns.times + [hold_until | float(0)] %}{% endif %}\\n{% if is_state(presence, 'off') and (owned1 or (owned2 and hold_until | float(0) == 0)) %}{% set ns.times = ns.times + [as_timestamp(states[presence].last_changed) + 10] %}{% endif %}\\n{{ [1, (ns.times | min) - t] | max }}\"},\"continue_on_timeout\":true}]}]}}],\"mode\":\"queued\",\"max\":20,\"max_exceeded\":\"warning\"}")
+          old = api(path)
+          if old.get("alias") != "화장실 재실·습도 통합 자동화" or str(old.get("id","1795960755275")) != "1795960755275":
+              sys.exit("Original alias or ID mismatch. No changes made.")
+          before = api(entity)
+          if str(before.get("attributes",{}).get("id")) != "1795960755275":
+              sys.exit("Runtime entity ID mismatch. No changes made.")
+          print("Original alias and ID verified. No backup retained, as requested.")
+          result = api(path, desired)
+          print("Save response:", result.get("result","unknown") if isinstance(result,dict) else "unexpected")
+          saved = api(path)
+          different = [k for k,v in desired.items() if saved.get(k) != v]
+          if different:
+              print("Config comparison mismatches:", ", ".join(different))
+              sys.exit("Saved configuration differs; inspect before retrying.")
+          print("Saved config matches all submitted fields.")
+          print("Saved alias:", saved["alias"])
+          for i in range(10):
+              after = api(entity)
+              if after.get("attributes",{}).get("friendly_name") == desired["alias"]:
+                  print("Runtime alias:", after["attributes"]["friendly_name"])
+                  print("Automation state:", after.get("state"))
+                  if after.get("state") != before.get("state"):
+                      sys.exit("Runtime enabled state changed; inspect manually.")
+                  print("Verified replacement and unchanged enabled state. No physical device test performed.")
+                  break
+              time.sleep(2)
+          else:
+              sys.exit("Config saved, but runtime name not verified.")
+          
+          PY
