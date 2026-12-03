@@ -1,0 +1,46 @@
+name: Read existing Dwains custom cards
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-dwains-cards.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Read selected existing custom cards
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          if not token or u.scheme!="https" or not u.hostname or u.username or u.password or u.path not in ("","/") or u.query or u.fragment:
+              sys.exit("Invalid credentials or URL")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket", timeout=30, redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          w.send(json.dumps({"id":1,"type":"dwains_dashboard/configuration/get"}))
+          d=json.loads(w.recv())
+          assert d.get("success")
+          conf=d["result"]
+          rooms=("geosil","jubang","agibang","bogdo","agibang_2")
+          for area in rooms:
+              print("CARDS",area,json.dumps(conf.get("area_cards",{}).get(area,{}),ensure_ascii=False))
+          w.send(json.dumps({"id":2,"type":"get_states"}))
+          d=json.loads(w.recv())
+          assert d.get("success")
+          for s in d["result"]:
+              eid=s["entity_id"]
+              if any(x in eid for x in ("bogdojeondeung","zigbee_switch_power_3","zigbee_switch_switch_3","haneulibang_haneulibang_peulreogeu","hwajangsil_jeondeung","st_mqtt_zcl_controls_button","zhimi_mp4_8606_air_purifier_2")):
+                  print("NAME",eid,s["attributes"].get("friendly_name"))
+          print("Read only. No configuration written.")
+          w.close()
+          PY
