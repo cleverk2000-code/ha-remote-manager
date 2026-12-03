@@ -1,0 +1,59 @@
+name: Update food processor window closing delay
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/update-food-window-20261203.yml']
+permissions: {}
+concurrency:
+  group: ha-food-window
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,copy,urllib.request,sys
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path,payload=None):
+              req=urllib.request.Request(base+path,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json"})
+              with opener.open(req,timeout=45) as r: return json.load(r)
+          path="/api/config/automation/config/1795184182435"
+          entity="/api/states/automation.setagsil_onseubdo_yeondong_cangmun_jadong_gaepye"
+          old=api(path)
+          runtime=api(entity)
+          assert old["id"]=="1795184182435" and old["alias"]=="음식물처리기 소비전력 연동 세탁실 창문 자동 개폐"
+          assert str(runtime["attributes"]["id"])==old["id"]
+          assert runtime["attributes"].get("current",0)==0, "Automation currently executing; no write"
+          new=copy.deepcopy(old)
+          close=[t for t in new["triggers"] if t.get("id")=="close"]
+          assert len(close)==1 and close[0]=={"trigger":"numeric_state","entity_id":"sensor.zigbee_switch_power_2","below":50,"for":"00:15:00","id":"close"}
+          close[0]["for"]="00:30:00"
+          assert "종료 판단 5분 및 추가 환기 10분 후 닫기" in new["description"]
+          new["description"]=new["description"].replace("종료 판단 5분 및 추가 환기 10분 후 닫기","소비전력 50W 미만 연속 30분 유지 후 창문 닫기(종료 후 환기 시간 확보, 중간에 50W 이상으로 회복하면 닫힘 대기 초기화)")
+          notifications=[a for a in new["actions"] if a.get("action")=="notify.send_message"]
+          assert len(notifications)==1
+          msg=notifications[0]["data"]["message"]
+          assert "음식물처리기 종료 감지 5분 및 추가 환기 10분 경과" in msg
+          notifications[0]["data"]["message"]=msg.replace("음식물처리기 종료 감지 5분 및 추가 환기 10분 경과","음식물처리기 소비전력 50W 미만 연속 30분 경과")
+          assert new["alias"]==old["alias"]
+          # Use the existing automation ID and leave all other behavior intact.
+          result=api(path,new)
+          saved=api(path)
+          assert all(saved.get(k)==v for k,v in new.items()), "Saved config differs"
+          after=api(entity)
+          assert after["state"]==runtime["state"] and after["attributes"]["friendly_name"]==old["alias"]
+          print("VERIFIED",json.dumps({"alias":saved["alias"],"close_trigger":close[0],"description":saved["description"],"enabled":after["state"],"open_trigger_unchanged":True,"notification_updated":True},ensure_ascii=False))
+          print("No physical device command issued; runtime trigger timing not tested.")
+          PY
