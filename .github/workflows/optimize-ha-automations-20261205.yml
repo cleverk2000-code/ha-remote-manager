@@ -1,0 +1,233 @@
+name: Optimize selected HA automations
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/optimize-ha-automations-20261205.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,os,copy,urllib.request,math,re
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None,method=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"},method=method)
+              with opener.open(req,timeout=35) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          ids={"away":"1794581479489","off":"1796222710017","mood":"1796210696365","hold":"bedroom_mood_hold_all_off_20261204","bath":"1795960755275","hall":"1795690977903","kitchen":"1795877479746","ion":"1740833488695","heat":"1794131877514","vent":"1794020223508"}
+          paths={k:"/api/config/automation/config/"+v for k,v in ids.items()}
+          state_list=api("/api/states")
+          states={s["entity_id"]:s for s in state_list}
+          ents={}
+          for k,v in ids.items():
+              m=[s for s in state_list if s["entity_id"].startswith("automation.") and str(s["attributes"].get("id"))==v]
+              assert len(m)==1 and m[0]["state"]=="on",k+" unavailable"
+              ents[k]=m[0]["entity_id"]
+          def idle():
+              ss={s["entity_id"]:s for s in api("/api/states")}
+              assert ss["input_boolean.away_processing"]["state"]=="off","Away processing active"
+              for k,e in ents.items():
+                  assert ss[e]["state"]=="on" and ss[e]["attributes"].get("current",0)==0,k+" running"
+          idle()
+          old={k:api(p) for k,p in paths.items()}
+          cfg=copy.deepcopy(old)
+          def cond(t): return {"condition":"template","value_template":t}
+          def home(): return {"condition":"state","entity_id":"input_boolean.away_active","state":"off"}
+          def act(action,entity,data=None):
+              a={"action":action,"target":{"entity_id":entity},"continue_on_error":True}
+              if data is not None: a["data"]=data
+              return a
+          def ifthen(t,a): return {"if":[cond(t)],"then":a}
+          def trig(i): return {"condition":"trigger","id":i}
+          def note(k,t): cfg[k]["description"]=cfg[k].get("description","")+" "+t
+          # 1: guard auto lighting while away, short-circuit event filtering.
+          a=cfg["away"]
+          assert a["mode"]=="queued" and "indicator" in a["conditions"][0]["value_template"]
+          c=a["conditions"][0]["value_template"]
+          needle="trigger.id == 'light_change' and trigger.event.data.entity_id is defined"
+          assert c.count(needle)==1
+          c=c.replace(needle,"trigger.id == 'light_change' and is_state('input_boolean.away_active','on') and not is_state('timer.away_reexit','active') and trigger.event.data.entity_id is defined")
+          c=c.replace("and 'indicator' not in (trigger.event.data.entity_id | lower) and is_state('input_boolean.away_active','on')","and 'indicator' not in (trigger.event.data.entity_id | lower)")
+          c=c.replace("and trigger.event.data.new_state.state == 'on' and not is_state('timer.away_reexit','active')","and trigger.event.data.new_state.state == 'on'")
+          a["conditions"][0]["value_template"]=c
+          note("away","외출 상태·타이머 조건을 조명 이벤트 검사보다 먼저 평가. 모션/습도 자동 점등은 해당 자동화에서 외출 중 차단.")
+          for k in ("hall","kitchen"):
+              assert cfg[k]["mode"]=="single"
+              cfg[k]["conditions"].insert(0,home())
+              cfg[k]["actions"].insert(0,home())
+              note(k,"집 외출 중 자동 점등 생략. 물리 조명 또는 외출 버튼으로 귀가 가능.")
+          # 6: hall wait exits on manual off; recheck occupancy before switching off.
+          h=cfg["hall"]
+          assert h["triggers"][0]["entity_id"]=="binary_sensor.bogdomosyeonsenseo_presence"
+          hallp="binary_sensor.bogdomosyeonsenseo_presence"
+          halls="switch.bogdojeondeung_switch"
+          assert h["actions"][1]["action"]=="switch.turn_on"
+          h["actions"]=[home(),h["actions"][1],{"repeat":{"sequence":[
+              {"wait_template":"{{ is_state('"+hallp+"','off') or not is_state('"+halls+"','on') or not is_state('input_boolean.away_active','off') }}"},
+              cond("{{ is_state('"+halls+"','on') and is_state('input_boolean.away_active','off') }}"),
+              {"wait_for_trigger":[{"trigger":"state","entity_id":hallp,"from":"off","id":"presence"},{"trigger":"state","entity_id":halls,"to":"off","id":"manual_off"},{"trigger":"state","entity_id":"input_boolean.away_active","to":"on","id":"away"}],"timeout":"00:00:10","continue_on_timeout":True},
+              cond("{{ is_state('"+halls+"','on') and is_state('input_boolean.away_active','off') }}")
+              ],"until":[cond("{{ not wait.completed and is_state('"+hallp+"','off') }}")]}},
+              {"condition":"state","entity_id":hallp,"state":"off","for":"00:00:10"},act("switch.turn_off",halls)]
+          note("hall","자동 점등 후 수동 OFF 또는 집 외출 시 대기 종료.")
+          # Kitchen also exits on away; keep existing 30s.
+          k=cfg["kitchen"]
+          w=next(x for x in k["actions"] if "wait_for_trigger" in x)
+          w["wait_for_trigger"].append({"trigger":"state","entity_id":"input_boolean.away_active","to":"on","id":"away"})
+          k["actions"].insert(-1,{"condition":"state","entity_id":"binary_sensor.jubang_jubangmosyeonsenseo_presence","state":"off","for":"00:00:30"})
+          # Bathroom: preserve vacancy cutoff even away, prevent auto relight during away.
+          b=cfg["bath"]
+          assert b["mode"]=="queued"
+          b["triggers"].append({"trigger":"state","entity_id":["light.hwajangsil_jeondeung_switch","light.hwajangsil_jeondeung_switch_2"],"to":"on","id":"vacant_light_on"})
+          bc=b["conditions"][0]["value_template"]
+          assert "trigger.id in ['motion', 'vacancy_15m']" in bc
+          vacant="(is_state('binary_sensor.hwajangsil_mosyeonsenseo_presence','off') and as_timestamp(now()) - as_timestamp(states['binary_sensor.hwajangsil_mosyeonsenseo_presence'].last_changed) >= 900)"
+          b["conditions"][0]["value_template"]="{{ trigger.id == 'vacancy_15m' or (is_state('input_boolean.away_active','off') and (trigger.id == 'motion' or (trigger.id == 'vacant_light_on' and "+vacant+") or (trigger.id == 'humidity' and this.attributes.current | int(0) == 0 and not "+vacant+"))) }}"
+          first=b["actions"][0]
+          assert first["if"]==[trig("vacancy_15m")]
+          first["if"]=[cond("{{ trigger.id in ['vacancy_15m','vacant_light_on'] }}")]
+          b["actions"].insert(1,home())
+          loop=next(x["repeat"]["sequence"] for x in b["actions"] if "repeat" in x)
+          loop.insert(1,home())
+          for x in loop:
+              for c2 in x.get("if",[]):
+                  v=c2.get("value_template","")
+                  if "observed_presence != seen_motion" in v or "not humidity_used and" in v:
+                      c2["value_template"]=v.replace("{{ ","{{ is_state('input_boolean.away_active','off') and ",1)
+              for y in x.get("then",[]):
+                  for c2 in y.get("if",[]):
+                      v=c2.get("value_template","")
+                      if "pending_since | float(0) >= 10" in v:
+                          c2["value_template"]=v.replace("{{ ","{{ is_state('input_boolean.away_active','off') and ",1)
+                  if "wait_template" in y and "observed_presence" in y["wait_template"]:
+                      y["wait_template"]=y["wait_template"].replace("{{ ","{{ not is_state('input_boolean.away_active','off') or ",1)
+          note("bath","외출 중 모션·습도 자동 점등 차단, 15분 미재실 소등은 유지. 귀가 상태에서 이미 15분 미재실이면 새로 점등된 전등도 소등.")
+          # 2 and 4: one source of mood-time truth in all-off; retain scheduler ID.
+          o=cfg["off"]; m=cfg["mood"]; hold=cfg["hold"]
+          assert o["mode"]=="single" and len(o["triggers"])==1 and not o["conditions"]
+          assert hold["actions"][0]["target"]["entity_id"]==ents["off"]
+          assert len(m["actions"])==3 and "master_bedroom_active" in m["actions"][1]["variables"]
+          ov=o["actions"][1]["variables"]; mv=m["actions"][1]["variables"]
+          assert all(ov[k.replace("_active","_protected")]==v for k,v in mv.items())
+          o["triggers"][0]["id"]="all_off"
+          ht=copy.deepcopy(hold["triggers"][0]); ht["id"]="bedroom_hold"; o["triggers"].append(ht)
+          event="mood_schedule_apply_request"
+          o["triggers"].append({"trigger":"event","event_type":event,"id":"mood_schedule"})
+          valid=["bedroom_on","bedroom_off","geosil_on","geosil_off","return_home"]
+          assert {t["id"] for t in m["triggers"]}==set(valid)
+          o["conditions"]=[cond("{{ (trigger.id == 'mood_schedule' and trigger.event.data.schedule_id in "+repr(valid)+") or (trigger.id == 'all_off' and this.attributes.current | int(0) == 0) or (trigger.id == 'bedroom_hold' and this.attributes.current | int(0) == 0 and trigger.from_state is not none and trigger.to_state is not none and trigger.from_state.state != trigger.to_state.state and trigger.to_state.attributes.get('event_type') == 'held') }}")]
+          def convert(x):
+              if isinstance(x,list): return [convert(v) for v in x]
+              if isinstance(x,dict):
+                  if x.get("condition")=="trigger": return cond("{{ schedule_id == "+repr(x["id"])+" }}")
+                  return {k:convert(v) for k,v in x.items()}
+              if isinstance(x,str):
+                  x=x.replace("trigger.id","schedule_id")
+                  for name in mv: x=x.replace(name,name.replace("_active","_protected"))
+              return x
+          branch=convert(m["actions"][2])
+          oa=o["actions"]
+          oa.insert(2,{"if":[cond("{{ trigger is defined and trigger.id | default('manual') == 'mood_schedule' }}")],"then":[{"variables":{"schedule_id":"{{ trigger.event.data.schedule_id }}"}},branch,{"stop":"무드등 예약 처리 종료"}]})
+          m["actions"]=[{"event":event,"event_data":{"schedule_id":"{{ trigger.id }}"}}]
+          m["mode"]="queued"; o["mode"]="queued"; o["max"]=8
+          note("mood","기존 예약 트리거 유지. 공통 시간표 및 실행 로직은 전체 소등 자동화에 단일화하여 내부 이벤트로 요청.")
+          note("off","안방무드등 버튼 held 직접 통합. 무드등 예약 점등·귀가 및 소등 보호가 동일한 변수 시간표를 사용.")
+          # 7: check after relay restoration; preserve six retry attempts and pacing.
+          par=next(x for x in oa if "parallel" in x)
+          seq=par["parallel"][1]["sequence"]
+          assert len(seq)==3 and "repeat" in seq[0]
+          first_retry,waitold,remaining_retry=seq
+          par["parallel"][1]["sequence"]=[first_retry]
+          pi=oa.index(par)
+          oa[pi+1:pi+1]=[{"wait_template":"{{ expand(all_lights) | rejectattr('state','eq','off') | list | count == 0 }}","timeout":"00:00:02","continue_on_timeout":True},remaining_retry]
+          last_mood=next(x for x in oa if x.get("repeat",{}).get("for_each")=="{{ unprotected_mood_lights }}")
+          last_mood["repeat"]["sequence"]=[ifthen("{{ not is_state(repeat.item,'off') }}",last_mood["repeat"]["sequence"])]
+          note("off","릴레이 복전 병렬 작업 종료 뒤 전체 상태 확인 및 잔여 조명 재시도. 이미 꺼진 무드등 최종 OFF 생략.")
+          # Heat/away: convert only pure fixed-interval polling loops to state waits, same max time.
+          def poll_replace(x,stats):
+              if isinstance(x,list): return [poll_replace(v,stats) for v in x]
+              if not isinstance(x,dict): return x
+              r=x.get("repeat")
+              if isinstance(r,dict) and set(r)=={"while","sequence"} and len(r["while"])==1 and len(r["sequence"])==1:
+                  check=r["while"][0].get("value_template","")
+                  d=r["sequence"][0].get("delay",{})
+                  match=re.fullmatch(r"\{\{\s*repeat.index <= ([234])\s+and\s+(.+?)\s*\}\}",check,re.S)
+                  if match and isinstance(d,dict) and set(d)=={"milliseconds"} and d["milliseconds"] in (200,500):
+                      stats[0]+=1
+                      n=int(match.group(1)); expr=match.group(2)
+                      return {"wait_template":"{{ not ("+expr+") }}","timeout":{"milliseconds":n*d["milliseconds"]},"continue_on_timeout":True}
+              return {k:poll_replace(v,stats) for k,v in x.items()}
+          for key in ("away","heat"):
+              stat=[0]; cfg[key]["actions"]=poll_replace(cfg[key]["actions"],stat)
+              print("POLL_REPLACED",key,stat[0])
+              note(key,"순수 반복 상태 확인 대기를 동일 최대 시간의 상태 기반 wait_template으로 변경. 실제 명령 재시도 횟수 유지.")
+          # 5: per-running-fan mode, state-confirm ion, home/return guard.
+          ion=cfg["ion"]
+          assert len(ion["triggers"])==2 and ion["alias"]=="공기청정기 이온"
+          pairs=[{"fan":"fan.zhimi_mb5_ada5_air_purifier","ion":"switch.zhimi_mb5_ada5_anion"},{"fan":"fan.zhimi_mp4_8606_air_purifier_2","ion":"switch.zhimi_mp4_8606_anion_2"}]
+          for pair in pairs:
+              assert pair["fan"] in states and pair["ion"] in states
+              modes=states[pair["fan"]]["attributes"].get("preset_modes",[])
+              print("PURIFIER_MODES",pair["fan"],modes)
+              assert "Auto" in modes and "Sleep" in modes,"Preset names unsupported; no changes"
+          ion["triggers"].append({"trigger":"state","entity_id":"input_boolean.away_active","from":"on","to":"off","id":"return_home"})
+          ion["conditions"]=[home()]
+          ion["actions"]=[{"variables":{"night":"{{ now().hour >= 21 or now().hour < 9 }}","pairs":pairs}},{"repeat":{"for_each":"{{ pairs }}","sequence":[{"variables":{"f":"{{ repeat.item.fan }}","s":"{{ repeat.item.ion }}","desired_ion":"{{ 'off' if night else 'on' }}","desired_mode":"{{ 'Sleep' if night else 'Auto' }}"}},{"if":[home(),cond("{{ is_state(f,'on') }}")],"then":[ifthen("{{ not is_state(s,desired_ion) }}",[act("{{ 'switch.turn_off' if night else 'switch.turn_on' }}","{{ s }}"),{"wait_template":"{{ is_state(s,desired_ion) or not is_state('input_boolean.away_active','off') }}","timeout":"00:00:10","continue_on_timeout":True}]),{"if":[home(),cond("{{ is_state(f,'on') and state_attr(f,'preset_mode') != desired_mode }}")],"then":[act("fan.set_preset_mode","{{ f }}",{"preset_mode":"{{ desired_mode }}"})]}]}]}}]
+          note("ion","외출 중 생략. 현재 켜진 청정기만 이온·운전 모드 변경, 귀가 시 현재 시간 적용. 이미 목표 상태면 명령 생략. 이온 상태 확인 최대 10초.")
+          # 8: separate start/end triggers plus boot reconciliation; verify weak speed capability.
+          v=cfg["vent"]
+          assert v["triggers"][0]["at"]==["04:00:00","09:00:00","13:00:00","17:00:00","23:00:00"]
+          fan="fan.bestin_ventilation"; fa=states[fan]["attributes"]
+          step=fa.get("percentage_step")
+          print("VENT_CAPABILITY",json.dumps({k:fa.get(k) for k in ("percentage_step","percentage","preset_modes","supported_features")}))
+          assert isinstance(step,(int,float)) and 0<step<=100 and int(fa.get("supported_features",0))&1,"Vent speed not verified"
+          weak=max(1,math.floor(step))
+          starts=v["triggers"][0]["at"]; ends=[x[:2]+":30:00" for x in starts]
+          v["triggers"]=[{"trigger":"time","at":starts,"id":"start"},{"trigger":"time","at":ends,"id":"end"},{"trigger":"homeassistant","event":"start","id":"boot"}]
+          v["conditions"]=[]
+          slot="{{ now().hour in [4,9,13,17,23] and now().minute < 30 }}"
+          v["actions"]=[{"if":[trig("boot")],"then":[{"delay":"00:00:15"}]},{"variables":{"in_slot":slot}},{"choose":[{"conditions":[home(),cond("{{ trigger.id in ['start','boot'] and in_slot }}")],"sequence":[ifthen("{{ not is_state('"+fan+"','on') }}",[act("fan.turn_on",fan),{"wait_template":"{{ is_state('"+fan+"','on') }}","timeout":"00:00:05","continue_on_timeout":True}]),{"if":[home(),cond("{{ is_state('"+fan+"','on') and state_attr('"+fan+"','percentage') != "+str(weak)+" }}")],"then":[act("fan.set_percentage",fan,{"percentage":weak})]}]},{"conditions":[cond("{{ trigger.id == 'end' or (trigger.id == 'boot' and not in_slot) or is_state('input_boolean.away_active','on') }}")],"sequence":[ifthen("{{ is_state('"+fan+"','on') }}",[act("fan.turn_off",fan)])]}]}]
+          v["description"]="04·09·13·17·23시 약모드("+str(weak)+"%) 시작, 30분 종료 별도 시간 트리거. HA 시작 15초 후 현재 예약 시간 및 외출 상태에 따라 복구(예약 외 시간에는 종료). 외출 중 점등/환기 시작 생략."
+          # Test representative shared time expressions via real template engine.
+          for name,expr in ov.items():
+              test="{% set current_hour=21 %}{% set current_weekday=5 %}"+expr
+              result=api("/api/template",{"template":test}).strip().lower()
+              assert result in ("true","false"),(name,result)
+          order=["away","bath","hall","kitchen","off","mood","ion","heat","vent"]
+          idle()
+          changed=[]
+          try:
+              for key in order:
+                  api(paths[key],cfg[key])
+                  changed.append(key)
+                  saved=api(paths[key])
+                  assert all(saved.get(k)==v for k,v in cfg[key].items()),key+" save mismatch"
+                  assert api("/api/states/"+ents[key])["state"]=="on",key+" not active"
+                  print("VERIFIED_CONFIG",key,ents[key])
+          except Exception:
+              for key in reversed(changed):
+                  api(paths[key],old[key])
+              raise
+          # Only remove the redundant long-press forwarding automation (approved item 2).
+          api(paths["hold"],method="DELETE")
+          final=api("/api/states")
+          assert not any(str(s["attributes"].get("id"))==ids["hold"] for s in final if s["entity_id"].startswith("automation."))
+          print("VERIFIED_FINAL",sum(s["entity_id"].startswith("automation.") for s in final),"automations; hold removed; no new helpers or automations; no physical device operation")
+          PY
