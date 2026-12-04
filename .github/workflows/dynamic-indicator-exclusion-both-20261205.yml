@@ -1,0 +1,106 @@
+name: Exclude all indicator lights from all-off and away
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dynamic-indicator-exclusion-both-20261205.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,os,copy,urllib.request,ast
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=35) as r:
+                  print(req.get_method(),p,r.status)
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else json.loads(raw)
+          away="automation.oecul_gwiga_tonghab_jadonghwa_jeonce_jomyeong_nanbang"
+          alloff="automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe"
+          paths=["/api/config/automation/config/1794581479489","/api/config/automation/config/1796222710017"]
+          def idle():
+              for e,i in [(away,"1794581479489"),(alloff,"1796222710017")]:
+                  s=api("/api/states/"+e)
+                  assert str(s["attributes"]["id"])==i and s["state"]=="on" and s["attributes"].get("current",0)==0,"Automation busy or target mismatch"
+              assert api("/api/states/input_boolean.away_processing")["state"]=="off","Away processing active"
+          idle()
+          originals=[api(p) for p in paths]
+          a,b=copy.deepcopy(originals)
+          assert a["alias"]=="외출·귀가 통합 자동화 (난방·팬 영구 저장)"
+          assert b["alias"]=="전체 소등 (무드등 시간표 연동·인디케이터 제외)"
+          t=[x for x in a["triggers"] if x.get("id")=="light_change"]
+          assert len(t)==1 and t[0]["event_type"]=="state_changed"
+          fixed=["light.dmaker_p11_b075_indicator_light","light.zhimi_v3_c92d_indicator_light"]
+          c=a["conditions"][0]["value_template"]
+          needle="trigger.event.data.entity_id not in "+repr(fixed)
+          guard="'indicator' not in (trigger.event.data.entity_id | lower)"
+          assert c.count(needle)==1 or guard in c
+          a["conditions"][0]["value_template"]=c.replace(needle,guard)
+          acts=a["actions"]
+          monitor=[x["variables"] for x in acts if "monitored_lights" in x.get("variables",{})]
+          off=[x for x in acts if any("run_off | bool(false)" in c.get("value_template","") for c in x.get("if",[]))]
+          assert len(monitor)==len(off)==1
+          ov=[x["variables"] for x in off[0]["then"] if "all_lights" in x.get("variables",{})]
+          assert len(ov)==1
+          include="{{ states.light | map(attribute='entity_id') | reject('search', 'indicator', ignorecase=True) | list }}"
+          exclude="{{ states.light | map(attribute='entity_id') | select('search', 'indicator', ignorecase=True) | list }}"
+          assert monitor[0]["monitored_lights"]==ov[0]["all_lights"] and "states.light" in monitor[0]["monitored_lights"]
+          assert all(e in monitor[0]["monitored_lights"] for e in fixed) or monitor[0]["monitored_lights"]==include
+          monitor[0]["monitored_lights"]=include
+          ov[0]["all_lights"]=include
+          a["description"]=a["description"].replace("공청기 인디케이터 2개 제외","indicator 포함 조명 제외")
+          if "개별 인디케이터 ID 고정 지정 없음." not in a["description"]:
+              a["description"]+=" 외출 소등 및 재점등 감시 모두 엔티티 ID에 indicator가 포함된 조명 자동 제외. 개별 인디케이터 ID 고정 지정 없음."
+          ba=b["actions"]
+          assert ba[0]["variables"]["excluded_indicators"]==fixed or ba[0]["variables"]["excluded_indicators"]==exclude
+          assert ba[3]["variables"]["excluded_lights"]=="{{ excluded_indicators + protected_mood_lights }}"
+          assert "excluded_lights" in ba[4]["variables"]["all_lights"]
+          assert "master_bedroom_protected" in ba[1]["variables"]
+          ba[0]["variables"]["excluded_indicators"]=exclude
+          # Also filter final extra mood-off list to preserve exclusion even after future edits.
+          old_unprotected=ba[3]["variables"]["unprotected_mood_lights"]
+          assert "protected_mood_lights" in old_unprotected
+          ba[3]["variables"]["unprotected_mood_lights"]="{{ mood_lights | reject('in', protected_mood_lights) | reject('search', 'indicator', ignorecase=True) | list }}"
+          b["description"]=b["description"].replace("인디케이터 2개는 항상 제외.","엔티티 ID에 indicator가 포함된 모든 조명은 항상 제외.")
+          assert all(e not in json.dumps(x,ensure_ascii=False) for x in (a,b) for e in fixed)
+          states=api("/api/states")
+          lights={s["entity_id"] for s in states if s["entity_id"].startswith("light.")}
+          excluded=ast.literal_eval(api("/api/template",{"template":exclude}))
+          included=ast.literal_eval(api("/api/template",{"template":include}))
+          assert set(excluded)=={e for e in lights if "indicator" in e.lower()}
+          assert set(included)==lights-set(excluded) and "light.mein_cimsil_anbangmudeudeung" in included
+          print("EXCLUDED",len(excluded),json.dumps(sorted(excluded)))
+          print("INCLUDED",len(included),json.dumps(sorted(included)))
+          idle()
+          changed=[]
+          try:
+              for i,new in enumerate([a,b]):
+                  api(paths[i],new)
+                  changed.append(i)
+                  saved=api(paths[i])
+                  assert all(saved.get(k)==v for k,v in new.items()),"Saved configuration mismatch"
+              for e in (away,alloff):
+                  assert api("/api/states/"+e)["state"]=="on"
+          except Exception:
+              for i in reversed(changed):
+                  api(paths[i],originals[i])
+              raise
+          print("VERIFIED both automations active; indicator substring excluded in all-off, away off and dynamic light monitoring; existing mood schedules and other actions preserved; no device operation")
+          PY
