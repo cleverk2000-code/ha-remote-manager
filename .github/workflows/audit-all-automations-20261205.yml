@@ -1,0 +1,55 @@
+name: Audit live HA automations read only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-all-automations-20261205.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,os,re,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              req=urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})
+              with opener.open(req,timeout=35) as r: return json.load(r)
+          states=get("/api/states")
+          known={s["entity_id"]:s for s in states}
+          autos=[s for s in states if s["entity_id"].startswith("automation.")]
+          print("AUTO_COUNT",len(autos))
+          for s in autos:
+              a=s["attributes"]
+              print("AUTO",json.dumps({"entity":s["entity_id"],"state":s["state"],"name":a.get("friendly_name"),"id":a.get("id"),"last_triggered":a.get("last_triggered"),"current":a.get("current"),"mode":a.get("mode")},ensure_ascii=False))
+              if not a.get("id"):
+                  print("NO_CONFIG_ID",s["entity_id"]); continue
+              try: cfg=get("/api/config/automation/config/"+str(a["id"]))
+              except urllib.error.HTTPError as e:
+                  print("CONFIG_ERROR",s["entity_id"],e.code); continue
+              def redact(o):
+                  if isinstance(o,dict):
+                      return {k:("[redacted]" if re.search(r"password|token|secret|api_key|webhook_id",k,re.I) else redact(v)) for k,v in o.items()}
+                  if isinstance(o,list): return [redact(v) for v in o]
+                  if isinstance(o,str):
+                      return re.sub(r"https?://[^\s'\x22]+","[url redacted]",o).replace(token,"[redacted]")
+                  return o
+              cfg=redact(cfg)
+              print("CFG",s["entity_id"],json.dumps(cfg,ensure_ascii=False,separators=(",",":")))
+              refs=set(re.findall(r"\b(?:light|switch|fan|climate|sensor|binary_sensor|input_boolean|input_text|timer|automation|script|cover|event|media_player|notify|sun|input_number|select|number|button|person|device_tracker)\.[a-z0-9_]+\b",json.dumps(cfg,ensure_ascii=False)))
+              missing=sorted(e for e in refs if e not in known and e.split(".")[1] not in ("turn_on","turn_off","toggle","trigger","set_value","set_temperature","set_hvac_mode","set_percentage","start","cancel","finish","send_message","open_cover","close_cover","stop_cover","set_cover_position","press","select_option","set_option","play_media","volume_set","reload"))
+              unavail=sorted(e for e in refs if e in known and known[e]["state"] in ("unknown","unavailable"))
+              if missing or unavail: print("REF_CHECK",s["entity_id"],json.dumps({"missing_candidates":missing,"unavailable_or_unknown":unavail},ensure_ascii=False))
+          print("READ_ONLY_COMPLETE")
+          PY
