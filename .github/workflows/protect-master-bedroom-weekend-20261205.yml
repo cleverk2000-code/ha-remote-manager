@@ -1,0 +1,71 @@
+name: Protect master bedroom mood light during weekend all-off
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/protect-master-bedroom-weekend-20261205.yml']
+permissions: {}
+concurrency:
+  group: ha-mood-schedule
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,os,copy,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=35) as r:
+                  print(req.get_method(),p,r.status)
+                  return json.load(r)
+          target="light.mein_cimsil_anbangmudeudeung"
+          entity="automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe"
+          before=api("/api/states/"+entity)
+          assert str(before["attributes"]["id"])=="1796222710017" and before["state"]=="on"
+          assert api("/api/states/"+target)["attributes"]["friendly_name"]=="안방무드등"
+          schedule=api("/api/config/automation/config/1796210696365")
+          expr="{{ (current_hour >= 21 and current_weekday in [4, 5]) or (current_hour < 8 and current_weekday in [5, 6]) }}"
+          assert schedule["actions"][1]["variables"]["master_bedroom_active"]==expr
+          assert target in json.dumps(schedule["actions"],ensure_ascii=False)
+          path="/api/config/automation/config/1796222710017"
+          old=api(path)
+          assert old["alias"]=="전체 소등 (무드등 시간표 연동·인디케이터 제외)"
+          desired=copy.deepcopy(old)
+          a=desired["actions"]
+          assert a[0]["variables"]["mood_lights"]==["light.haneulibang_haneulibang_mudeudeung","light.yeelink_bslamp1_7225_light","light.geosil_geosilmudeudeung"]
+          assert set(a[1]["variables"])=={"haedam_protected","haneul_protected","geosil_protected"}
+          assert a[3]["variables"]["excluded_lights"]=="{{ excluded_indicators + protected_mood_lights }}"
+          assert "protected_mood_lights" in a[3]["variables"]["unprotected_mood_lights"]
+          assert "excluded_lights" in a[4]["variables"]["all_lights"]
+          a[0]["variables"]["mood_lights"].append(target)
+          a[1]["variables"]["master_bedroom_protected"]=expr
+          t=a[2]["variables"]["protected_mood_lights"]
+          assert t.count("{{ ns.ids }}")==1 and t.rstrip().endswith("{{ ns.ids }}")
+          a[2]["variables"]["protected_mood_lights"]=t.replace("{{ ns.ids }}","{% if master_bedroom_protected %}\n  {% set ns.ids = ns.ids + ['"+target+"'] %}\n{% endif %} {{ ns.ids }}")
+          desired["description"]=old["description"]+" 안방무드등 금·토요일 21시~다음 날 08시 보호, 나머지 시간 소등. 자동 점등 시간표와 동일."
+          api(path,desired)
+          saved=api(path)
+          assert all(saved.get(k)==v for k,v in desired.items()),"Saved config mismatch"
+          assert api("/api/states/"+entity)["state"]==before["state"]
+          assert api("/api/config/automation/config/1796210696365")==schedule
+          # Verify time-window and template rendering with the HA template endpoint, without operating devices.
+          test="{% set ns = namespace(rows=[]) %}{% for d in range(7) %}{% for h in [0,7,8,20,21,23] %}{% set current_weekday=d %}{% set current_hour=h %}{% set protected = "+expr[3:-3].strip()+" %}{% if protected %}{% set ns.rows=ns.rows+[[d,h]] %}{% endif %}{% endfor %}{% endfor %}{{ ns.rows }}"
+          req=urllib.request.Request(base+"/api/template",data=json.dumps({"template":test}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+          with opener.open(req,timeout=35) as r:
+              rows=json.loads(r.read().decode())
+          assert rows==[[4,21],[4,23],[5,0],[5,7],[5,21],[5,23],[6,0],[6,7]],rows
+          print("VERIFIED",target,"Friday/Saturday 21:00 to next day 08:00 protected; outside hours included in all-off and final mood-off; HA template verified; original alias and enabled state unchanged; no device operation")
+          PY
