@@ -1,0 +1,102 @@
+name: Tidy live HA automation descriptions only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/tidy-automation-descriptions-20261205.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  tidy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,os,copy,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=35) as r:
+                  return json.load(r)
+          descriptions={
+              "1693061814461":"월·수·금 05:00 HA 호스트 재부팅.",
+              "1707920423058":"거실 습도 45% 미만 1분 지속 시 강풍 및 가습기 추가 가동. 49% 초과 시 정습 모드.",
+              "1735398514331":"거실 가습기 일출 2시간 전 켜기, 22:00 끄기.",
+              "1740833488695":"09~21시 Auto·이온 ON, 21~09시 Sleep·이온 OFF. 켜진 공기청정기 2대만 제어. 외출 중 생략, 귀가 시 시간대 모드 적용.",
+              "1751523668298":"매시 30분 트리거. 현재 실행 동작 없음.",
+              "1763382171308":"거실·안방 가습기 물 보충 감지 후 60초 대기. 수위 재확인 후 가습기 켜기 및 운전 모드 설정.",
+              "1765113909109":"거실 가습기 건조 종료 시 본체가 꺼져 있으면 100ms 간격으로 켰다 꺼서 추가 건조. 다음 점등까지 대기.",
+              "1794020223508":"04·09·13·17·23시 약풍(33%) 30분 운전. 외출 중 중지. HA 재시작 15초 후 예약 시간에 맞춰 복구, 예약 외 시간에는 정지.",
+              "1794131877514":"일출 1시간 전 거실 24℃, 09시 침실 OFF. 21시 거실 OFF·침실 2/3번 24℃, 4번 방은 일~목만 24℃. 외출 중 난방 시작 생략. 귀가 시 현재 시간표 반환 및 상태 확인·알림.",
+              "1794228171683":"21~24시 해담이방 베스틴 전등 2개 자동 소등. 0.5초 간격 제어.",
+              "1794230947479":"21시 해담이방 야간 소등 자동화 활성화 및 실행, 자정 비활성화.",
+              "1794581479489":"외출: 인디케이터 제외 전체 조명·난방·공기청정기·환기 OFF, 장판 플러그 및 전체소등 릴레이 복전. 귀가: 난방 시간표·공기청정기 이전 상태·환기 예약 복구. 조명 1초 점등 확인 후 외출 10분 미만 또는 처리 중이면 10분 재외출 타이머, 이후 자동 귀가. indicator ID 자동 제외. 상태 확인·실패 알림 및 스냅샷 유지.",
+              "1795184182435":"음식물처리기 100W 이상 30초 유지 시 세탁실 창문 열기, 50W 미만 30분 유지 시 닫기. 45초 상태 확인 및 결과 알림.",
+              "1795690977903":"복도 재실·1000lx 미만·전등 OFF 시 자동 점등. 10초 연속 미재실 후 소등. 수동 점등 보호, 수동 소등 또는 외출 시 대기 종료.",
+              "1795875310765":"주방 무선 스위치 버튼 1·2·4 개별 조명 토글, 버튼 3 거실·주방 조명 전체 토글. 짧게 누르기만 처리.",
+              "1795877479746":"주방 재실·3lx 이하·조명 OFF 시 주방조명2 점등. 30초 연속 미재실 후 소등. 수동 점등 보호, 수동 소등 또는 외출 시 대기 종료.",
+              "1795960755275":"07~21시 재실 시 전등 1·2, 야간 전등 2 점등. 10초 미재실 후 자동 점등 조명 소등. 습도 75% 이상이면 전등 2 소등 10초 후 재점등·15분 유지(반복 방지). 15분 연속 미재실 시 수동 포함 전체 소등. 외출 중 자동 점등 차단.",
+              "1796210696365":"21시·08시·일몰·23시 및 귀가 시 무드등 예약 요청. 실제 점소등 조건과 보호 시간표는 전체 소등 자동화에서 공통 관리.",
+              "1796222710017":"일괄소등 버튼 및 안방무드등 길게 누르기: indicator 및 보호 시간대 무드등 제외 후 전체 소등·릴레이 복전·재시도·결과 알림. 공통 무드등 시간표: 해담 매일 21~08시, 하늘 일~목 21~익일 08시, 안방 금·토 21~익일 08시, 거실 일몰~23시. 예약 점소등·귀가 점등도 처리(외출 중 점등 생략)."
+          }
+          def snapshot():
+              return {str(s["attributes"].get("id")):s for s in api("/api/states") if s["entity_id"].startswith("automation.")}
+          states=snapshot()
+          assert set(states)==set(descriptions),"Automation inventory changed; no modifications"
+          assert api("/api/states/input_boolean.away_processing")["state"]=="off","Away processing active; no modifications"
+          originals={}
+          for aid,s in states.items():
+              assert s["attributes"].get("current",0)==0,"Running automation: "+s["entity_id"]
+              originals[aid]=api("/api/config/automation/config/"+aid)
+          # Avoid overwriting changed behavior based on old descriptions.
+          assert "master_bedroom_protected" in json.dumps(originals["1796222710017"],ensure_ascii=False)
+          assert "mood_schedule_apply_request" in json.dumps(originals["1796210696365"],ensure_ascii=False)
+          assert "state_changed" in json.dumps(originals["1794581479489"],ensure_ascii=False)
+          assert "75" in json.dumps(originals["1795960755275"],ensure_ascii=False)
+          assert "00:00:10" in json.dumps(originals["1795690977903"],ensure_ascii=False)
+          assert "00:00:30" in json.dumps(originals["1795877479746"],ensure_ascii=False)
+          changed=[]
+          try:
+              for aid,desc in descriptions.items():
+                  p="/api/config/automation/config/"+aid
+                  live=api(p)
+                  assert live==originals[aid],"Concurrent edit: "+aid
+                  s=api("/api/states/"+states[aid]["entity_id"])
+                  assert s["attributes"].get("current",0)==0 and s["state"]==states[aid]["state"],"Running or state changed: "+aid
+                  if live.get("description","")==desc: continue
+                  new=copy.deepcopy(live)
+                  new["description"]=desc
+                  api(p,new)
+                  changed.append(aid)
+                  saved=api(p)
+                  assert saved==new,"Description save mismatch: "+aid
+                  after=api("/api/states/"+states[aid]["entity_id"])
+                  assert after["state"]==s["state"],"Enabled state changed: "+aid
+                  print("VERIFIED_DESCRIPTION",aid,new["alias"],desc)
+              final=snapshot()
+              assert set(final)==set(states)
+              for aid in originals:
+                  p="/api/config/automation/config/"+aid
+                  a=api(p); b=copy.deepcopy(originals[aid])
+                  assert a.pop("description","")==descriptions[aid]
+                  b.pop("description",None)
+                  assert a==b,"Non-description changed: "+aid
+                  assert final[aid]["state"]==states[aid]["state"]
+          except Exception:
+              for aid in reversed(changed):
+                  api("/api/config/automation/config/"+aid,originals[aid])
+              raise
+          print("VERIFIED_FINAL",len(changed),"descriptions changed;",len(states),"automations checked; every non-description field and enabled state unchanged; no device operation")
+          PY
