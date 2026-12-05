@@ -1,0 +1,141 @@
+name: Apply corridor light-only away mode
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/corridor-light-only-away-20261205.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,copy,urllib.request,time
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=30) as r:
+                  raw=r.read().decode()
+                  try: return json.loads(raw)
+                  except ValueError: return raw
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(t,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":t,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      if not d.get("success"): raise RuntimeError(t+" rejected: "+str(d.get("error",{}).get("code")))
+                      return d["result"]
+          ids={"away":"1794581479489","off":"1796222710017"}
+          paths={k:"/api/config/automation/config/"+v for k,v in ids.items()}
+          helper="input_boolean.away_light_only"
+          full="input_boolean.away_active"
+          processing="input_boolean.away_processing"
+          button="event.st_mqtt_zcl_controls_button_2"
+          def states(): return {s["entity_id"]:s for s in api("/api/states")}
+          ss=states()
+          ents={k:next(e for e,s in ss.items() if e.startswith("automation.") and str(s["attributes"].get("id"))==aid) for k,aid in ids.items()}
+          def idle():
+              s=states()
+              assert s[processing]["state"]=="off","Full away processing active"
+              for e in ents.values():
+                  assert s[e]["state"]=="on" and s[e]["attributes"].get("current",0)==0,"Automation busy or disabled"
+              return s
+          idle()
+          old={k:api(p) for k,p in paths.items()}
+          cfg=copy.deepcopy(old); a=cfg["away"]; o=cfg["off"]
+          assert helper not in json.dumps(old),"Already patched; stop"
+          assert any(t.get("id")=="all_off" and t.get("entity_id")==button for t in o["triggers"])
+          assert {t.get("id") for t in o["triggers"]}=={"all_off","bedroom_hold","mood_schedule"}
+          assert a["mode"]=="queued" and any(t.get("id")=="light_change" and t.get("event_type")=="state_changed" for t in a["triggers"])
+          def cond(v): return {"condition":"template","value_template":"{{ "+v+" }}"}
+          def st(e,s): return {"condition":"state","entity_id":e,"state":s}
+          def action(s,e): return {"action":s,"target":{"entity_id":e}}
+          def expr(s):
+              assert s.strip().startswith("{{") and s.strip().endswith("}}")
+              return s.strip()[2:-2].strip()
+          # Only direct corridor-button triggers set the separate helper, after the existing off sequence.
+          # Existing mood scheduling and other all-off buttons are untouched.
+          o["actions"].append({"alias":"복도 버튼 조명 전용 외출 표시","if":[cond("trigger is defined and trigger.id | default('manual') == 'all_off' and trigger.entity_id | default('') == '"+button+"'"),st(full,"off"),st(processing,"off")],"then":[action("input_boolean.turn_on",helper)]})
+          o["description"]+=" 복도 일괄소등 버튼만 소등 처리 후 조명 전용 외출 표시 활성화. 다른 버튼과 예약은 표시 변경 없음."
+          # One existing state_changed listener; no new automation, no timer, no snapshot.
+          light_event="trigger.id == 'light_change' and trigger.event.data.entity_id is defined and trigger.event.data.entity_id is string and trigger.event.data.entity_id.startswith('light.') and 'indicator' not in (trigger.event.data.entity_id | lower) and trigger.event.data.old_state is defined and trigger.event.data.old_state is not none and trigger.event.data.new_state is defined and trigger.event.data.new_state is not none and trigger.event.data.old_state.state == 'off' and trigger.event.data.new_state.state == 'on' and as_timestamp(trigger.event.data.new_state.last_changed,0) >= as_timestamp(states['"+helper+"'].last_changed,0)"
+          light_only="is_state('"+helper+"','on') and is_state('"+full+"','off') and is_state('"+processing+"','off')"
+          manual="trigger.id in ['switch_toggle','manual_home']"
+          assert len(a["conditions"])==1 and "value_template" in a["conditions"][0]
+          a["conditions"][0]=cond("("+expr(a["conditions"][0]["value_template"])+") or (("+light_only+") and (("+manual+") or ("+light_event+")))")
+          confirm="is_state(trigger.event.data.entity_id,'on') and as_timestamp(states[trigger.event.data.entity_id].last_changed,0) == as_timestamp(trigger.event.data.new_state.last_changed,-1) and ("+light_only+") and as_timestamp(trigger.event.data.new_state.last_changed,0) >= as_timestamp(states['"+helper+"'].last_changed,0)"
+          a["actions"].insert(0,{"alias":"조명 전용 외출 귀가 — 표시만 해제","if":[cond("("+light_only+") and (("+manual+") or ("+light_event+"))")],"then":[{"if":[cond("trigger.id == 'light_change'")],"then":[{"delay":{"milliseconds":"{{ [0, ((as_timestamp(trigger.event.data.new_state.last_changed,0) + 1 - as_timestamp(now())) * 1000) | round(0,'ceil') | int] | max }}"}},cond(confirm)]},action("input_boolean.turn_off",helper),{"stop":"조명 전용 귀가 완료; 난방·공기청정기·환기 제어 없음"}]})
+          # On explicit full-away conversion, clear light-only only AFTER the original full-away activation succeeded.
+          choices=[x["choose"] for x in a["actions"] if "choose" in x and any("initial_away" in json.dumps(c) and "snapshot_source_ok" in json.dumps(c) for c in x["choose"])]
+          assert len(choices)==1
+          seq=next(c["sequence"] for c in choices[0] if "snapshot_source_ok" in json.dumps(c))
+          ix=[j for j,x in enumerate(seq) if x.get("variables",{}).get("initial_away") is True and x.get("variables",{}).get("run_off") is True]
+          assert len(ix)==1
+          seq.insert(ix[0],action("input_boolean.turn_off",helper))
+          a["description"]+=" 조명 전용 외출 중 indicator 제외 조명 1초 점등 또는 기존 귀가 요청 시 표시만 해제(10분 재소등·기기 복구 없음)."
+          # Validate Jinja syntax using HA's own template engine without firing any trigger.
+          for v in [o["actions"][-1]["if"][0]["value_template"],a["conditions"][0]["value_template"],a["actions"][0]["if"][0]["value_template"],a["actions"][0]["then"][0]["then"][1]["value_template"]]:
+              t="{% if false %}"+v+"{% endif %}ok"
+              assert api("/api/template",{"template":t})=="ok","Template failed"
+          before=idle()
+          assert all(api(paths[k])==old[k] for k in old),"Live config changed"
+          existing=helper in before
+          created=False
+          attempted=[]
+          try:
+              if not existing:
+                  result=ws("input_boolean/create",name="away_light_only",icon="mdi:airplane-takeoff")
+                  created=True
+                  assert result.get("id")=="away_light_only","Unexpected helper ID"
+              for _ in range(15):
+                  if helper in states(): break
+                  time.sleep(1)
+              assert states()[helper]["state"]=="off","Helper unavailable or active"
+              for k in ("away","off"):
+                  idle()
+                  assert api(paths[k])==old[k]
+                  attempted.append(k)
+                  api(paths[k],cfg[k])
+                  saved=api(paths[k])
+                  assert all(saved.get(n)==v for n,v in cfg[k].items()),"Save verification mismatch "+k
+                  print("VERIFIED_CONFIG",k,ents[k])
+              final=states()
+              assert all(final[e]["state"]==before[e]["state"] for e in [full,processing])
+              assert final[helper]["state"]=="off"
+              assert sum(e.startswith("automation.") for e in final)==sum(e.startswith("automation.") for e in before)
+              d=final.get("update.dwains_dashboard_update",{})
+              print("DWAINS_UPDATE",json.dumps({k:d.get("attributes",{}).get(k) for k in ("installed_version","latest_version","supported_features")}))
+              print("VERIFIED_FINAL helper created, two existing automations saved, no device commands executed")
+          except Exception:
+              for k in reversed(attempted):
+                  api(paths[k],old[k])
+                  assert all(api(paths[k]).get(n)==v for n,v in old[k].items()),"Rollback mismatch"
+              if created and states().get(helper,{}).get("state")=="off":
+                  ws("input_boolean/delete",input_boolean_id="away_light_only")
+              raise
+          finally:
+              w.close()
+          PY
