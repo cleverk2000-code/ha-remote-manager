@@ -1,0 +1,95 @@
+name: Add elevator pulse to entrance and initial away only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/add-elevator-pulse-away-20261206.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,copy,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=30) as r:
+                  raw=r.read().decode()
+                  try: return json.loads(raw)
+                  except ValueError: return raw
+          ids={"away":"1794581479489","off":"1796222710017"}
+          paths={k:"/api/config/automation/config/"+v for k,v in ids.items()}
+          relay="switch.elbe_switch"
+          button="event.st_mqtt_zcl_controls_button_2"
+          def idle():
+              s={v["entity_id"]:v for v in api("/api/states")}
+              assert s["input_boolean.away_processing"]["state"]=="off"
+              assert s[relay]["state"] in ("on","off"),"Elevator switch unavailable"
+              for k,i in ids.items():
+                  matches=[v for e,v in s.items() if e.startswith("automation.") and str(v["attributes"].get("id"))==i]
+                  assert len(matches)==1 and matches[0]["state"]=="on" and matches[0]["attributes"].get("current",0)==0,k+" busy/disabled"
+              return s
+          before=idle()
+          old={k:api(p) for k,p in paths.items()}
+          new=copy.deepcopy(old)
+          a,o=new["away"],new["off"]
+          assert relay not in json.dumps(old),"Already configured; stop"
+          assert any(t.get("id")=="all_off" and t.get("entity_id")==button for t in o["triggers"])
+          assert "input_boolean.away_light_only" in json.dumps(o) and "input_boolean.away_light_only" in json.dumps(a)
+          def cond(t): return {"condition":"template","value_template":t}
+          def pulse(t):
+              return {"alias":"엘리베이터 호출 1회 (2초)","if":[cond(t)],"then":[{"action":"switch.turn_on","target":{"entity_id":relay},"continue_on_error":True},{"delay":{"seconds":2}},{"action":"switch.turn_off","target":{"entity_id":relay},"continue_on_error":True}]}
+          def first_parallel(seq):
+              p=next(x["parallel"] for x in seq if "parallel" in x)
+              assert isinstance(p,list) and p
+              return p
+          off_t="{{ trigger is defined and trigger.id | default('manual') == 'all_off' and trigger.entity_id | default('') == '"+button+"' }}"
+          away_t="{{ initial_away | default(false) | bool(false) and trigger is defined and trigger.id | default('manual') in ['switch_toggle','manual_away'] }}"
+          off_parallel=first_parallel(o["actions"])
+          assert "light.turn_off" in json.dumps(off_parallel)
+          run=[x for x in a["actions"] if "then" in x and any("run_off" in c.get("value_template","") for c in x.get("if",[]))]
+          assert len(run)==1
+          away_parallel=first_parallel(run[0]["then"])
+          assert "light.turn_off" in json.dumps(away_parallel) and "initial_away" in json.dumps(a)
+          for p,t in ((off_parallel,off_t),(away_parallel,away_t)):
+              assert api("/api/template",{"template":"{% if false %}"+t+"{% endif %}ok"})=="ok"
+              p.insert(0,pulse(t))
+          o["description"]+=" 현관 일괄소등 버튼에서만 첫 병렬 단계에 엘리베이터 호출 2초 1회."
+          a["description"]+=" 최초 전체 외출에서만 첫 병렬 단계에 엘리베이터 호출 2초 1회(귀가·재외출·재시작 제외)."
+          assert all(json.dumps(v).count(relay)==2 for v in new.values())
+          idle()
+          assert all(api(paths[k])==old[k] for k in old)
+          attempted=[]
+          try:
+              for k in ("off","away"):
+                  idle()
+                  assert api(paths[k])==old[k]
+                  attempted.append(k)
+                  api(paths[k],new[k])
+                  saved=api(paths[k])
+                  assert all(saved.get(n)==v for n,v in new[k].items()),"Save verification mismatch "+k
+                  print("VERIFIED_CONFIG",k)
+              final=idle()
+              assert all(final[e]["state"]==before[e]["state"] for e in ("input_boolean.away_active","input_boolean.away_light_only","input_boolean.away_processing"))
+              print("VERIFIED_FINAL two automations; first parallel only; exactly one ON and OFF; no physical commands executed")
+          except Exception:
+              for k in reversed(attempted):
+                  api(paths[k],old[k])
+                  assert all(api(paths[k]).get(n)==v for n,v in old[k].items()),"Rollback mismatch"
+              raise
+          PY
