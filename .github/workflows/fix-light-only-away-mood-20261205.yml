@@ -1,0 +1,161 @@
+name: Preserve scheduled mood lights during light-only away
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fix-light-only-away-mood-20261205.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,copy,urllib.request,time
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=30) as r:
+                  raw=r.read().decode()
+                  try: return json.loads(raw)
+                  except ValueError: return raw
+          ids={"away":"1794581479489","off":"1796222710017","schedule":"1796210696365"}
+          paths={k:"/api/config/automation/config/"+v for k,v in ids.items()}
+          helper="input_text.away_mood_schedule_marks"
+          lightonly="input_boolean.away_light_only"
+          full="input_boolean.away_active"
+          button="event.st_mqtt_zcl_controls_button_2"
+          lights=["light.geosil_geosilmudeudeung","light.yeelink_bslamp1_7225_light","light.haneulibang_haneulibang_mudeudeung","light.mein_cimsil_anbangmudeudeung"]
+          def states(): return {s["entity_id"]:s for s in api("/api/states")}
+          def idle():
+              s=states()
+              assert s["input_boolean.away_processing"]["state"]=="off"
+              for k,i in ids.items():
+                  matches=[v for e,v in s.items() if e.startswith("automation.") and str(v["attributes"].get("id"))==i]
+                  assert len(matches)==1 and matches[0]["state"]=="on" and matches[0]["attributes"].get("current",0)==0,k+" busy/disabled"
+              return s
+          initial=idle()
+          old={k:api(p) for k,p in paths.items()}
+          a=copy.deepcopy(old["away"]); o=copy.deepcopy(old["off"])
+          assert lightonly in json.dumps(a) and helper not in json.dumps(a)+json.dumps(o)
+          assert old["schedule"]["actions"][0]["event"]=="mood_schedule_apply_request"
+          def cond(t): return {"condition":"template","value_template":t}
+          branch=[x for x in o["actions"] if any("mood_schedule" in c.get("value_template","") for c in x.get("if",[]))]
+          assert len(branch)==1
+          branch=branch[0]
+          ch=[x for x in branch["then"] if "choose" in x]
+          assert len(ch)==1
+          default=ch[0]["default"]
+          assert any(c.get("condition")=="state" and c.get("entity_id")==full and c.get("state")=="off" for c in default)
+          assert lightonly not in json.dumps(branch),"Unexpected extra schedule guard"
+          found=set()
+          def wrap(x):
+              if isinstance(x,list):
+                  out=[]
+                  for y in x:
+                      if isinstance(y,dict) and y.get("action",y.get("service"))=="light.turn_on":
+                          e=y.get("target",{}).get("entity_id")
+                          assert e in lights and e not in found
+                          found.add(e)
+                          idx=lights.index(e)
+                          # A short per-light command marker, captured at the state-change event.
+                          # Each slot is independent so delayed reports for different lights cannot overwrite each other.
+                          stamp="{% set old = states('"+helper+"').split('|') %}{% set ns = namespace(v=[]) %}{% for i in range(4) %}{% set ns.v = ns.v + [ (as_timestamp(now()) | string) if i == "+str(idx)+" else (old[i] | default('0')) ] %}{% endfor %}{{ ns.v | join('|') }}"
+                          mark={"if":[{"condition":"state","entity_id":lightonly,"state":"on"},{"condition":"state","entity_id":full,"state":"off"},{"condition":"state","entity_id":e,"state":"off"}],"then":[{"action":"input_text.set_value","target":{"entity_id":helper},"data":{"value":stamp}}]}
+                          out.append(mark); out.append(y)
+                      else: out.append(wrap(y))
+                  return out
+              if isinstance(x,dict): return {k:wrap(v) for k,v in x.items()}
+              return x
+          branch["then"]=wrap(branch["then"])
+          assert found==set(lights)
+          # Corridor button only: keep all four mood lights out of both off passes,
+          # regardless of the schedule, while other all-off triggers retain old protection.
+          vars_=[x["variables"] for x in o["actions"] if "protected_mood_lights" in x.get("variables",{})]
+          assert len(vars_)==1
+          v=vars_[0]; orig=v["protected_mood_lights"]
+          v["protected_mood_lights"]="{% if trigger is defined and trigger.id | default('manual') == 'all_off' and trigger.entity_id | default('') == '"+button+"' and is_state('"+full+"','off') %}{{ mood_lights }}{% else %}"+orig+"{% endif %}"
+          # Capture at event arrival, not later during queued action execution.
+          ts=[t for t in a["triggers"] if t.get("id")=="light_change" and t.get("event_type")=="state_changed"]
+          assert len(ts)==1
+          ts[0].setdefault("variables",{})["scheduled_mood_event"]="{% set e = trigger.event.data.entity_id | default('') %}{% set ids = "+repr(lights)+" %}{% set marks = states('"+helper+"').split('|') %}{% if e in ids and trigger.event.data.new_state is not none and trigger.event.data.new_state.context.user_id is none %}{% set dt = as_timestamp(trigger.event.time_fired,0) - (marks[ids.index(e)] | default('0') | float(0)) %}{{ 0 <= dt <= 20 }}{% else %}{{ false }}{% endif %}"
+          assert len(a["conditions"])==1 and "value_template" in a["conditions"][0]
+          c=a["conditions"][0]["value_template"].strip()
+          assert c.startswith("{{") and c.endswith("}}")
+          a["conditions"][0]["value_template"]="{{ ("+c[2:-2].strip()+") and not (trigger.id == 'light_change' and is_state('"+lightonly+"','on') and is_state('"+full+"','off') and (scheduled_mood_event | default(false))) }}"
+          a["description"]+=" 조명 전용 외출 중 무드등 예약 명령 후 20초 이내 상태 보고는 귀가에서 제외. 일반 조명 및 HA 사용자 수동 점등은 기존 귀가 처리."
+          o["description"]+=" 복도 버튼 조명 전용 외출은 무드등 4개를 시간과 무관하게 소등 제외. 무드등 예약 점등은 일반 외출만 차단."
+          # Validate the new Jinja expressions in HA before saving, with no light commands.
+          checks=[v["protected_mood_lights"],ts[0]["variables"]["scheduled_mood_event"],a["conditions"][0]["value_template"]]
+          def collect(x):
+              if isinstance(x,dict):
+                  if x.get("action")=="input_text.set_value" and x.get("target",{}).get("entity_id")==helper: checks.append(x["data"]["value"])
+                  for y in x.values(): collect(y)
+              elif isinstance(x,list):
+                  for y in x: collect(y)
+          collect(o)
+          assert len(checks)==7
+          for t in checks:
+              assert api("/api/template",{"template":"{% if false %}"+t+"{% endif %}ok"})=="ok"
+          before=idle()
+          assert all(api(paths[k])==old[k] for k in old)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(t,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":t,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      assert d.get("success"),t+" rejected: "+str(d.get("error",{}).get("code"))
+                      return d["result"]
+          created=False; attempted=[]
+          try:
+              assert helper not in before,"Marker helper already exists; stop"
+              result=ws("input_text/create",name="away_mood_schedule_marks",min=0,max=120,initial="0|0|0|0")
+              created=True
+              assert result.get("id")=="away_mood_schedule_marks"
+              for _ in range(15):
+                  if helper in states(): break
+                  time.sleep(1)
+              assert states()[helper]["state"]=="0|0|0|0"
+              # Enable return filtering before enabling the marker-writing schedule.
+              for k,cfg in (("away",a),("off",o)):
+                  idle()
+                  assert api(paths[k])==old[k]
+                  attempted.append(k)
+                  api(paths[k],cfg)
+                  saved=api(paths[k])
+                  assert all(saved.get(n)==val for n,val in cfg.items())
+                  print("VERIFIED_CONFIG",k)
+              assert api(paths["schedule"])==old["schedule"]
+              final=states()
+              assert all(final[e]["state"]==before[e]["state"] for e in (full,lightonly,"input_boolean.away_processing"))
+              print("VERIFIED_FINAL schedule and brightness preserved; corridor preserves four mood lights; scheduled state reports ignored for light-only return; no physical light commands")
+          except Exception:
+              for k in reversed(attempted):
+                  api(paths[k],old[k])
+              if created: ws("input_text/delete",input_text_id="away_mood_schedule_marks")
+              raise
+          finally:
+              w.close()
+          PY
