@@ -1,0 +1,86 @@
+name: Read Matter commissioning diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-matter-final-retry-20261206.yml']
+permissions: {}
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,re,urllib.request,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1; ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"):
+                          print("WS failed",typ,r.get("error",{}).get("code"))
+                          return None
+                      return r.get("result")
+          def sup(endpoint,method="get"):
+              return call("supervisor/api",endpoint=endpoint,method=method)
+          slug="3fd9e6b0_hamh"
+          info=sup("/addons/"+slug+"/info") or {}
+          print("app", {k:info.get(k) for k in ("state","version","host_network","ingress")})
+          net=sup("/network/info") or {}
+          for i in net.get("interfaces",[]):
+              print("network",i.get("interface"),i.get("type"),i.get("enabled"),i.get("connected"),"ipv6",i.get("ipv6",{}).get("method"),"address count",len(i.get("ipv6",{}).get("address") or []))
+          entry=info.get("ingress_entry") or info.get("ingress_url")
+          def scrub(s):
+              s=re.sub(r"(?i)(bearer\s+)[\w.\-]+",r"\1[redacted]",s)
+              s=re.sub(r"(?i)(passcode|pairing.?code|manual.?code|setup.?pin|setup.?code|token|password)([\s:=\x22]+)[^\s,;\x22]+",r"\1\2[redacted]",s)
+              return re.sub(r"\b\d{11,}\b|MT:[A-Z0-9. +$%*/:-]+","[redacted]",s)
+          logs=sup("/addons/"+slug+"/logs")
+          if logs:
+              if not isinstance(logs,str): logs=json.dumps(logs,ensure_ascii=False)
+              lines=logs.splitlines()
+              print("SUPERVISOR LOG",scrub("\n".join(lines[-100:]))[-18000:])
+          if isinstance(entry,str) and re.fullmatch(r"/api/hassio_ingress/[a-zA-Z0-9_-]+/?",entry):
+              sess=sup("/ingress/session","post") or {}
+              session=sess.get("session")
+              if session:
+                  class NoRedirect(urllib.request.HTTPRedirectHandler):
+                      def redirect_request(self,*args): return None
+                  opener=urllib.request.build_opener(NoRedirect())
+                  for path in ("health","matter/bridges","logs?limit=500"):
+                      try:
+                          req=urllib.request.Request("https://"+u.netloc+entry.rstrip("/")+"/api/"+path,headers={"Cookie":"ingress_session="+session,"Accept":"application/json"})
+                          with opener.open(req,timeout=15) as r: raw=r.read().decode()
+                          if path=="matter/bridges":
+                              b=json.loads(raw)
+                              if isinstance(b,dict): b=b.get("bridges",[])
+                              for x in b:
+                                  print("bridge keys",list(x),"status",x.get("status"),"state",x.get("state"),"commissioned",x.get("commissioned"))
+                                  c=x.get("commissioning") or {}
+                                  print("commissioned",c.get("isCommissioned"),"fabrics",len(c.get("fabrics",[])),"devices",x.get("deviceCount"))
+                                  for k in ("fabrics","devices","endpoints"):
+                                      if isinstance(x.get(k),list): print(k,len(x[k]))
+                          elif path=="health":
+                              print("health",scrub(raw)[:3000])
+                          else:
+                              data=json.loads(raw)
+                              print("log total",data.get("total"))
+                              for e in reversed(data.get("entries",[])):
+                                  m=e.get("message","")
+                                  if "Access Log" not in m and not re.search(r"passcode|pairing.?code|manual.?code|setup.?pin|setup.?code|token|password|MT:",m,re.I):
+                                      print(e.get("timestamp"),e.get("level"),scrub(m)[:800])
+                      except Exception as e: print("Ingress",path,type(e).__name__,getattr(e,"code",""))
+          ws.close()
+          PY
