@@ -1,0 +1,36 @@
+name: Read selective Google Home candidates
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-google-home-candidates-20261206.yml']
+permissions: {}
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              req=urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})
+              with opener.open(req,timeout=20) as r: return json.load(r)
+          states=get("/api/states")
+          for s in states:
+              e=s["entity_id"]
+              a=s["attributes"]
+              if e.startswith(("light.","climate.","automation.","script.")) or (e.startswith("switch.") and any(k in (e+" "+str(a.get("friendly_name",""))).lower() for k in ("전등","조명","무드등","light"))):
+                  print(json.dumps({"id":e,"name":a.get("friendly_name"),"available":s["state"] not in ("unavailable","unknown")},ensure_ascii=False))
+          cfg=get("/api/config")
+          print("matter_hub_component:",any("matter_hub" in x for x in cfg.get("components",[])))
+          PY
