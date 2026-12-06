@@ -1,0 +1,107 @@
+name: Test alternate Matter bridge port without host restart
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/matter-alternate-port-20261206.yml']
+permissions: {}
+concurrency:
+  group: ha-google-matter
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,re,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def req(path,method="GET",data=None,cookie=None):
+              headers={"Accept":"application/json"}
+              if cookie: headers["Cookie"]="ingress_session="+cookie
+              else: headers["Authorization"]="Bearer "+token
+              if data is not None: headers["Content-Type"]="application/json"
+              r=urllib.request.Request(base+path,method=method,headers=headers,data=None if data is None else json.dumps(data).encode())
+              try:
+                  with opener.open(r,timeout=25) as f: return json.load(f)
+              except urllib.error.HTTPError as e:
+                  raise RuntimeError("HTTP "+str(e.code)+" for "+method+" request") from None
+          ids=["light.geosil_geosiljeondeung_switch","light.bogdo_bogdojeondeung_switch","light.geosil_geosilmudeudeung","light.hwajangsil_jeondeung_switch","light.hwajangsil_jeondeung_switch_2","light.yeelink_bslamp1_7225_light","light.haneulibang_haneulibang_mudeudeung","light.mein_cimsil_anbangmudeudeung","light.bestin_light_1_0","light.bestin_light_1_1","light.bestin_light_1_2","light.bestin_light_2_0","light.bestin_light_2_1","light.bestin_light_3_0","light.bestin_light_3_1","light.bestin_light_4_0","light.bestin_light_4_1","climate.bestin_thermostats_1","climate.bestin_thermostats_2","climate.bestin_thermostats_3","climate.bestin_thermostats_4","script.unknown","script.manual_away_mode","script.manual_home_mode","script.heating_all_on_sequential"]
+          states={s["entity_id"]:s for s in req("/api/states")}
+          assert len(ids)==25 and all(x in states for x in ids),"Missing selected entity"
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok","WebSocket authentication failed"
+          print("HA WebSocket authenticated")
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1
+              ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"): raise RuntimeError("WS "+typ+" failed: "+str(r.get("error",{}).get("code","unknown")))
+                      return r.get("result")
+          def sup(endpoint,method="get"):
+              return call("supervisor/api",endpoint=endpoint,method=method)
+          apps=sup("/addons")["addons"]
+          matches=[a for a in apps if "matter" in a.get("name","").lower() and "hub" in a.get("name","").lower()]
+          assert len(matches)==1,"Matter Hub missing or ambiguous"
+          a=matches[0]
+          slug=a["slug"]
+          assert re.fullmatch(r"[a-zA-Z0-9_-]+",slug)
+          info=sup("/addons/"+slug+"/info")
+          assert info.get("state")=="started","Matter Hub not started"
+          print("App found and started",slug,info.get("version"))
+          entry=info.get("ingress_entry") or info.get("ingress_url")
+          assert isinstance(entry,str) and re.fullmatch(r"/api/hassio_ingress/[a-zA-Z0-9_-]+/?",entry),"No valid ingress path"
+          session=sup("/ingress/session","post")["session"]
+          assert re.fullmatch(r"[a-zA-Z0-9_-]+",session)
+          def hub(p,method="GET",data=None):
+              return req(entry.rstrip("/")+"/api/"+p,method,data,session)
+          health=hub("health")
+          assert health.get("services",{}).get("homeAssistant",{}).get("connected") is True,"Matter Hub HA connection not ready"
+          print("Matter Hub health verified")
+          bridges=hub("matter/bridges")
+          if isinstance(bridges,dict): bridges=bridges.get("bridges")
+          assert isinstance(bridges,list)
+          assert len(bridges)==1
+          b=bridges[0]
+          assert b["name"]=="Google Home" and b["status"]=="running"
+          assert b["commissioning"]["isCommissioned"] is False and not b["commissioning"]["fabrics"]
+          assert b["port"]==5540 and b["deviceCount"]==25
+          assert set(x["value"] for x in b["filter"]["include"])==set(ids)
+          keys=("id","name","port","filter","featureFlags","countryCode","icon","priority","serialNumberSuffix","uniqueIdSuffix","sessionMaxAgeHours")
+          payload={k:b[k] for k in keys if k in b and b[k] is not None}
+          payload["port"]=5541
+          route="matter/bridges/"+b["id"]
+          try:
+              hub(route,"PUT",payload)
+              after=hub(route)
+              assert after["port"]==5541 and after["status"]=="running" and after["deviceCount"]==25 and after["filter"]==b["filter"]
+              print("Verified same bridge, 25 entities, running, port 5541")
+              print("Pairing code unchanged",after["commissioning"]["manualPairingCode"]==b["commissioning"]["manualPairingCode"])
+              print("Discovery discriminator",after["commissioning"].get("discriminator"))
+              assert req("/api/").get("message")=="API running."
+              print("HA API normal after bridge-only change")
+          except Exception:
+              print("Port change or verification failed; attempting rollback")
+              payload["port"]=5540
+              hub(route,"PUT",payload)
+              print("Rollback port",hub(route).get("port"))
+              raise
+          ws.close()
+          PY
