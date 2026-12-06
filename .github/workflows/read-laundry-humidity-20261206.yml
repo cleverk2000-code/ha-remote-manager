@@ -1,0 +1,40 @@
+name: Audit live HA automations read only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-laundry-humidity-20261206.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,os,re,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              req=urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})
+              with opener.open(req,timeout=35) as r: return json.load(r)
+          states=get("/api/states")
+          known={s["entity_id"]:s for s in states}
+          for s in states:
+              if s["entity_id"] in ("sensor.setagsilmosyeonsenseo_humidity","sensor.zigbee_switch_power_2","cover.setagsilcangmun_window") or s["entity_id"].startswith("cover."):
+                  print("DEVICE",s["entity_id"],s["state"],json.dumps({k:s["attributes"].get(k) for k in ("friendly_name","unit_of_measurement","current_position","supported_features")},ensure_ascii=False))
+          for s in states:
+              if not s["entity_id"].startswith("automation.") or not s["attributes"].get("id"): continue
+              cfg=get("/api/config/automation/config/"+str(s["attributes"]["id"]))
+              raw=json.dumps(cfg,ensure_ascii=False)
+              if any(x in raw for x in ("cover.setagsilcangmun_window","sensor.setagsilmosyeonsenseo_humidity","세탁실 창문")):
+                  print("WINDOW_AUTO",s["entity_id"],s["state"],raw)
+          PY
