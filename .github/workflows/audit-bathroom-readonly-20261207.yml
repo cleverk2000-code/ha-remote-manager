@@ -1,0 +1,89 @@
+name: Read-only bathroom lighting collision audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-bathroom-readonly-20261207.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,datetime,re,websocket
+          from urllib.parse import urlsplit,urlencode
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              req=urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token})
+              with op.open(req,timeout=20) as r: return json.load(r)
+          def out(k,x):
+              s=json.dumps(x,ensure_ascii=False,default=str).replace(token,"[redacted]")
+              s=re.sub(r'https?://[^\s"\x27]+','[url]',s)
+              print(k,s,flush=True)
+          aid="1795960755275"
+          auto="automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          entities=[auto,"binary_sensor.hwajangsil_mosyeonsenseo_presence","sensor.hwajangsil_mosyeonsenseo_humidity","light.hwajangsil_jeondeung_switch","light.hwajangsil_jeondeung_switch_2","input_boolean.away_active","input_boolean.away_processing"]
+          allstates=get("/api/states")
+          autos=[s for s in allstates if s["entity_id"].startswith("automation.")]
+          for s in allstates:
+              if s["entity_id"] in entities or (s["entity_id"].startswith("input_boolean.") and "away" in s["entity_id"]):
+                  out("AUDIT_STATE",{k:s.get(k) for k in ["entity_id","state","last_changed","context"]}|{"attributes":{k:v for k,v in s["attributes"].items() if k in ["id","friendly_name","last_triggered","current","mode"]}})
+          for s in autos:
+              a=s["attributes"]; i=a.get("id")
+              if not i: continue
+              try: cfg=get("/api/config/automation/config/"+str(i))
+              except Exception: continue
+              blob=json.dumps(cfg,ensure_ascii=False)
+              name=a.get("friendly_name","")
+              if str(i)==aid or any(e in blob for e in entities[1:5]) or any(k in name for k in ["외출","일괄","전체 소등","전체소등","화장실"]) or ("light.turn_off" in blob and ("states.light" in blob or "area_id" in blob or "all" in blob)):
+                  out("AUDIT_RELATED",{"entity":s["entity_id"],"state":s["state"],"id":i,"alias":name,"last_triggered":a.get("last_triggered"),"mode":a.get("mode")})
+                  if str(i)==aid: out("AUDIT_CONFIG",cfg)
+                  else:
+                      for j,act in enumerate(cfg.get("actions",cfg.get("action",[]))):
+                          b=json.dumps(act,ensure_ascii=False)
+                          if any(e in b for e in entities[1:5]) or any(k in b for k in ["states.light","light.turn_off","light.turn_on","away_active"]): out("AUDIT_OTHER_ACTION",{"entity":s["entity_id"],"index":j,"action":act})
+          start=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=24)).isoformat()
+          try:
+              h=get("/api/history/period/"+start+"?"+urlencode({"filter_entity_id":",".join(entities),"no_attributes":"true"}))
+              for series in h:
+                  if series: out("AUDIT_HISTORY",{"entity":series[0].get("entity_id"),"events":[[x.get("last_changed",x.get("last_updated")),x.get("state"),x.get("context")] for x in series][-100:]})
+          except Exception as e: out("AUDIT_HISTORY_ERROR",type(e).__name__)
+          try:
+              ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=10,redirect_limit=0)
+              assert json.loads(ws.recv())["type"]=="auth_required"
+              ws.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(ws.recv())["type"]=="auth_ok"
+              def cmd(i,typ,**kw):
+                  ws.send(json.dumps(dict(id=i,type=typ,**kw)))
+                  while True:
+                      m=json.loads(ws.recv())
+                      if m.get("id")==i: return m.get("result")
+              t=cmd(1,"trace/list",domain="automation",item_id=aid) or []
+              if isinstance(t,dict): t=list(t.values())
+              for i,x in enumerate(t,2):
+                  out("AUDIT_TRACE_SUMMARY",x)
+                  d=cmd(i,"trace/get",domain="automation",item_id=aid,run_id=x["run_id"])
+                  if not isinstance(d,dict): continue
+                  if isinstance(d.get("trace"),dict) and "trace" in d["trace"]: d=d["trace"]
+                  for k,v in d.get("trace",{}).items():
+                      if isinstance(v,list):
+                          for item in v[-3:]:
+                              variables=item.get("changed_variables") or {}
+                              result=item.get("result") or {}
+                              variables={a:b for a,b in variables.items() if a in ["owned1","owned2","pending1_until","pending2_until","turn_on_targets","seen_motion","observed_presence","running","humidity_used","pending_since","daytime","phase"]}
+                              if variables or "error" in item or any(a in result for a in ["params","choice","result"]): out("AUDIT_TRACE_STEP",{"run":x["run_id"],"path":k,"timestamp":item.get("timestamp"),"variables":variables,"result":result,"error":item.get("error")})
+              ws.close()
+          except Exception as e: out("AUDIT_TRACE_ERROR",type(e).__name__)
+          print("AUDIT_DONE no HA write or device service call")
+          PY
