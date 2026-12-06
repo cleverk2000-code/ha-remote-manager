@@ -1,0 +1,49 @@
+name: Apply Matter mDNS interface change with HAOS reboot
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/matter-host-reboot-20261206.yml']
+permissions: {}
+concurrency:
+  group: ha-google-matter
+  cancel-in-progress: false
+jobs:
+  reboot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              r=urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=None if data is None else json.dumps(data).encode())
+              with opener.open(r,timeout=10) as f: return json.load(f)
+          s={v["entity_id"]:v for v in api("/api/states")}
+          assert s.get("input_boolean.away_processing",{}).get("state")=="off","Away transition active or unknown, abort reboot"
+          busy=[e for e,v in s.items() if e.startswith(("automation.","script.")) and v.get("attributes",{}).get("current",0)>0]
+          assert not busy,"Automation or script active, abort reboot"
+          print("No active automation or away transition")
+          api("/api/services/hassio/host_reboot",{})
+          print("HAOS host reboot requested; not DSM host")
+          down=False
+          for i in range(38):
+              time.sleep(5)
+              try:
+                  h=api("/api/")
+                  if down and h.get("message")=="API running.":
+                      print("HA API recovered after reboot")
+                      break
+              except Exception:
+                  if not down: print("HA API offline during reboot")
+                  down=True
+          else: print("Reboot recovery not yet verified")
+          PY
