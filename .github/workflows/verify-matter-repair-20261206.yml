@@ -1,0 +1,122 @@
+name: Repair Matter commissioning discovery
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-matter-repair-20261206.yml']
+permissions: {}
+concurrency:
+  group: ha-google-matter
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,re,ipaddress,time,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          n=0
+          def sup(endpoint,method="get",data=None):
+              global n
+              n+=1
+              msg=dict(id=n,type="supervisor/api",endpoint=endpoint,method=method)
+              if data is not None: msg["data"]=data
+              ws.send(json.dumps(msg))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"): raise RuntimeError("Supervisor failed "+endpoint+" "+str(r.get("error",{}).get("code")))
+                      return r.get("result")
+          slug="3fd9e6b0_hamh"; p="/addons/"+slug
+          info=sup(p+"/info")
+          assert info["state"]=="started" and info["version"]=="2.1.0"
+          net=sup("/network/info")
+          nic=next(i for i in net["interfaces"] if i["interface"]=="enp0s3" and i["connected"])
+          kinds=[]
+          for a in nic.get("ipv6",{}).get("address",[]):
+              ip=ipaddress.ip_interface(a).ip
+              kinds.append("link-local" if ip.is_link_local else "global-unicast" if ip in ipaddress.ip_network("2000::/3") else "ULA" if ip in ipaddress.ip_network("fc00::/7") else "other")
+          print("LAN IPv6 types",kinds)
+          opts=info["options"].copy()
+          schema=info.get("schema",[])
+          supported=set(x.get("name") for x in schema if isinstance(x,dict)) if isinstance(schema,list) else set(schema)
+          print("Options keys",sorted(opts),"schema keys",sorted(x for x in supported if isinstance(x,str)))
+          entry=info.get("ingress_entry") or info.get("ingress_url")
+          assert re.fullmatch(r"/api/hassio_ingress/[a-zA-Z0-9_-]+/?",entry)
+          session=sup("/ingress/session","post")["session"]
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def hub(path,method="GET",data=None):
+              r=urllib.request.Request("https://"+u.netloc+entry.rstrip("/")+"/api/"+path,method=method,headers={"Cookie":"ingress_session="+session,"Accept":"application/json","Content-Type":"application/json"},data=None if data is None else json.dumps(data).encode())
+              with opener.open(r,timeout=15) as f:
+                  raw=f.read()
+                  return json.loads(raw) if raw else None
+          def bridge():
+              b=hub("matter/bridges")
+              if isinstance(b,dict): b=b["bridges"]
+              assert len(b)==1 and b[0]["name"]=="Google Home"
+              return b[0]
+          before=bridge()
+          print("before",before.get("status"),"devices",before.get("deviceCount"))
+          c=before.get("commissioning") or {}
+          print("commissioning keys",list(c) if isinstance(c,dict) else type(c).__name__)
+          if isinstance(c,dict):
+              for k,v in c.items():
+                  if isinstance(v,bool): print("commissioning",k,v)
+                  elif k.lower() in ("fabrics","controllers") and isinstance(v,list): print(k,"count",len(v))
+          new=opts.copy()
+          if "app_log_level" in opts: new["app_log_level"]="debug"
+          if "protocol_log_level" in opts: new["protocol_log_level"]="debug"
+          if "mdns_network_interface" in opts or "mdns_network_interface" in supported: new["mdns_network_interface"]="enp0s3"
+          if "global-unicast" in kinds and ("mdns_strip_global_ipv6" in opts or "mdns_strip_global_ipv6" in supported): new["mdns_strip_global_ipv6"]=True
+          changed={k:v for k,v in new.items() if opts.get(k)!=v}
+          print("safe changed options",changed)
+          if changed:
+              sup(p+"/options","post",{"options":new})
+              check=sup(p+"/info")["options"]
+              assert all(check.get(k)==v for k,v in changed.items()),"Option verification failed"
+              sup(p+"/restart","post")
+              print("Matter Hub app restarted; no HA restart")
+          else:
+              hub("matter/bridges/"+before["id"]+"/actions/restart","POST")
+              print("Bridge restarted only")
+          for i in range(15):
+              try:
+                  info=sup(p+"/info")
+                  entry=info.get("ingress_entry") or info.get("ingress_url")
+                  session=sup("/ingress/session","post")["session"]
+                  after=bridge()
+                  if after["status"]=="running" and after.get("deviceCount")==25:
+                      assert after["id"]==before["id"] and after["filter"]==before["filter"]
+                      print("Verified original bridge running and all 25 devices preserved")
+                      break
+              except Exception as e: print("Readiness retry",type(e).__name__,getattr(e,"code",""))
+              time.sleep(2)
+          else: raise RuntimeError("Bridge readiness not verified")
+          try:
+              h=hub("health")
+              print("health",h.get("status"),h.get("services"))
+              c=after.get("commissioning") or {}
+              if isinstance(c,dict):
+                  print("after commissioning booleans",{k:v for k,v in c.items() if isinstance(v,bool)})
+              log=hub("logs?limit=100")
+              entries=log.get("entries",[])
+              for e in reversed(entries):
+                  m=e.get("message","")
+                  if re.search(r"mdns|commission|network|listen|error|warn|bridge started|advertis",m,re.I) and not re.search(r"passcode|pairing.?code|manual.?code|setup.?pin|setup.?code|token|password|MT:",m,re.I):
+                      print("LOG",e.get("level"),m[:600])
+          except Exception as e: print("Log check",type(e).__name__)
+          ws.close()
+          PY
