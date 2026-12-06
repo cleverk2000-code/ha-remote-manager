@@ -1,0 +1,123 @@
+name: Protect manually switched corridor lights
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fix-corridor-manual-ownership-20261206.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import copy,json,os,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path,payload=None):
+              req=urllib.request.Request(base+path,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=30) as r:
+                  raw=r.read().decode()
+                  try:return json.loads(raw)
+                  except ValueError:return raw
+          aid="1795690977903"
+          path="/api/config/automation/config/"+aid
+          S="switch.bogdojeondeung_switch"
+          P="binary_sensor.bogdomosyeonsenseo_presence"
+          A="input_boolean.away_active"
+          def states():return {x["entity_id"]:x for x in api("/api/states")}
+          ss=states()
+          found=[e for e,s in ss.items() if e.startswith("automation.") and str(s["attributes"].get("id"))==aid]
+          assert len(found)==1
+          eid=found[0]
+          assert ss[eid]["state"]=="on" and S in ss and P in ss and A in ss
+          old=api(path)
+          print("BEFORE",json.dumps(old,ensure_ascii=False),flush=True)
+          assert old["mode"]=="single" and P in json.dumps(old["triggers"])
+          actions=old["actions"]
+          idx=next(i for i,a in enumerate(actions) if a.get("action")=="switch.turn_on" and a.get("target",{}).get("entity_id")==S)
+          assert actions[-1].get("action")=="switch.turn_off" and actions[-1].get("target",{}).get("entity_id")==S
+          assert any("00:00:10" in json.dumps(a) for a in actions[idx+1:]),"Unexpected existing vacancy delay"
+          assert all(a.get("condition") for a in actions[:idx]),"Unexpected pre-on action"
+          def t(x):return "{{ "+x+" }}"
+          def c(x):return {"condition":"template","value_template":t(x)}
+          def state(e,s):return {"condition":"state","entity_id":e,"state":s}
+          owned="is_state('"+S+"','on') and as_timestamp(states['"+S+"'].last_changed,0) == (owned_since|float(0))"
+          home="is_state('"+A+"','off')"
+          vacant="is_state('"+P+"','off') and as_timestamp(now())-as_timestamp(states['"+P+"'].last_changed,0)>=10"
+          lost="not ("+owned+") or not ("+home+")"
+          ready="("+vacant+") or ("+lost+")"
+          cfg=copy.deepcopy(old)
+          cfg["conditions"].append(state(S,"off"))
+          cfg["actions"]=copy.deepcopy(actions[:idx])+[
+              state(A,"off"),state(P,"on"),state(S,"off"),
+              copy.deepcopy(actions[idx]),
+              {"wait_template":t("is_state('"+S+"','on')"),"timeout":"00:00:05","continue_on_timeout":False},
+              {"variables":{"owned_since":t("as_timestamp(states['"+S+"'].last_changed,0)")}},
+              {"repeat":{"sequence":[
+                  {"wait_template":t("is_state('"+P+"','off') or ("+lost+")")},
+                  c("not ("+lost+")"),
+                  {"if":[c("not ("+vacant+")")],"then":[
+                      {"wait_for_trigger":[
+                          {"trigger":"state","entity_id":P,"from":"off","id":"presence_changed"},
+                          {"trigger":"state","entity_id":S,"from":"on","id":"ownership_lost"},
+                          {"trigger":"state","entity_id":A,"to":"on","id":"away"}
+                      ],"timeout":"00:00:10","continue_on_timeout":True}
+                  ]}
+              ],"until":[c(ready)]}},
+              c("not ("+lost+")"),
+              {"condition":"state","entity_id":P,"state":"off","for":"00:00:10"},
+              c(owned),
+              copy.deepcopy(actions[-1])
+          ]
+          cfg["description"]="조도 1000lx 미만 재실 시 자동 점등. 이미 수동 점등된 전등은 자동화가 관여하지 않음. 자동 점등 확인 시점의 상태 변경 시간을 실행 변수로 보관하고, 수동 OFF·재점등·외출 시 기존 소등 권한을 즉시 폐기. 연속 미재실 10초 후 동일한 자동 점등 상태에서만 소등. 기존 외출 및 조도 조건 유지. 헬퍼 없음."
+          # Verify all new templates compile against the running HA.
+          prefix="{% set owned_since=as_timestamp(states['"+S+"'].last_changed,0) %}"
+          def templates(obj):
+              if isinstance(obj,dict):
+                  for v in obj.values():yield from templates(v)
+              elif isinstance(obj,list):
+                  for v in obj:yield from templates(v)
+              elif isinstance(obj,str) and "{{" in obj:yield obj
+          for tpl in set(templates(cfg["actions"][idx:])):
+              api("/api/template",{"template":prefix+tpl})
+          # Test the ownership predicate using a matching and a deliberately stale timestamp.
+          actual=api("/api/template",{"template":prefix+t(owned)})
+          live=states()
+          expected=live[S]["state"]=="on"
+          # A concurrent physical state change can invalidate the positive test; fail closed.
+          assert str(actual).lower()==str(expected).lower()
+          stale=api("/api/template",{"template":"{% set owned_since=0 %}"+t(owned)})
+          assert str(stale).lower()=="false"
+          assert api(path)==old and live[eid]["state"]=="on"
+          count=sum(e.startswith("automation.") for e in live)
+          def svc(name,**kw):return api("/api/services/automation/"+name,{"entity_id":eid,**kw})
+          try:
+              # Cancel any old pending turn-off; do not toggle the light itself.
+              svc("turn_off",stop_actions=True)
+              api(path,cfg)
+              saved=api(path)
+              assert all(saved.get(k)==v for k,v in cfg.items())
+              svc("turn_on")
+              final=states()
+              assert final[eid]["state"]=="on"
+              assert sum(e.startswith("automation.") for e in final)==count
+              print("VERIFIED existing corridor automation saved and enabled; no helper or device commands",flush=True)
+              print("AFTER",json.dumps(saved,ensure_ascii=False),flush=True)
+          except Exception:
+              api(path,old)
+              svc("turn_on")
+              raise
+          PY
