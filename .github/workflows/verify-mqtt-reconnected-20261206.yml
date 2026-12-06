@@ -1,0 +1,69 @@
+name: Read MQTT broker and integration status
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-mqtt-reconnected-20261206.yml']
+permissions: {}
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,re,urllib.request,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          import time
+          for attempt in range(2):
+              try:
+                  ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=10,redirect_limit=0)
+                  break
+              except Exception:
+                  time.sleep(5)
+          else: raise RuntimeError("HA websocket unavailable after reboot")
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          req=urllib.request.Request("https://"+u.netloc+"/api/states",headers={"Authorization":"Bearer "+token})
+          with urllib.request.urlopen(req,timeout=15) as f: states=json.load(f)
+          from collections import Counter
+          print("Unavailable domains",dict(Counter(s["entity_id"].split(".")[0] for s in states if s["state"] in ("unavailable","unknown"))))
+          for s in states:
+              if s["entity_id"].startswith(("climate.","automation.")) or (s["entity_id"].startswith("light.") and "indicator" not in s["entity_id"]):
+                  if s["state"] in ("unavailable","unknown"): print("Unavailable critical candidate",s["entity_id"])
+          print("Core target domains",dict(Counter(s["entity_id"].split(".")[0] for s in states if s["entity_id"].startswith(("light.","climate.","automation.")) and s["state"] not in ("unavailable","unknown"))))
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1; ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"):
+                          print("WS failed",typ,r.get("error",{}).get("code"))
+                          return None
+                      return r.get("result")
+          def sup(endpoint,method="get"):
+              return call("supervisor/api",endpoint=endpoint,method=method)
+          entries=call("config_entries/get") or []
+          for e in entries:
+              if e.get("domain")=="mqtt": print("MQTT integration", {k:e.get(k) for k in ("entry_id","state","title","disabled_by","reason")})
+          registry=call("config/entity_registry/list") or []
+          st={s["entity_id"]:s["state"] for s in states}
+          mqtt=[e for e in registry if e.get("platform")=="mqtt" and not e.get("disabled_by")]
+          print("MQTT entities",len(mqtt),"states",dict(Counter(st.get(e["entity_id"],"missing") for e in mqtt)))
+          for e in mqtt:
+              if st.get(e["entity_id"]) in ("unknown","unavailable",None): print("MQTT down",e["entity_id"],st.get(e["entity_id"]))
+          apps=sup("/addons") or {}
+          for a in apps.get("addons",[]):
+              if any(k in (a.get("name","")+" "+a.get("slug","")).lower() for k in ("mqtt","mosquitto","smartthings")):
+                  ai=sup("/addons/"+a["slug"]+"/info") or {}
+                  print("Broker/app",a["slug"],{k:ai.get(k) for k in ("state","boot","watchdog","version","network")})
+          ws.close()
+          PY
