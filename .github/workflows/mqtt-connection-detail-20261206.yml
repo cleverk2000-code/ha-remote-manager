@@ -1,0 +1,76 @@
+name: Read MQTT connection diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mqtt-connection-detail-20261206.yml']
+permissions: {}
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,re,urllib.request,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          import time
+          for attempt in range(2):
+              try:
+                  ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=10,redirect_limit=0)
+                  break
+              except Exception:
+                  time.sleep(5)
+          else: raise RuntimeError("HA websocket unavailable after reboot")
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          req=urllib.request.Request("https://"+u.netloc+"/api/states",headers={"Authorization":"Bearer "+token})
+          with urllib.request.urlopen(req,timeout=15) as f: states=json.load(f)
+          from collections import Counter
+          print("Unavailable domains",dict(Counter(s["entity_id"].split(".")[0] for s in states if s["state"] in ("unavailable","unknown"))))
+          for s in states:
+              if s["entity_id"].startswith(("climate.","automation.")) or (s["entity_id"].startswith("light.") and "indicator" not in s["entity_id"]):
+                  if s["state"] in ("unavailable","unknown"): print("Unavailable critical candidate",s["entity_id"])
+          print("Core target domains",dict(Counter(s["entity_id"].split(".")[0] for s in states if s["entity_id"].startswith(("light.","climate.","automation.")) and s["state"] not in ("unavailable","unknown"))))
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1; ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"):
+                          print("WS failed",typ,r.get("error",{}).get("code"))
+                          return None
+                      return r.get("result")
+          def sup(endpoint,method="get"):
+              return call("supervisor/api",endpoint=endpoint,method=method)
+          import urllib.error
+          for endpoint in ("/addons/core_mosquitto/logs","/addons/core_mosquitto/stats","/core/logs"):
+              r=sup(endpoint)
+              if isinstance(r,str):
+                  lines=[l for l in r.splitlines() if re.search(r"mqtt|mosquitto|connect|disconnect|socket|denied|error",l,re.I)]
+                  print(endpoint,"matching lines",len(lines))
+                  for l in lines[-50:]:
+                      if not re.search(r"password|token|secret",l,re.I): print(l[:250])
+              elif isinstance(r,dict): print(endpoint,{k:r[k] for k in ("cpu_percent","memory_usage","memory_limit","network_rx","network_tx") if k in r})
+              else: print(endpoint,"not readable via WS")
+          # Subscription diagnostics are read-only; no broker publications.
+          n+=1; ws.send(json.dumps({"id":n,"type":"mqtt/subscribe","topic":"$SYS/broker/clients/connected","qos":0}))
+          ws.settimeout(14)
+          try:
+              for _ in range(8):
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if r.get("type")=="result": print("MQTT subscribe accepted",r.get("success"))
+                      if r.get("type")=="event":
+                          print("Broker connected client count",r.get("event",{}).get("payload"));break
+          except Exception as e: print("MQTT subscription",type(e).__name__)
+          ws.close()
+          PY
