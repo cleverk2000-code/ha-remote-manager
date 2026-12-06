@@ -1,0 +1,72 @@
+name: Request SmartThings MQTT state republish
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mqtt-refresh-edge-20261206.yml']
+permissions: {}
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,re,urllib.request,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          import time
+          for attempt in range(2):
+              try:
+                  ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=10,redirect_limit=0)
+                  break
+              except Exception:
+                  time.sleep(5)
+          else: raise RuntimeError("HA websocket unavailable after reboot")
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          req=urllib.request.Request("https://"+u.netloc+"/api/states",headers={"Authorization":"Bearer "+token})
+          with urllib.request.urlopen(req,timeout=15) as f: states=json.load(f)
+          from collections import Counter
+          print("Unavailable domains",dict(Counter(s["entity_id"].split(".")[0] for s in states if s["state"] in ("unavailable","unknown"))))
+          for s in states:
+              if s["entity_id"].startswith(("climate.","automation.")) or (s["entity_id"].startswith("light.") and "indicator" not in s["entity_id"]):
+                  if s["state"] in ("unavailable","unknown"): print("Unavailable critical candidate",s["entity_id"])
+          print("Core target domains",dict(Counter(s["entity_id"].split(".")[0] for s in states if s["entity_id"].startswith(("light.","climate.","automation.")) and s["state"] not in ("unavailable","unknown"))))
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1; ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"):
+                          print("WS failed",typ,r.get("error",{}).get("code"))
+                          return None
+                      return r.get("result")
+          def sup(endpoint,method="get"):
+              return call("supervisor/api",endpoint=endpoint,method=method)
+          registry=call("config/entity_registry/list") or []
+          mqtt=[e["entity_id"] for e in registry if e.get("platform")=="mqtt" and not e.get("disabled_by")]
+          assert len(mqtt)>0
+          def report():
+              req=urllib.request.Request("https://"+u.netloc+"/api/states",headers={"Authorization":"Bearer "+token})
+              with urllib.request.urlopen(req,timeout=15) as f: st={s["entity_id"]:s["state"] for s in json.load(f)}
+              down=[e for e in mqtt if st.get(e)=="unavailable"]
+              print("MQTT total",len(mqtt),"unavailable",len(down),"unknown",sum(st.get(e)=="unknown" for e in mqtt),flush=True)
+              print("Unavailable IDs",down,flush=True)
+              return down
+          before=report()
+          if before:
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/mqtt/publish",data=json.dumps({"topic":"homeassistant/status","payload":"online","qos":0,"retain":False}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=15) as f: print("Requested state re-publication HTTP",f.status,flush=True)
+              for _ in range(3):
+                  time.sleep(8)
+                  if not report(): break
+          ws.close()
+          PY
