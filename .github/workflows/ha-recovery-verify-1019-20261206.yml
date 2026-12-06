@@ -1,0 +1,47 @@
+name: Read-only HA recovery connectivity probe
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ha-recovery-verify-1019-20261206.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,socket,ssl,urllib.request,urllib.error,json
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          assert u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          try:
+              socket.getaddrinfo(u.hostname,u.port or 443,type=socket.SOCK_STREAM)
+              print("DNS OK")
+              with socket.create_connection((u.hostname,u.port or 443),timeout=8) as s:
+                  print("TCP OK")
+                  with ssl.create_default_context().wrap_socket(s,server_hostname=u.hostname) as tls: print("TLS OK",tls.version())
+          except Exception as e: print("Transport failed",type(e).__name__)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          for p in ("/api/","/api/config","/api/states","/","/lovelace/0"):
+              try:
+                  headers={"Authorization":"Bearer "+os.environ["HA_TOKEN"].strip()} if p.startswith("/api/") else {}
+                  req=urllib.request.Request(base+p,headers=headers)
+                  with opener.open(req,timeout=10) as r:
+                      print(p,"HTTP",r.status)
+                      if p=="/api/": print("HA API running",json.load(r).get("message")=="API running.")
+                      if p=="/api/config":
+                          d=json.load(r); print("Core version",d.get("version"),"state",d.get("state"),"frontend loaded","frontend" in d.get("components",[]),"http loaded","http" in d.get("components",[]))
+                      if p=="/api/states":
+                          d=json.load(r); print("Entity count",len(d),"unavailable",sum(s.get("state")=="unavailable" for s in d))
+                      if p in ("/","/lovelace/0"): print("HTML bytes",len(r.read(100000)))
+              except urllib.error.HTTPError as e: print(p,"HTTP",e.code)
+              except urllib.error.URLError as e: print(p,"URL error",type(e.reason).__name__)
+              except Exception as e: print(p,"Error",type(e).__name__)
+          PY
