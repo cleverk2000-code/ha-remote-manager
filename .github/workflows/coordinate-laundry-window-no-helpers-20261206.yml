@@ -1,0 +1,202 @@
+name: Coordinate both laundry ventilation automations without helpers
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/coordinate-laundry-window-no-helpers-20261206.yml']
+permissions: {}
+concurrency:
+  group: ha-food-window
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,copy,urllib.request,time
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=30) as r:
+                  raw=r.read().decode()
+                  try: return json.loads(raw)
+                  except ValueError: return raw
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(t,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":t,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      if not d.get("success"): raise RuntimeError(t+" rejected: "+str(d.get("error",{}).get("code")))
+                      return d["result"]
+          from datetime import datetime,timezone
+          fid="1795184182435"; hid="1796524500001"
+          fp="/api/config/automation/config/"+fid
+          hp="/api/config/automation/config/"+hid
+          H="sensor.setagsilmosyeonsenseo_humidity"
+          P="sensor.zigbee_switch_power_2"
+          W="cover.setagsilcangmun_window"
+          def states(): return {s["entity_id"]:s for s in api("/api/states")}
+          ss=states()
+          fe=next(e for e,s in ss.items() if e.startswith("automation.") and str(s["attributes"].get("id"))==fid)
+          he=next(e for e,s in ss.items() if e.startswith("automation.") and str(s["attributes"].get("id"))==hid)
+          oldf=api(fp); oldh=api(hp)
+          assert oldf["alias"]=="음식물처리기 소비전력 연동 세탁실 창문 자동 개폐"
+          assert oldh["alias"]=="세탁실 습도 55% 초과 10분 환기"
+          assert oldf["triggers"]==[{"trigger":"numeric_state","entity_id":P,"above":99.999,"for":"00:00:30","id":"open"},{"trigger":"numeric_state","entity_id":P,"below":50,"for":"00:30:00","id":"close"}]
+          assert oldh["triggers"]==[{"trigger":"numeric_state","entity_id":H,"above":55}]
+          assert ss[fe]["state"]==ss[he]["state"]=="on"
+          assert ss[fe]["attributes"].get("current",0)==0
+          assert ss[H]["attributes"]["unit_of_measurement"]=="%"
+          def tpl(x):return "{{ "+x+" }}"
+          def cond(x):return {"condition":"template","value_template":tpl(x)}
+          def act(s,e):return {"action":s,"target":{"entity_id":e}}
+          def wait(x,timeout=None,cont=True):
+              r={"wait_template":tpl(x)}
+              if timeout:r.update(timeout=timeout,continue_on_timeout=cont)
+              return r
+          def timer_violation(x,duration):
+              return {"wait_for_trigger":[{"trigger":"template","value_template":tpl(x)}],"timeout":duration,"continue_on_timeout":True}
+          def active(e):return "state_attr('"+e+"','current')|int(0)>0"
+          def ts(e):return "as_timestamp(state_attr('"+e+"','last_triggered'),0)"
+          low="is_number(states('"+P+"')) and states('"+P+"')|float(0)<50"
+          high="is_number(states('"+H+"')) and states('"+H+"')|float(0)>=55"
+          opened="is_state('"+W+"','open')"
+          closed="is_state('"+W+"','closed')"
+          opening="is_state('"+W+"','opening')"
+          closing="is_state('"+W+"','closing')"
+          factive=active(fe); hactive=active(he)
+          def open_sequence(me,other,other_priority):
+              # First requester owns opening. A later requester waits for the
+              # same opening, then retries only if it did not succeed.
+              older=ts(other)+(" <= " if other_priority else " < ")+ts(me)
+              return [
+                  {"if":[cond("("+active(other)+") and ("+older+") and not ("+opened+")")],
+                   "then":[wait(opened,"00:00:45")]},
+                  {"if":[cond("not ("+opened+" or "+opening+")")],"then":[act("cover.open_cover",W)]},
+                  wait(opened,"00:00:45")
+              ]
+          def notify(reason):
+              return {"action":"notify.send_message","target":{"entity_id":"notify.sm_s938n"},"data":{"title":"음식물처리기 연동 세탁실 창문","message":reason},"continue_on_error":True}
+          # Food run itself represents a ventilation request, including the
+          # 30-minute tail. If power rises the low-power timer starts over.
+          nf=copy.deepcopy(oldf)
+          nf["description"]="음식물처리기 100W 이상 30초 유지 시 환기 시작, 50W 미만 연속 30분 후 종료. 습도 환기 실행 중이면 닫기 보류. 창문이 이미 열려 있으면 열기 생략. 헬퍼 없이 두 자동화 실행 상태로 협조."
+          nf["triggers"]=[
+              {"trigger":"numeric_state","entity_id":P,"above":99.999,"for":"00:00:30","id":"open"},
+              {"trigger":"event","event_type":"laundry_food_ventilation_resume","id":"resume"}
+          ]
+          nf["conditions"]=[]
+          nf["mode"]="single"
+          nf["actions"]=[
+              {"variables":{"was_open":tpl(opened+" or "+opening)}},
+              *open_sequence(fe,he,False),
+              {"if":[cond("not was_open")],"then":[notify("{% if is_state('"+W+"','open') %}음식물처리기 가동 감지: 창문 열림 완료{% else %}창문 열기 실패 또는 상태 미확인{% endif %}")]},
+              {"repeat":{"sequence":[
+                  wait(low),
+                  timer_violation("not ("+low+")","00:30:00"),
+                  {"variables":{"food_cooldown_done":tpl("not wait.completed and ("+low+")")}},
+                  {"if":[cond("food_cooldown_done")],
+                   "then":[wait("not ("+hactive+") or not ("+low+")")]},
+              ],"until":[cond("food_cooldown_done and ("+low+") and not ("+hactive+")")]}},
+              {"if":[cond("("+low+") and not ("+hactive+") and not ("+closed+" or "+closing+")")],"then":[
+                  act("cover.close_cover",W),
+                  wait(closed,"00:00:45"),
+                  notify("{% if is_state('"+W+"','closed') %}음식물처리기 환기 및 습도 환기 종료: 창문 닫힘 완료{% else %}창문 닫기 실패 또는 상태 미확인{% endif %}")
+              ]}
+          ]
+          # The humidity run represents a 10-minute request only after
+          # qualification. Food owns the final close whenever its run is active.
+          nh=copy.deepcopy(oldh)
+          nh["description"]="습도 55% 이상 연속 5분 유지 시 10분 환기. 창문이 이미 열려 있으면 재개방 생략. 음식물처리기 환기 중이면 닫기 양보. 습도 55% 미만 후 다시 기준 충족 시 재실행. 별도 헬퍼 없음."
+          nh["triggers"]=[
+              {"trigger":"template","value_template":tpl(high),"for":"00:05:00","id":"humidity"},
+              {"trigger":"event","event_type":"laundry_humidity_ventilation_resume","id":"resume"}
+          ]
+          nh["conditions"]=[]
+          nh["mode"]="single"
+          nh["actions"]=[
+              *open_sequence(he,fe,True),
+              {"condition":"template","value_template":tpl(opened)},
+              {"delay":{"seconds":tpl("trigger.event.data.remaining|int(600) if trigger is defined and trigger.id|default('')=='resume' else 600")}},
+              wait("("+factive+") or ("+low+")"),
+              {"if":[cond("not ("+factive+") and ("+low+") and not ("+closed+" or "+closing+")")],"then":[act("cover.close_cover",W)]}
+          ]
+          # Preserve the prior run only if it is still active at cutover.
+          # Read current state again immediately before any write.
+          assert api(fp)==oldf and api(hp)==oldh
+          now=states()
+          assert now[fe]["attributes"].get("current",0)==0
+          active_h=now[he]["attributes"].get("current",0)>0
+          last_h=now[he]["attributes"].get("last_triggered")
+          resume_seconds=600
+          if active_h and last_h and now[W]["state"]=="open":
+              elapsed=max(0,(datetime.now(timezone.utc)-datetime.fromisoformat(last_h.replace("Z","+00:00"))).total_seconds())
+              resume_seconds=max(1,min(600,round(600-elapsed)))
+          # Ensure template syntax evaluates in HA prior to any write.
+          for x in (low,high,factive,hactive,opened):
+              print("Template validation",api("/api/template",{"template":tpl(x)}))
+          def svc(domain,name,entity=None,**data):
+              return api("/api/services/"+domain+"/"+name,{**({"entity_id":entity} if entity else {}),**data})
+          changed=[]
+          try:
+              # Only these two automations are stopped; no physical command.
+              for e in (he,fe): svc("automation","turn_off",e,stop_actions=True)
+              for p,c in ((fp,nf),(hp,nh)):
+                  changed.append(p)
+                  api(p,c)
+                  got=api(p)
+                  assert all(got.get(k)==v for k,v in c.items())
+              for e in (fe,he):svc("automation","turn_on",e)
+              final=states()
+              assert final[fe]["state"]==final[he]["state"]=="on"
+              assert not any(e.startswith(("input_text.","input_boolean.","timer.")) and e not in ss for e in final)
+              # Resume a real prior demand, not a synthetic high-humidity event.
+              if active_h:
+                  api("/api/events/laundry_humidity_ventilation_resume",{"remaining":resume_seconds})
+                  print("Resumed prior humidity cycle, seconds",resume_seconds)
+              elif final[H]["state"] not in ("unknown","unavailable"):
+                  try:
+                      stable=(datetime.now(timezone.utc)-datetime.fromisoformat(final[H]["last_changed"].replace("Z","+00:00"))).total_seconds()
+                      if float(final[H]["state"])>=55 and stable>=300:
+                          api("/api/events/laundry_humidity_ventilation_resume",{"remaining":600})
+                          print("Started verified existing high humidity demand")
+                  except (ValueError,TypeError):pass
+              try:
+                  stable=(datetime.now(timezone.utc)-datetime.fromisoformat(final[P]["last_changed"].replace("Z","+00:00"))).total_seconds()
+                  if float(final[P]["state"])>=100 and stable>=30:
+                      api("/api/events/laundry_food_ventilation_resume",{})
+                      print("Resumed verified food demand")
+              except (ValueError,TypeError):pass
+              print("VERIFIED both existing automations enabled, no new helper, threshold >=55 for 5 minutes, humidity 10 minutes, food low 30 minutes")
+              print("Existing entity IDs",fe,he)
+              print("Current humidity",final[H]["state"],"power",final[P]["state"],"window",final[W]["state"])
+          except Exception:
+              print("Restoring original two configs")
+              for e in (he,fe):
+                  try:svc("automation","turn_off",e,stop_actions=True)
+                  except Exception:pass
+              for p in reversed(changed):api(p,oldf if p==fp else oldh)
+              for e in (fe,he):svc("automation","turn_on",e)
+              raise
+          finally:w.close()
+          PY
