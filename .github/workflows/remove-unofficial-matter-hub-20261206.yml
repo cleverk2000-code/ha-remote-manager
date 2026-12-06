@@ -1,0 +1,88 @@
+name: Remove only unofficial Matter Hub
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/remove-unofficial-matter-hub-20261206.yml']
+permissions: {}
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,re,urllib.request,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          import time
+          for attempt in range(2):
+              try:
+                  ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=10,redirect_limit=0)
+                  break
+              except Exception:
+                  time.sleep(5)
+          else: raise RuntimeError("HA websocket unavailable after reboot")
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          req=urllib.request.Request("https://"+u.netloc+"/api/states",headers={"Authorization":"Bearer "+token})
+          with urllib.request.urlopen(req,timeout=15) as f: states=json.load(f)
+          from collections import Counter
+          print("Unavailable domains",dict(Counter(s["entity_id"].split(".")[0] for s in states if s["state"] in ("unavailable","unknown"))))
+          for s in states:
+              if s["entity_id"].startswith(("climate.","automation.")) or (s["entity_id"].startswith("light.") and "indicator" not in s["entity_id"]):
+                  if s["state"] in ("unavailable","unknown"): print("Unavailable critical candidate",s["entity_id"])
+          print("Core target domains",dict(Counter(s["entity_id"].split(".")[0] for s in states if s["entity_id"].startswith(("light.","climate.","automation.")) and s["state"] not in ("unavailable","unknown"))))
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1; ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"):
+                          print("WS failed",typ,r.get("error",{}).get("code"))
+                          return None
+                      return r.get("result")
+          def sup(endpoint,method="get"):
+              return call("supervisor/api",endpoint=endpoint,method=method)
+          slug="3fd9e6b0_hamh"
+          apps=sup("/addons")
+          assert isinstance(apps,dict) and isinstance(apps.get("addons"),list)
+          before={a["slug"] for a in apps["addons"]}
+          assert slug in before
+          assert "core_matter_server" in before
+          info=sup("/addons/"+slug+"/info")
+          assert info and info.get("slug")==slug and "matter" in info.get("name","").lower()
+          official=sup("/addons/core_matter_server/info")
+          host=sup("/host/info")
+          assert official and host
+          print("Removing exclusively",slug,info.get("name"),flush=True)
+          ws.settimeout(90)
+          result=sup("/addons/"+slug+"/uninstall","post")
+          print("Uninstall request returned",flush=True)
+          after=sup("/addons")
+          assert isinstance(after,dict) and isinstance(after.get("addons"),list)
+          after_slugs={a["slug"] for a in after["addons"]}
+          assert slug not in after_slugs,"Matter Hub still installed"
+          assert before-{slug}==after_slugs,"Installed app set unexpectedly changed"
+          print("Verified unofficial Matter Hub removed; all other installed apps retained",flush=True)
+          official_after=sup("/addons/core_matter_server/info")
+          assert official_after and official_after["state"]==official["state"]
+          print("Official Matter Server unchanged",official_after["state"])
+          host_after=sup("/host/info")
+          assert host_after and host_after["boot_timestamp"]==host["boot_timestamp"]
+          print("Host boot timestamp unchanged")
+          for p in ("/api/config","/","/lovelace/0"):
+              req=urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token})
+              with urllib.request.urlopen(req,timeout=15) as f:
+                  print(p,"HTTP",f.status)
+                  if p=="/api/config":
+                      d=json.load(f); print("Core state",d.get("state"))
+          ws.close()
+          PY
