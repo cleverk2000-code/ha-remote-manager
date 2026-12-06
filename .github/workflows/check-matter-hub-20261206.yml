@@ -1,0 +1,44 @@
+name: Check Matter Hub app and available management
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-matter-hub-20261206.yml']
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              req=urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})
+              try:
+                  with opener.open(req,timeout=20) as r: return json.load(r)
+              except urllib.error.HTTPError as e:
+                  print(p, e.code)
+                  return None
+          for p in ("/api/hassio/addons","/api/hassio/store","/api/hassio/supervisor/info"):
+              obj=get(p)
+              if obj:
+                  d=obj.get("data",obj)
+                  print(p,"keys",list(d))
+                  for a in d.get("addons",[]):
+                      if "matter" in str(a.get("name","")).lower():
+                          print({k:a.get(k) for k in ("name","slug","state","installed","version","repository")})
+                  if p.endswith("store"):
+                      print("matter hub repo added",any("riddix" in str(x).lower() for x in d.get("repositories",[])))
+          s=get("/api/services")
+          if s: print("hassio services",[list(x["services"]) for x in s if x["domain"]=="hassio"])
+          PY
