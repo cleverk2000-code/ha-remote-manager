@@ -1,0 +1,199 @@
+name: Fix bathroom lighting state machine only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fix-bathroom-state-machine-20261207.yml']
+permissions: {}
+concurrency:
+  group: ha-bathroom-replace
+  cancel-in-progress: false
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet jinja2
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,copy,urllib.request
+          from urllib.parse import urlsplit
+          from jinja2 import Environment
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              req=urllib.request.Request(base+p,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=25) as r:
+                  print(req.get_method(),p,r.status,flush=True)
+                  return json.load(r)
+          aid="1795960755275"
+          path="/api/config/automation/config/"+aid
+          auto="automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          p="binary_sensor.hwajangsil_mosyeonsenseo_presence"
+          h="sensor.hwajangsil_mosyeonsenseo_humidity"
+          l1="light.hwajangsil_jeondeung_switch"
+          l2="light.hwajangsil_jeondeung_switch_2"
+          away="input_boolean.away_active"
+          lightaway="input_boolean.away_light_only"
+          processing="input_boolean.away_processing"
+          alloff="automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe"
+          old=api(path)
+          before=api("/api/states/"+auto)
+          assert str(old.get("id"))==aid and str(before["attributes"].get("id"))==aid and old["alias"]=="화장실 재실·습도 통합 자동화-교체"
+          assert old["mode"]=="queued" and {"motion","humidity","vacancy_15m"} <= {t["id"] for t in old["triggers"]}
+          # Confirm the actual entities exist before replacing any configuration.
+          for e in [p,h,l1,l2,away,lightaway,processing,alloff]:
+              s=api("/api/states/"+e)
+              print("BEFORE",e,s["state"],s["last_changed"],"current",s["attributes"].get("current"),flush=True)
+          # Templates and action builders. All long-lived variables are initialized in root scope.
+          def T(s): return "{{ "+s+" }}"
+          def C(s): return {"condition":"template","value_template":T(s)}
+          def V(**kw): return {"variables":kw}
+          def I(s,then,otherwise=None):
+              a={"if":[C(s)],"then":then}
+              if otherwise is not None: a["else"]=otherwise
+              return a
+          def L(action,targets):
+              return {"action":"light."+action,"target":{"entity_id":targets},"continue_on_error":True}
+          def S(e,s): return "is_state('"+e+"','"+s+"')"
+          def A(e): return "as_timestamp(states['"+e+"'].last_changed,0)"
+          def blocked():
+              return "not ("+" and ".join(S(e,"off") for e in [away,lightaway,processing])+" and is_state('"+alloff+"','on') and state_attr('"+alloff+"','current') | int(0) == 0)"
+          # Disabled all-off automation is safe; only an active run blocks relight.
+          block="not ("+" and ".join(S(e,"off") for e in [away,lightaway,processing])+" and state_attr('"+alloff+"','current') | int(0) == 0)"
+          vacant=S(p,"off")+" and as_timestamp(now()) - "+A(p)+" >= 900"
+          vac10=S(p,"off")+" and as_timestamp(now()) - "+A(p)+" >= 10"
+          present=S(p,"on")
+          hum="states('"+h+"') | float(0) >= 75"
+          live_lamps="("+S(l1,"on")+" or "+S(l2,"on")+")"
+          humidity_eligible="("+S(l2,"off")+" and "+hum+" and not ("+vacant+"))"
+          cfg={"id":aid,"alias":old["alias"],"description":"07~21시 전등1·2, 야간 전등2 자동 점등. 전등1 수동 점등 보호. 자동 점등만 미재실 10초 후 소등, 연속 미재실 15분이면 수동 포함 전체 소등(습도 유지보다 우선). 습도 75% 이상에서 전등2 소등 후 10초 대기·1회 재점등, 최대 15분 유지. 단일 상태 추적 루프, 점등 응답 지연 추적, 소등 재시도 및 재실 복귀 경쟁 조건 방지. 외출/조명전용 외출/일괄소등 중 재점등 차단. 재시작 후 출처 불명 점등은 수동으로 보호. 헬퍼 추가 없음.",
+          "triggers":[
+              {"trigger":"state","entity_id":p,"to":"on","id":"motion"},
+              {"trigger":"template","value_template":T(humidity_eligible),"id":"humidity"},
+              {"trigger":"state","entity_id":p,"to":"off","for":"00:15:00","id":"vacancy_15m"},
+              {"trigger":"state","entity_id":[l1,l2],"to":"on","id":"light_on"},
+              {"trigger":"event","event_type":"automation_reloaded","id":"recover"},
+              {"trigger":"homeassistant","event":"start","id":"recover"},
+              {"trigger":"event","event_type":"bathroom_motion_recheck","id":"recover"},
+              {"trigger":"state","entity_id":[away,lightaway],"to":"off","id":"return"},
+              {"trigger":"time_pattern","minutes":"/1","id":"watchdog"}
+          ],
+          "conditions":[C("("+vacant+" and "+live_lamps+") or (not ("+block+") and (trigger.id == 'motion' or (trigger.id in ['recover','return'] and ("+present+" or "+live_lamps+" or "+humidity_eligible+")) or (trigger.id == 'light_on' and "+live_lamps+") or (trigger.id == 'humidity' and "+humidity_eligible+")))")],
+          "mode":"single","max_exceeded":"silent","trace":{"stored_traces":20}}
+          initial=V(owned1=False,owned2=False,pending1=0,pending2=0,off1=0,off2=0,seen_motion=0,motion_needed=False,humidity_used=False,humidity_pending=0,hold_until=0,next_off=0,running=True,cutoff_attempts=0,cutoff_done=False,observed={})
+          seq=[]
+          # Snapshot used for wake-up; actual decision conditions are re-evaluated immediately before commands.
+          seq.append(V(observed=T("["+A(p)+",states('"+l1+"'),states('"+l2+"'),states('"+h+"'),states('"+away+"'),states('"+lightaway+"'),states('"+processing+"'),state_attr('"+alloff+"','current') | int(0)]")))
+          # 15-minute absolute cutoff, including manual lights. It also works in away mode.
+          seq.append(I(vacant,[
+              I("("+live_lamps+" or pending1 | float(0) > as_timestamp(now()) or pending2 | float(0) > as_timestamp(now())) and cutoff_attempts | int(0) < 3",[
+                  I(vacant,[L("turn_off",[l1,l2]),V(cutoff_attempts=T("cutoff_attempts | int(0) + 1")),{"wait_template":T("not ("+vacant+") or ("+S(l1,"off")+" and "+S(l2,"off")+")"),"timeout":"00:00:02","continue_on_timeout":True}])
+              ],[V(cutoff_done=True)]),
+              I(vacant+" and (cutoff_done or cutoff_attempts | int(0) >= 3 or ("+S(l1,"off")+" and "+S(l2,"off")+" and pending1 | float(0) <= as_timestamp(now()) and pending2 | float(0) <= as_timestamp(now())))",[{"stop":"15-minute continuous vacancy cutoff"}])
+          ], [V(cutoff_attempts=0,cutoff_done=False)]))
+          # If the cutoff just completed one attempt while still vacant, don't enter other logic.
+          main=[]
+          main.append(I(block,[{"stop":"Away or whole-home all-off active: do not relight"}]))
+          # Resolve feedback, including an OFF acknowledgement arriving after re-entry.
+          for n,e in [(1,l1),(2,l2)]:
+              own="owned"+str(n); pend="pending"+str(n); off="off"+str(n)
+              main.append(I(S(e,"on")+" and "+pend+" | float(0) > 0",[V(**{pend:0})]))
+              main.append(I(S(e,"off")+" and "+off+" | float(0) > 0",[
+                  I(present+" and "+off+" | float(0) >= as_timestamp(now())",[V(motion_needed=True)]),
+                  V(**{own:False,off:0,pend:0,**({"hold_until":0} if n==2 else {})})
+              ]))
+              main.append(I(off+" | float(0) > 0 and "+off+" | float(0) < as_timestamp(now())",[V(**{off:0})]))
+              main.append(I(pend+" | float(0) > 0 and "+pend+" | float(0) <= as_timestamp(now())",[V(**{pend:0}),I("not "+S(e,"on"),[V(**{own:False,**({"hold_until":0} if n==2 else {})})])]))
+              main.append(I(own+" and "+S(e,"off")+" and "+pend+" | float(0) == 0 and "+off+" | float(0) == 0",[V(**{own:False,**({"hold_until":0} if n==2 else {})})]))
+          # Re-entry triggers once per occupancy. Keep the motion request pending while the manual-light gate is closed.
+          main.append(I(present+" and "+A(p)+" != seen_motion",[V(seen_motion=T(A(p)),motion_needed=True)]))
+          main.append(I("not "+present,[V(motion_needed=False)]))
+          main.append(I(present+" and motion_needed and ("+S(l1,"off")+" or owned1) and not ("+block+")",[
+              V(targets=T("([ '"+l1+"' ] if 7 <= now().hour < 21 and "+S(l1,"off")+" and pending1 | float(0) == 0 else []) + (['"+l2+"'] if "+S(l2,"off")+" and pending2 | float(0) == 0 else [])")),
+              V(motion_needed=False),
+              I("targets | count > 0 and "+present+" and not ("+block+") and ("+S(l1,"off")+" or owned1)",[
+                  V(owned1=T("owned1 or '"+l1+"' in targets"),owned2=T("owned2 or '"+l2+"' in targets"),pending1=T("as_timestamp(now()) + 20 if '"+l1+"' in targets else pending1"),pending2=T("as_timestamp(now()) + 20 if '"+l2+"' in targets else pending2")),
+                  L("turn_on",T("targets"))
+              ])
+          ]))
+          main.append(I("hold_until | float(0) > 0 and hold_until | float(0) <= as_timestamp(now())",[V(hold_until=0)]))
+          # Confirm continuously vacant immediately before each OFF request, and rate-limit retries.
+          main.append(I(vac10+" and as_timestamp(now()) >= next_off | float(0)",[
+              V(targets=T("(['"+l1+"'] if owned1 and "+S(l1,"on")+" else []) + (['"+l2+"'] if owned2 and "+S(l2,"on")+" and hold_until | float(0) == 0 else [])")),
+              I("targets | count > 0 and "+vac10,[
+                  V(off1=T("as_timestamp(now()) + 20 if '"+l1+"' in targets else off1"),off2=T("as_timestamp(now()) + 20 if '"+l2+"' in targets else off2"),next_off=T("as_timestamp(now()) + 2")),
+                  L("turn_off",T("targets"))
+              ])
+          ]))
+          # Humidity: no competing motion command, 10 seconds OFF, once per occupied/vacant session.
+          he="not humidity_used and "+humidity_eligible+" and pending2 | float(0) == 0 and not ("+block+")"
+          main.append(I(he,[
+              I("humidity_pending | float(0) == 0",[V(humidity_pending=T("as_timestamp(now())"))]),
+              I(he+" and as_timestamp(now()) >= humidity_pending | float(0) + 10",[
+                  V(humidity_used=True,humidity_pending=0,owned2=True,pending2=T("as_timestamp(now()) + 20"),hold_until=T("as_timestamp(now()) + 900")),
+                  L("turn_on",[l2])
+              ])
+          ],[V(humidity_pending=0)]))
+          # Stay alive while any light is on, presence is detected, a delayed response exists,
+          # or a humidity session is being protected against re-triggering.
+          main.append(V(running=T(present+" or "+live_lamps+" or owned1 or owned2 or pending1 | float(0) > 0 or pending2 | float(0) > 0 or humidity_pending | float(0) > 0 or (humidity_used and not ("+vacant+"))")))
+          seq.append(I("not ("+vacant+")",main))
+          # Re-evaluate on relevant state changes or at the nearest deadline, not a busy loop.
+          wait_expr="["+A(p)+",states('"+l1+"'),states('"+l2+"'),states('"+h+"'),states('"+away+"'),states('"+lightaway+"'),states('"+processing+"'),state_attr('"+alloff+"','current') | int(0)] != observed"
+          timeout="""{% set t = as_timestamp(now()) %}
+          {% set ns = namespace(times=[t + 30]) %}
+          {% for deadline in [pending1,pending2,off1,off2,hold_until] %}
+            {% if deadline | float(0) > t %}{% set ns.times = ns.times + [deadline | float(0)] %}{% endif %}
+          {% endfor %}
+          {% if humidity_pending | float(0) > 0 %}{% set ns.times = ns.times + [humidity_pending | float(0) + 10] %}{% endif %}
+          {% if is_state(presence_entity,'off') %}
+            {% set vacant_since = as_timestamp(states[presence_entity].last_changed,0) %}
+            {% set ns.times = ns.times + [vacant_since + 900] %}
+            {% if owned1 or (owned2 and hold_until | float(0) == 0) %}
+              {% set ns.times = ns.times + [[vacant_since + 10,next_off | float(0),t + 0.25] | max] %}
+            {% endif %}
+          {% endif %}
+          {{ [0.25,(ns.times | min) - t] | max }}"""
+          # Avoid a hot loop when sensor is vacant past the cutoff and one attempt remains.
+          seq.append(I("running", [{"wait_template":T(wait_expr),"timeout":{"seconds":timeout},"continue_on_timeout":True}]))
+          initial["variables"]["presence_entity"]=p
+          cfg["actions"]=[initial,{"repeat":{"while":[C("running")],"sequence":seq}}]
+          # Validate every template and structure before any live write.
+          env=Environment()
+          def check(x):
+              if isinstance(x,dict):
+                  for v in x.values(): check(v)
+              elif isinstance(x,list):
+                  for v in x: check(v)
+              elif isinstance(x,str) and ("{{" in x or "{%" in x):
+                  env.parse(x)
+          check(cfg)
+          assert cfg["id"]==old["id"] and cfg["alias"]==old["alias"] and cfg["mode"]=="single"
+          assert len(cfg["actions"])==2 and len({t["id"] for t in cfg["triggers"]})>=7
+          print("VALIDATED all Jinja templates, automation id, alias, mode; no new helpers",flush=True)
+          # Check for conflicting edits since reading.
+          assert api(path)==old,"Live automation changed during audit; abort"
+          # Write only the target automation; rollback on readback or runtime registration failure.
+          try:
+              api(path,cfg)
+              saved=api(path)
+              assert all(saved.get(k)==v for k,v in cfg.items()),"Configuration readback mismatch"
+              after=api("/api/states/"+auto)
+              assert str(after["attributes"]["id"])==aid and after["state"]==before["state"]
+              assert after["attributes"]["mode"]=="single"
+          except Exception:
+              api(path,old)
+              print("ROLLBACK applied",flush=True)
+              raise
+          print("VERIFIED bathroom config saved/read back; original ID, alias, enabled state preserved; mode single",flush=True)
+          print("VERIFIED no other automation or helper changed; no direct device service call by workflow",flush=True)
+          print("AFTER",json.dumps({"state":after["state"],"mode":after["attributes"]["mode"],"current":after["attributes"].get("current"),"last_triggered":after["attributes"].get("last_triggered")},ensure_ascii=False),flush=True)
+          PY
