@@ -1,0 +1,39 @@
+name: Inspect retained switch MQTT topics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/inspect-switch-mqtt-topics-20261207.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time,websocket,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          ws=websocket.create_connection(base.replace("https://","wss://",1)+"/api/websocket",timeout=8)
+          ws.recv();ws.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(ws.recv())["type"]=="auth_ok"
+          topics=["st-direct/home/st-zigbee-switch/+/+/cmd/+","st-direct/home/st-zigbee-switch/availability","st-direct/home/st-zigbee-switch/+/available","st-direct/home/st-zigbee-switch/heartbeat","homeassistant/status"]
+          for i,t in enumerate(topics,1):
+              ws.send(json.dumps({"id":i,"type":"mqtt/subscribe","topic":t,"qos":0}))
+          end=time.monotonic()+12
+          ws.settimeout(2)
+          while time.monotonic()<end:
+              try:m=json.loads(ws.recv())
+              except websocket.WebSocketTimeoutException:continue
+              if m.get("type")=="result":print("SUBSCRIBE",m.get("id"),m.get("success"),m.get("error",{}).get("code"))
+              if m.get("type")=="event":
+                  e=m["event"];t=e.get("topic","");p=e.get("payload","")
+                  print("TOPIC",t,"retain",e.get("retain"),"qos",e.get("qos"),"payload_len",len(str(p)),"value",p if t.endswith(("/availability","/available","/heartbeat")) or t=="homeassistant/status" else "[not printed]")
+          ws.close()
+          PY
