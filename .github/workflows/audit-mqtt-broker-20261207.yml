@@ -1,0 +1,66 @@
+name: MQTT broker and registry read-only audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-mqtt-broker-20261207.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.error,re
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              req=urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token})
+              with op.open(req,timeout=20) as r: return r.read().decode()
+          for path in ["/api/hassio/addons/core_mosquitto/logs","/api/hassio/addons/core_mosquitto/info","/api/hassio/core/logs","/api/error/all","/api/error_log"]:
+              try:
+                  raw=get(path)
+                  if path.endswith("/info"):
+                      d=json.loads(raw).get("data",{})
+                      print("BROKER INFO", {k:d.get(k) for k in ["state","version","version_latest","boot","watchdog"]})
+                  else:
+                      lines=raw.splitlines()
+                      print("LOG SOURCE",path,"lines",len(lines))
+                      for l in [x for x in lines if re.search(r"std-|mqtt|mosquitto|client.*(connect|disconnect)|keepalive|socket error|protocol error",x,re.I)][-180:]:
+                          l=re.sub(r"(?i)(password|token|authorization)([=: ]+)[^ ,;]+",r"\1\2[redacted]",l)
+                          print("BROKERLOG",l[:350])
+              except Exception as e: print("UNAVAILABLE",path,type(e).__name__,str(e)[:100])
+          import websocket
+          ws=websocket.create_connection(base.replace("https://","wss://",1)+"/api/websocket",timeout=15)
+          ws.recv();ws.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(ws.recv())["type"]=="auth_ok"
+          def call(i,t,**kw):
+              ws.send(json.dumps(dict(id=i,type=t,**kw)))
+              while True:
+                  m=json.loads(ws.recv())
+                  if m.get("id")==i and m.get("type")=="result": return m
+          r=call(1,"config/entity_registry/list")
+          if r.get("success"):
+              for e in r["result"]:
+                  if e.get("platform")=="mqtt" and not e.get("disabled_by"):
+                      print("MQTT_ENTITY",e["entity_id"],e.get("unique_id"))
+          r=call(2,"mqtt/device/debug_info",device_id="dummy")
+          print("MQTT DEBUG PROBE",r.get("success"),r.get("error",{}).get("code"))
+          r=call(3,"supervisor/api",endpoint="/addons/core_mosquitto/logs",method="get")
+          if r.get("success"):
+              val=r.get("result")
+              for l in str(val).splitlines()[-150:]:
+                  if re.search(r"std-|mqtt|connect|keepalive",l,re.I):print("SUPERVISORLOG",l[:350])
+          else:print("SUPERVISOR PROBE",r.get("error",{}).get("code"))
+          ws.close()
+          print("READ ONLY complete")
+          PY
