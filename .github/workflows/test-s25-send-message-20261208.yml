@@ -1,0 +1,31 @@
+name: Test S25 notify entity
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/test-s25-send-message-20261208.yml']
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send requested test message
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          assert u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path,data=None):
+              request=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+os.environ["HA_TOKEN"].strip(),"Content-Type":"application/json"})
+              with opener.open(request,timeout=20) as response:
+                  return response.status,json.load(response)
+          status,_=api("/api/services/notify/send_message",{"entity_id":"notify.sm_s938n","title":"HA 테스트","message":"기존 외출 귀가 알림 경로 테스트입니다."})
+          print("SEND_MESSAGE_HTTP",status)
+          PY
