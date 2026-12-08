@@ -1,0 +1,59 @@
+name: Audit WiFi presence capability and home zone
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-presence-wifi-20261208.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,websocket
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert u.scheme=="https" and u.hostname and token and not(u.username or u.password or u.path not in ("","/") or u.query or u.fragment)
+          base="https://"+u.netloc
+          def api(p,data=None):
+              req=urllib.request.Request(base+p,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=35) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(t,**kw):
+              global i
+              i+=1;w.send(json.dumps({"id":i,"type":t,**kw}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:return d.get("result") if d.get("success") else {"error":d.get("error",{}).get("code")}
+          ss=api("/api/states")
+          for s in ss:
+              e=s["entity_id"];a=s["attributes"]
+              if e.startswith("device_tracker.") or e.startswith("person.") or e.startswith("zone.") or ("sm_s938n" in e and e.startswith("sensor.")) or any(k in e for k in ("wifi","wi_fi","ssid","bssid","router","iptime","network","connection")):
+                  print("STATE",e,s["state"] if e.startswith(("device_tracker.","person.")) else ("valid" if s["state"] not in ("unavailable","unknown") else s["state"]),a.get("source_type"),a.get("source"),a.get("device_trackers"),a.get("radius"),s["last_updated"])
+          reg=ws("config/entity_registry/list")
+          if isinstance(reg,list):
+              for e in reg:
+                  if "sm_s938n" in e["entity_id"] or "wifi" in e["entity_id"] or "ssid" in e["entity_id"] or e["entity_id"].startswith("device_tracker."):
+                      print("REG",json.dumps({k:e.get(k) for k in ("entity_id","platform","disabled_by","device_id","unique_id","original_name")},ensure_ascii=False))
+          entries=ws("config_entries/get")
+          if isinstance(entries,list):
+              for e in entries:
+                  if e.get("domain") in ("mobile_app","person","zone","router","iptime","ping","template","device_tracker"):
+                      print("ENTRY",json.dumps({k:e.get(k) for k in ("entry_id","domain","state","title")},ensure_ascii=False))
+          for typ in ("person/list","zone/list"):
+              d=ws(typ)
+              if typ=="person/list":
+                  print("PERSON",json.dumps(d,ensure_ascii=False))
+              else:
+                  print("ZONE",json.dumps([{"id":z.get("id"),"name":z.get("name"),"radius":z.get("radius")} for z in d] if isinstance(d,list) else d))
+          print("TRACKER_SEE_SERVICE",any(x["domain"]=="device_tracker" and "see" in x["services"] for x in api("/api/services")))
+          print("NOTIFY_SERVICE",any(x["domain"]=="notify" and "sm_s938n" in x["services"] for x in api("/api/services")))
+          w.close()
+          PY
