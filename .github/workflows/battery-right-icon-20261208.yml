@@ -58,7 +58,7 @@ jobs:
           if not matches:
               print("MISSING_MULTIPLE_ENTITY_ROW: battery page unchanged")
               w.close()
-              raise SystemExit(0)
+              raise RuntimeError("Multiple Entity Row is not registered yet")
           template=card["filter"]["template"]
           before="            {%- set result.items = result.items + [dict(entity=r.entity,name=r.name,icon=r.icon,tap_action=dict(action='more-info'))] -%}"
           after="""  {%- set valid = 0 <= r.level <= 100 -%}
@@ -66,7 +66,7 @@ jobs:
           {%- set battery = 'mdi:battery-unknown' if not valid else ('mdi:battery' if step == 100 else ('mdi:battery-outline' if step == 0 else 'mdi:battery-' ~ step)) -%}
           {%- set color = '#9E9E9E' if not valid else ('#4CAF50' if r.level >= 60 else ('#FF9800' if r.level >= 20 else '#F44336')) -%}
           {%- set action = dict(action='more-info',entity=r.entity) -%}
-          {%- set values = [dict(entity=r.entity,name=false,tap_action=action),dict(entity=r.entity,name=false,icon=battery,styles=dict(color=color),icon_color=color,tap_action=action)] -%}
+          {%- set values = [dict(entity=r.entity,name=false,tap_action=action,styles=dict(color='var(--primary-text-color)')),dict(entity=r.entity,name=false,icon=battery,styles=dict(color=color),icon_color=color,tap_action=action)] -%}
           {%- set result.items = result.items + [dict(type='custom:multiple-entity-row',entity=r.entity,name=r.name,icon=r.icon,show_state=false,tap_action=action,entities=values)] -%}"""
           # Match the template line regardless of leading indentation.
           needle=before.strip()
