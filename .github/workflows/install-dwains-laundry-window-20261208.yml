@@ -1,0 +1,59 @@
+name: Install verified Dwains laundry window badge
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/install-dwains-laundry-window-20261208.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None,timeout=30):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=timeout) as r: return json.load(r)
+          e="update.dwains_dashboard_update"
+          target="124c845519b329ed279077d17d614a2875ac5060"
+          before=api("/api/states/"+e)
+          a=before["attributes"]
+          print("BEFORE",json.dumps({k:a.get(k) for k in ("installed_version","latest_version","in_progress","supported_features")}))
+          assert str(a["installed_version"]) in ("5d313c6","5d313c6bdc1a2f02e61997ce2754533a490f80ac",target,target[:7]),"Installed version changed; stop"
+          assert a.get("in_progress") in (None,False,0) and int(a.get("supported_features",0)) & 1
+          window=api("/api/states/cover.setagsilcangmun_window")
+          print("Window state",window["state"],"class",window["attributes"].get("device_class"))
+          # Install only the exact verified commit. Do not restart HA or actuate any devices.
+          if str(a["installed_version"]) not in (target,target[:7]):
+              api("/api/services/update/install",{"entity_id":e,"version":target},timeout=100)
+          for _ in range(35):
+              s=api("/api/states/"+e); a=s["attributes"]
+              if str(a.get("installed_version","")) in (target,target[:7]) and a.get("in_progress") in (False,None,0):
+                  print("VERIFIED_INSTALLED",a["installed_version"])
+                  print("HA restart not performed; running integration version may remain old until restart.")
+                  print("Core state",api("/api/config").get("state"))
+                  req=urllib.request.Request(base+"/dwains_dashboard/js/dwains-dashboard.js?version=8efff9c0",headers={"Authorization":"Bearer "+token,"Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as response: served=response.read()
+                  assert b"room-window-badge" in served and b"cover.setagsilcangmun_window" in served, "New browser bundle not served yet"
+                  print("VERIFIED live served browser bundle includes laundry window badge")
+                  break
+              time.sleep(3)
+          else:
+              print("LAST_STATE",json.dumps({k:a.get(k) for k in ("installed_version","latest_version","in_progress")}))
+              raise RuntimeError("Installation not verified")
+          PY
