@@ -1,0 +1,66 @@
+name: Audit Dwains battery page
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-dwains-battery-page-20261208.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Read all battery sensors and battery page
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,os,re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(kind,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":kind,**kw}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      assert d.get("success"),kind
+                      return d["result"]
+          states=ws("get_states")
+          er=ws("config/entity_registry/list")
+          dr={x["id"]:x for x in ws("config/device_registry/list")}
+          reg={e["entity_id"]:e for e in er}
+          def isbat(e,a):
+              return e.split(".")[0] in ("sensor","binary_sensor") and (a.get("device_class")=="battery" or re.search(r"battery|baeteori|배터리|건전지",e+" "+str(a.get("friendly_name","")),re.I))
+          for s in states:
+              e=s["entity_id"]; a=s["attributes"]
+              if isbat(e,a):
+                  r=reg.get(e,{})
+                  d=dr.get(r.get("device_id"),{})
+                  print("BAT",json.dumps(dict(id=e,name=a.get("friendly_name"),state=s["state"],cls=a.get("device_class"),unit=a.get("unit_of_measurement"),device=d.get("name_by_user") or d.get("name"),model=d.get("model"),platform=r.get("platform")),ensure_ascii=False))
+          for r in er:
+              if r.get("disabled_by") and isbat(r["entity_id"],{"device_class":r.get("device_class") or r.get("original_device_class"),"friendly_name":r.get("name") or r.get("original_name")}):
+                  print("DISABLED",r["entity_id"])
+          for s in states:
+              if s["entity_id"].startswith("vacuum."):
+                  r=reg.get(s["entity_id"],{})
+                  d=dr.get(r.get("device_id"),{})
+                  print("VACUUM",json.dumps(dict(id=s["entity_id"],name=s["attributes"].get("friendly_name"),device=d.get("name_by_user") or d.get("name"),model=d.get("model")),ensure_ascii=False))
+          pages=ws("dwains_dashboard/more_pages/get")["more_pages"]
+          print("PAGE META",json.dumps(pages,ensure_ascii=False))
+          for folder,p in pages.items():
+              if "battery" in (folder+" "+p.get("icon","")+" "+p.get("name","")).lower() or "배터리" in p.get("name",""):
+                  print("BATTERY PAGE",json.dumps(ws("dwains_dashboard/more_page/get",foldername=folder),ensure_ascii=False))
+          w.close()
+          PY
