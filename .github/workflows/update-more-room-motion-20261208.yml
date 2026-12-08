@@ -113,7 +113,10 @@ jobs:
              window.__moreMotionTests=[];
              if(document.startViewTransition){const original=document.startViewTransition.bind(document);
               document.startViewTransition=(cb)=>{const record={ready:false,finished:false,names:[],groups:0};window.__moreMotionTests.push(record);
-                const t=original(cb);t.ready.then(()=>{record.ready=true;record.names=document.getAnimations().map(a=>a.effect?.pseudoElement||'').filter(Boolean);record.groups=document.getAnimations().filter(a=>String(a.effect?.pseudoElement||'').includes('ddmore-room-')).length;},e=>{record.error=String(e.message)});
+                const getNames=(node,out=[])=>{for(const n of node.querySelectorAll('*')){if(n.style?.viewTransitionName?.startsWith('ddmore-room-'))out.push(n.style.viewTransitionName);if(n.shadowRoot)getNames(n.shadowRoot,out);}return out;};
+                const names=getNames(document);record.names=names;
+                const sample=()=>names.map(name=>{const s=getComputedStyle(document.documentElement,'::view-transition-group('+name+')');return {name,animation:s.animationName,duration:s.animationDuration,transform:s.transform,width:s.width,height:s.height};});
+                const t=original(cb);t.ready.then(()=>{record.ready=true;record.initial=sample();record.groups=record.initial.filter(s=>s.animation&&s.animation!=='none'&&parseFloat(s.duration)>0).length;requestAnimationFrame(()=>requestAnimationFrame(()=>{record.next=sample();record.moving=record.next.filter((s,i)=>s.transform!==record.initial[i].transform||s.width!==record.initial[i].width||s.height!==record.initial[i].height).length;}));},e=>{record.error=String(e.message)});
                 t.finished.then(()=>{record.finished=true},()=>{record.finished=true});return t;};}
             },{origin:base.origin,token});
             const page=await context.newPage();
@@ -128,12 +131,12 @@ jobs:
               await page.waitForTimeout(550);
               const enter=await page.evaluate(()=>window.__moreMotionTests);
               assert(enter.length===1&&enter[0].ready&&enter[0].finished,'Enter transition failed '+JSON.stringify(enter));
-              assert(enter[0].groups>0,'Missing shared card animations '+JSON.stringify(enter));
+              assert(enter[0].groups>0&&enter[0].moving>0,'Missing shared card animations '+JSON.stringify(enter));
               await page.evaluate(()=>{location.hash='';});
               await root.locator('.dd-homepage-columns:not(.dd-more-selected)').waitFor({state:'visible'});
               await page.waitForTimeout(550);
               const exit=await page.evaluate(()=>window.__moreMotionTests);
-              assert(exit.length===2&&exit[1].ready&&exit[1].finished&&exit[1].groups>0,'Exit transition failed '+JSON.stringify(exit));
+              assert(exit.length===2&&exit[1].ready&&exit[1].finished&&exit[1].groups>0&&exit[1].moving>0,'Exit transition failed '+JSON.stringify(exit));
               const state=await root.evaluate(e=>({names:[...e.shadowRoot.querySelectorAll('.dd-more-room-card')].map(n=>n.style.viewTransitionName).filter(Boolean),count:e.shadowRoot.querySelectorAll('.dd-more-room-card').length,style:!!e._moreMotionStyle}));
               assert(state.count===7&&!state.names.length&&!state.style,'Transition cleanup failed');
               console.log('ROOM_MOTION_OK',w,JSON.stringify(exit));
