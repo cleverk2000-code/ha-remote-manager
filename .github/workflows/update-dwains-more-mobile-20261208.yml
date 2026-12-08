@@ -49,7 +49,7 @@ jobs:
               return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
           original=layout("dwains_dashboard"); more=layout("dwains_more")
           original_update=api("/api/states/update.dwains_dashboard_update")["attributes"]["installed_version"]
-          target="9ae70f602efce65875536c2d70b2c8af227a78f8"
+          target="9be36b0e95be565067ffc7e3b16e40b875573b8a"
           name="cleverk2000-code/dwains-lovelace-the-more"
           print("BEFORE_LAYOUTS",original,more,flush=True)
           installed=False
@@ -83,10 +83,10 @@ jobs:
               else: raise RuntimeError("More install version not confirmed")
               print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
           served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
-          assert b"DD_MORE_BOTTOM_NAV_V1" in served and b'<div class="dd-more-room-controls">' not in served and b"DD_MORE_ROOM_POLISH_V1" in served and b"dd-more-portrait-nav" in served and b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
+          assert b"DD_MORE_PORTRAIT_TEXT_V1" in served and b"DD_MORE_BOTTOM_NAV_V1" in served and b'<div class="dd-more-room-controls">' not in served and b"DD_MORE_ROOM_POLISH_V1" in served and b"dd-more-portrait-nav" in served and b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
           assert b'"ddmore-dwains-card-picker"' in served and b'"ddmore-dwains-blueprint-card-editor"' in served
-          assert b"dwains-more-649c6ad6.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
-          assert raw("/dwains_more/js/dwains-more-649c6ad6.js")==served
+          assert b"dwains-more-a78594c8.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-a78594c8.js")==served
           assert b"DD_MORE_MOBILE_V2" not in raw("/dwains_dashboard/js/dwains-dashboard.js")
           api("/api/services/dwains_more/reload",{})
           assert original==layout("dwains_dashboard") and more==layout("dwains_more")
