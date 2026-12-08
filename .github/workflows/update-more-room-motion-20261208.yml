@@ -50,7 +50,7 @@ jobs:
           more=layout("dwains_more")
           manager=api("/api/dwain_addon/layout")
           assert manager.get("target")=="dwains_more"
-          target="f32c6689969c9688b6224bb861376e0f7bbf2458"
+          target="59925f5020172eb163ce16d947c03c2e0fc6ec58"
           name="cleverk2000-code/dwains-lovelace-the-more"
           print("BEFORE_MORE_LAYOUT",more,flush=True)
           installed=False
@@ -84,10 +84,10 @@ jobs:
               else: raise RuntimeError("More install version not confirmed")
               print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
           served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
-          assert b"DD_MORE_ROOM_MOTION_V1" in served and b"DD_MORE_SENSOR_FIT_V1" in served and b"DD_MORE_ROOM_TITLE_MATCH_V3" in served and b"DD_MORE_LEFT_ROOM_FONT_V1" in served and b"DD_MORE_ALL_TABS_SIDEBAR_V1" in served and b"DD_MORE_BADGE_WIDTH_V2" in served and b"DD_MORE_EQUAL_ROOMS_V1" in served and b"DD_MORE_PORTRAIT_TEXT_V1" in served and b"DD_MORE_BOTTOM_NAV_V1" in served and b'<div class="dd-more-room-controls">' not in served and b"DD_MORE_ROOM_POLISH_V1" in served and b"dd-more-portrait-nav" in served and b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
+          assert b"DD_MORE_ROOM_MOTION_V2" in served and b"DD_MORE_SENSOR_FIT_V1" in served and b"DD_MORE_ROOM_TITLE_MATCH_V3" in served and b"DD_MORE_LEFT_ROOM_FONT_V1" in served and b"DD_MORE_ALL_TABS_SIDEBAR_V1" in served and b"DD_MORE_BADGE_WIDTH_V2" in served and b"DD_MORE_EQUAL_ROOMS_V1" in served and b"DD_MORE_PORTRAIT_TEXT_V1" in served and b"DD_MORE_BOTTOM_NAV_V1" in served and b'<div class="dd-more-room-controls">' not in served and b"DD_MORE_ROOM_POLISH_V1" in served and b"dd-more-portrait-nav" in served and b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
           assert b'"ddmore-dwains-card-picker"' in served and b'"ddmore-dwains-blueprint-card-editor"' in served
-          assert b"dwains-more-141cf390.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
-          assert raw("/dwains_more/js/dwains-more-141cf390.js")==served
+          assert b"dwains-more-524c9916.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-524c9916.js")==served
           api("/api/services/dwains_more/reload",{})
           assert more==layout("dwains_more")
           assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
@@ -103,49 +103,44 @@ jobs:
           cat > room-motion-check.cjs <<'JS'
           const {chromium}=require('playwright');const assert=require('node:assert/strict');
           (async()=>{
-           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&token);
-           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
-           try{
-            const context=await browser.newContext({viewport:{width:1440,height:900},reducedMotion:'no-preference'});
-            await context.addInitScript(({origin,token})=>{
-             if(location.origin!==origin)return;
-             localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));
-             window.__moreMotionTests=[];
-             if(document.startViewTransition){const original=document.startViewTransition.bind(document);
-              document.startViewTransition=(cb)=>{const record={ready:false,finished:false,names:[],groups:0};window.__moreMotionTests.push(record);
-                const getNames=(node,out=[])=>{for(const n of node.querySelectorAll('*')){if(n.style?.viewTransitionName?.startsWith('ddmore-room-'))out.push(n.style.viewTransitionName);if(n.shadowRoot)getNames(n.shadowRoot,out);}return out;};
-                const names=getNames(document);record.names=names;
-                const sample=()=>names.map(name=>{const s=getComputedStyle(document.documentElement,'::view-transition-group('+name+')');return {name,animation:s.animationName,duration:s.animationDuration,transform:s.transform,width:s.width,height:s.height};});
-                const t=original(cb);t.ready.then(()=>{record.ready=true;record.initial=sample();record.groups=record.initial.filter(s=>s.animation&&s.animation!=='none'&&parseFloat(s.duration)>0).length;requestAnimationFrame(()=>requestAnimationFrame(()=>{record.next=sample();record.moving=record.next.filter((s,i)=>s.transform!==record.initial[i].transform||s.width!==record.initial[i].width||s.height!==record.initial[i].height).length;}));},e=>{record.error=String(e.message)});
-                t.finished.then(()=>{record.finished=true},()=>{record.finished=true});return t;};}
-            },{origin:base.origin,token});
-            const page=await context.newPage();
-            await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
-            const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
-            await root.locator('.dd-more-room-card').first().waitFor({state:'visible',timeout:45000});
-            for(const [w,h] of [[1440,900],[740,340]]){
-              await page.setViewportSize({width:w,height:h});await page.waitForTimeout(350);
-              await page.evaluate(()=>window.__moreMotionTests.length=0);
-              await root.locator('.dd-more-room-card').nth(1).click();
-              await root.locator('.dd-more-selected').waitFor({state:'visible'});
-              await page.waitForTimeout(550);
-              const enter=await page.evaluate(()=>window.__moreMotionTests);
-              assert(enter.length===1&&enter[0].ready&&enter[0].finished,'Enter transition failed '+JSON.stringify(enter));
-              assert(enter[0].groups>0&&enter[0].moving>0,'Missing shared card animations '+JSON.stringify(enter));
-              await page.evaluate(()=>{location.hash='';});
-              await root.locator('.dd-homepage-columns:not(.dd-more-selected)').waitFor({state:'visible'});
-              await page.waitForTimeout(550);
-              const exit=await page.evaluate(()=>window.__moreMotionTests);
-              assert(exit.length===2&&exit[1].ready&&exit[1].finished&&exit[1].groups>0&&exit[1].moving>0,'Exit transition failed '+JSON.stringify(exit));
-              const state=await root.evaluate(e=>({names:[...e.shadowRoot.querySelectorAll('.dd-more-room-card')].map(n=>n.style.viewTransitionName).filter(Boolean),count:e.shadowRoot.querySelectorAll('.dd-more-room-card').length,style:!!e._moreMotionStyle}));
-              assert(state.count===7&&!state.names.length&&!state.style,'Transition cleanup failed');
-              console.log('ROOM_MOTION_OK',w,JSON.stringify(exit));
-            }
-            await page.emulateMedia({reducedMotion:'reduce'});await page.evaluate(()=>window.__moreMotionTests.length=0);
-            await root.locator('.dd-more-room-card').first().click();await root.locator('.dd-more-selected').waitFor({state:'visible'});await page.waitForTimeout(300);
-            assert(await page.evaluate(()=>window.__moreMotionTests.length===0),'Reduced motion not respected');
-            console.log('ROOM_MOTION_CHECK_PASSED');
-           }finally{await browser.close();}
-          })().catch(e=>{console.error('Room motion test failed:',String(e.message).slice(0,1000));process.exitCode=1;});
+          const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&token);
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try {
+          const context=await browser.newContext({viewport:{width:1440,height:900},reducedMotion:'no-preference'});
+          await context.addInitScript(({origin,token})=>{
+           if(location.origin!==origin)return;
+           localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));
+           const original=Element.prototype.animate;
+           window.__moreMotionTests=[];
+           Element.prototype.animate=function(frames,options){const a=original.call(this,frames,options);if(this.classList.contains('dd-more-motion-ghost')&&frames.some(x=>x.transform)){const rec={frames,duration:options.duration,from:this.getBoundingClientRect().toJSON(),finished:false};window.__moreMotionTests.push(rec);requestAnimationFrame(()=>requestAnimationFrame(()=>{rec.mid=getComputedStyle(this).transform;}));a.finished.then(()=>rec.finished=true,()=>{});}return a;};
+          },{origin:base.origin,token});
+          const page=await context.newPage();
+          await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+          const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+          await root.locator('.dd-more-room-card').first().waitFor({state:'visible',timeout:45000});
+          for(const [w,h] of [[1440,900],[740,340]]){
+          await page.setViewportSize({width:w,height:h});await page.waitForTimeout(350);
+          await page.evaluate(()=>window.__moreMotionTests.length=0);
+          await root.locator('.dd-more-room-card').nth(1).click();
+          await root.locator('.dd-more-selected').waitFor({state:'visible'});
+          await page.waitForTimeout(550);
+          const enter=await page.evaluate(()=>window.__moreMotionTests);
+          assert(enter.length>0&&enter.every(a=>a.finished&&a.duration===240)&&enter.some(a=>a.mid&&a.mid!=='none'&&a.mid!=='matrix(1, 0, 0, 1, 0, 0)'),'Enter motion failed '+JSON.stringify(enter));
+          await page.evaluate(()=>window.__moreMotionTests.length=0);
+          await page.evaluate(()=>{location.hash='';});
+          await root.locator('.dd-homepage-columns:not(.dd-more-selected)').waitFor({state:'visible'});
+          await page.waitForTimeout(550);
+          const exit=await page.evaluate(()=>window.__moreMotionTests);
+          assert(exit.length>0&&exit.every(a=>a.finished&&a.duration===240)&&exit.some(a=>a.mid&&a.mid!=='none'&&a.mid!=='matrix(1, 0, 0, 1, 0, 0)'),'Exit motion failed '+JSON.stringify(exit));
+          const state=await root.evaluate(e=>({count:e.shadowRoot.querySelectorAll('.dd-more-room-card').length,layer:!!e.shadowRoot.querySelector('.dd-more-motion-layer'),motion:!!e._moreMotion}));
+          assert(state.count===7&&!state.layer&&!state.motion,'Motion cleanup failed');
+          console.log('ROOM_MOTION_OK',w,'enter',enter.length,'exit',exit.length,'mid',enter[0].mid);
+          }
+          await page.emulateMedia({reducedMotion:'reduce'});await page.evaluate(()=>window.__moreMotionTests.length=0);
+          await root.locator('.dd-more-room-card').first().click();await root.locator('.dd-more-selected').waitFor({state:'visible'});await page.waitForTimeout(300);
+          assert(await page.evaluate(()=>window.__moreMotionTests.length===0),'Reduced motion not respected');
+          console.log('ROOM_MOTION_CHECK_PASSED');
+          }finally{await browser.close();}
+          })().catch(e=>{console.error('Room motion test failed:',String(e.message).slice(0,1200));process.exitCode=1;});
           JS
           node room-motion-check.cjs
