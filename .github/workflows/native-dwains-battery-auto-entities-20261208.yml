@@ -1,0 +1,89 @@
+name: Switch battery page to native Entities with Auto-Entities
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/native-dwains-battery-auto-entities-20261208.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Verify installed resource, convert and reread battery card
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def render(template):
+              req=urllib.request.Request(base+"/api/template",data=json.dumps({"template":template}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=30) as r: return r.read().decode()
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(kind,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      if not d.get("success"): raise RuntimeError(kind+" rejected: "+str(d.get("error",{}).get("code"))+" "+str(d.get("error",{}).get("message",""))[:200])
+                      return d["result"]
+          folder="baeteori"
+          pages=ws("dwains_dashboard/more_pages/get")["more_pages"]
+          page=ws("dwains_dashboard/more_page/get",foldername=folder)
+          assert page["name"]=="배터리" and page["icon"]=="mdi:battery"
+          card=page["card"]
+          assert card["type"]=="markdown"
+          content=card["content"]
+          resources=ws("lovelace/resources")
+          matches=[r for r in resources if "auto-entities" in str(r.get("url","")).lower() and r.get("type")=="module"]
+          assert matches, "Auto-Entities module not registered yet; no changes made"
+          print("Auto-Entities module registered")
+          assert "low + groups.items + unknown" in content and "entity=e)" in content and "?more-info-entity-id=" in content
+          marker='<table width="100%">'
+          sort_start="{%- set ordered = rows.items"
+          sort_end="{% for r in low + groups.items + unknown -%}"
+          assert content.count(marker)==1 and content.count(sort_start)==1 and content.count(sort_end)==1
+          setup=content.split(marker,1)[0]
+          sorting=content[content.index(sort_start):content.index(sort_end)]
+          output="""{%- set result = namespace(items=[]) -%}
+          {%- for r in low + groups.items + unknown -%}
+            {%- set result.items = result.items + [dict(entity=r.entity,name=r.name,icon=r.icon,tap_action=dict(action='more-info'))] -%}
+          {%- endfor -%}
+          {{ result.items | to_json }}"""
+          template=setup+sorting+output
+          rows=json.loads(render(template))
+          assert isinstance(rows,list) and len(rows)>0
+          previous=re.findall(r'more-info-entity-id=(sensor\.[a-z0-9_]+)',render(content))
+          ids=[r["entity"] for r in rows]
+          assert ids==previous and len(ids)==len(set(ids)), "Previous selection or ordering differs; no write"
+          assert all(r["tap_action"]=={"action":"more-info"} and r["name"] and r["icon"].startswith("mdi:") for r in rows)
+          new={"type":"custom:auto-entities","card":{"type":"entities","show_header_toggle":False,"state_color":False},"filter":{"template":template},"show_empty":True}
+          assert ws("dwains_dashboard/more_page/get",foldername=folder)==page,"Concurrent change; no write"
+          ws("dwains_dashboard/edit_more_page",foldername=folder,name=page["name"],icon=page["icon"],showInNavbar=page["show_in_navbar"],card_data=json.dumps(new,ensure_ascii=False))
+          assert ws("dwains_dashboard/more_page/get",foldername=folder)["card"]==new
+          assert ws("dwains_dashboard/more_pages/get")["more_pages"]==pages
+          print("VERIFIED saved native Entities card with Auto-Entities",len(ids),"rows, previous order and selection unchanged")
+          for row in rows:
+              print(row["name"],row["entity"])
+          w.close()
+          PY
