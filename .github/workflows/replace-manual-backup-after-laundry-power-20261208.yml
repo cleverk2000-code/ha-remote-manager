@@ -1,0 +1,162 @@
+name: Replace full manual backup after verified laundry power control
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/replace-manual-backup-after-laundry-power-20261208.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,datetime as dt,urllib.request,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(path,timeout=15):
+              req=urllib.request.Request(base+path,headers={"Authorization":"Bearer "+token,"Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r:return r.read()
+          for attempt in range(24):
+              try:
+                  cfg=json.loads(raw("/api/config"))
+                  assert cfg.get("state")=="RUNNING" and "dwains_more" in cfg.get("components",[])
+                  served=raw("/dwains_more/js/dwains-more-132b0bd6.js")
+                  assert hashlib.sha1(b"blob "+str(len(served)).encode()+b"\x00"+served).hexdigest()=="132b0bd6c3c2d5d6738e4cd519046f3a1a394f94"
+                  assert b"DD_MORE_WEATHER_WEEKEND_V1" in served and b"DD_MORE_WEATHER_COLORS_V1" in served and b"DD_MORE_INDEPENDENT_SCROLL_V1" in served and b"DD_MORE_VISUAL_SUMMARY_BALANCE_V2" in served and b"DD_MORE_WEATHER_HEADER_V1" in served
+                  assert b"dwains-more-132b0bd6.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?verify=132b0bd6")
+                  assert json.loads(raw("/api/dwain_addon/layout"))["target"]=="dwains_more"
+                  break
+              except Exception as exc:
+                  print("READINESS_RETRY",attempt,type(exc).__name__,flush=True)
+                  time.sleep(5)
+          else:raise RuntimeError("HA readiness not verified; no backup changes")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=90,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"):raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d["result"]
+          def info():
+              d=ws("backup/info")
+              assert not d.get("agent_errors"),"Backup storage query failed"
+              return d
+          def summary(b):
+              return {k:b.get(k) for k in ("backup_id","name","date","homeassistant_version","with_automatic_settings","agents","database_included","folders","addons")}
+          d=ws("dwains_more/configuration/get")
+          assert d.get("installed_version")=="3.12.8"
+          d.pop("installed_version",None)
+          assert hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()=="873f524d75a0536363eacc62462e78ef6591f16bd139009bae48c0f41bc94de4","Layout changed; no backup changes"
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("HA_RUNNING_MORE_AND_KITCHEN_GUARDS_VERIFIED",cfg["version"],flush=True)
+          # Confirm both saved kitchen automations before touching backup storage.
+          button=json.loads(raw("/api/config/automation/config/1795875310765"))
+          motion=json.loads(raw("/api/config/automation/config/1795877479746"))
+          assert all(set(t.get("not_from",[]))=={"unknown","unavailable"} and set(t.get("not_to",[]))=={"unknown","unavailable"} for t in button["triggers"])
+          assert "after > before" in button["conditions"][0]["value_template"] and "observed" in json.dumps(button["actions"])
+          assert motion["triggers"][0]["from"]=="off"
+          wait=next(a["wait_for_trigger"] for a in motion["actions"] if "wait_for_trigger" in a)
+          assert any(t.get("id")=="connection_lost" and set(t.get("to",[]))=={"unknown","unavailable"} for t in wait)
+          assert any(t.get("id")=="auto_off" and t.get("from")=="on" for t in wait)
+          for entity in ("automation.jubang_3gu_museon_seuwici_jomyeong_togeul","automation.jubang_jaesil_yeondong_jubangjomyeong_jadong_jeeo"):
+              assert json.loads(raw("/api/states/"+entity))["state"]=="on"
+          print("KITCHEN_GUARDS_PRESENT_AND_ENABLED",flush=True)
+          # Verify current person and Wi-Fi configuration, without requiring current physical presence.
+          assert json.loads(raw("/api/states/zone.home"))["attributes"]["radius"]==100
+          tracker="device_tracker.s25_combined_presence"
+          person=next(p for p in ws("person/list")["storage"] if p["id"]=="gangeojin")
+          assert person["device_trackers"]==[tracker]
+          reg=ws("config/entity_registry/list")
+          assert any(e["entity_id"]==tracker and e["platform"]=="template" and e.get("disabled_by") is None for e in reg)
+          assert any(e["entity_id"]=="sensor.sm_s938n_wi_fi_connection" and e.get("disabled_by") is None for e in reg)
+          state=json.loads(raw("/api/states/"+tracker))
+          assert state["state"] in ("home","not_home") or state.get("attributes",{}).get("in_zones"),"Composite presence unavailable"
+          print("COMBINED_PRESENCE_CONFIG_VERIFIED",state["state"],flush=True)
+          # Verify the new bathroom automation in place, without actuating lights.
+          bath=json.loads(raw("/api/config/automation/config/1795960755275"))
+          assert bath["id"]=="1795960755275" and bath["mode"]=="single"
+          assert len(bath["actions"])==2 and "repeat" in bath["actions"][1]
+          serialized=json.dumps(bath,ensure_ascii=False)
+          assert "humidity" not in serialized.lower() and "hold_until" not in serialized and "습도 로직/추가 헬퍼 없음" in bath["description"]
+          assert "manual_until" in serialized and "1200" in serialized and " + 15" in serialized and "7 <= now().hour < 21" in serialized
+          assert "unknown" in serialized and "unavailable" in serialized
+          assert json.loads(raw("/api/states/automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"))["state"]=="on"
+          print("BATHROOM_SIMPLE_CONFIG_VERIFIED",flush=True)
+          laundry=json.loads(raw("/api/config/automation/config/1795184182435"))
+          assert laundry["id"]=="1795184182435" and laundry["mode"]=="single" and laundry["alias"]=="세탁실 창문 자동 개폐 (음식물처리기 전력)"
+          serial=json.dumps(laundry,ensure_ascii=False)
+          assert not any(x in serial.lower() for x in ("humidity","temperature","cold_since","humidity_demand"))
+          assert "00:30:00" in serial and "00:00:30" in serial and ">= 100" in serial and "< 50" in serial
+          assert "not wait.completed" in serial and "is_number" in serial
+          assert json.loads(raw("/api/states/automation.setagsil_onseubdo_yeondong_cangmun_jadong_gaepye"))["state"]=="on"
+          print("LAUNDRY_POWER_ONLY_CONFIG_VERIFIED",flush=True)
+          before=info()
+          assert before["state"]=="idle","Backup manager busy"
+          manual=[b for b in before["backups"] if b.get("with_automatic_settings") is False]
+          assert len(manual)==1,"Expected exactly one manual backup; no changes made"
+          old=manual[0]; oldid=old["backup_id"]
+          assert oldid=="750a4fea","Unexpected previous manual backup; no changes made"
+          print("OLD_MANUAL",json.dumps(summary(old),ensure_ascii=False),flush=True)
+          assert old.get("agents"),"Old backup has no storage"
+          available={a["agent_id"] for a in ws("backup/agents/info")["agents"]}
+          agents=list(old["agents"])
+          assert set(agents)<=available
+          cfg=ws("backup/config/info")["config"]
+          password=cfg.get("create_backup",{}).get("password")
+          if any(a.get("protected") for a in old["agents"].values()):
+              assert isinstance(password,str) and password,"Existing backup encrypted; no configured encryption key available"
+          if not isinstance(password,str): password=None
+          name="Manual Full Backup "+dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S")
+          # Preserve existing backup destinations and encryption; include all HA OS content.
+          ha=ws("get_config")
+          supervised="hassio" in ha.get("components",[])
+          folders=["share","addons/local","ssl","media"] if supervised else old.get("folders",[])
+          args=dict(agent_ids=agents,include_all_addons=supervised,include_database=True,include_homeassistant=True,include_folders=folders,name=name,password=password)
+          result=ws("backup/generate",**args)
+          print("BACKUP_STARTED",name,flush=True)
+          known={b["backup_id"] for b in before["backups"]}
+          for _ in range(100):
+              time.sleep(5)
+              d=info()
+              candidates=[b for b in d["backups"] if b["backup_id"] not in known and b["name"]==name and b.get("with_automatic_settings") is False]
+              if d["state"]=="idle":
+                  if len(candidates)==1:
+                      new=candidates[0];break
+                  raise RuntimeError("Backup did not produce a verified new manual backup; old retained")
+          else:raise RuntimeError("Backup still running; old retained")
+          assert new["homeassistant_included"] and new["database_included"]
+          assert set(folders)<=set(new.get("folders",[]))
+          assert set(agents)<=set(new["agents"]) and all(new["agents"][a]["size"]>0 for a in agents)
+          assert not any(new.get(k) for k in ("failed_addons","failed_folders","failed_agent_ids"))
+          assert set(a["slug"] for a in old.get("addons",[]))<=set(a["slug"] for a in new.get("addons",[]))
+          if any(a.get("protected") for a in old["agents"].values()):assert all(new["agents"][a]["protected"] for a in agents if old["agents"][a].get("protected"))
+          assert any(b["backup_id"]==oldid and b.get("with_automatic_settings") is False for b in d["backups"])
+          print("NEW_MANUAL_VERIFIED",json.dumps(summary(new),ensure_ascii=False),flush=True)
+          res=ws("backup/delete",backup_id=oldid)
+          assert not res.get("agent_errors"),"Old backup removal returned storage error"
+          after=info()
+          assert not any(b["backup_id"]==oldid for b in after["backups"])
+          assert any(b["backup_id"]==new["backup_id"] for b in after["backups"])
+          assert (known-{oldid})<=set(b["backup_id"] for b in after["backups"])
+          print("OLD_MANUAL_DELETED_NEW_RETAINED",new["backup_id"],"other_backups_preserved",len(known)-1,flush=True)
+          w.close()
+          PY
