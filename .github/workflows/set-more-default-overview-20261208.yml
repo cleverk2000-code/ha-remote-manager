@@ -1,0 +1,78 @@
+name: Set Dwains More as Overview
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/set-more-default-overview-20261208.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  set-default:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def digest(domain):
+              d=ws(domain+"/configuration/get"); d.pop("installed_version",None)
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          old="dwains-dashboard"; new="dwains-more"
+          panels=ws("get_panels")
+          assert old in panels and new in panels
+          def brief(k,p):
+              return {x:p.get(x) for x in ("title","show_in_sidebar","default_visible","component_name")}
+          print("BEFORE_PANELS",json.dumps({k:brief(k,p) for k,p in panels.items() if k in (old,new,"lovelace","home")},ensure_ascii=False))
+          assert panels[old].get("component_name")=="lovelace" and panels[new].get("component_name")=="lovelace"
+          assert panels[old].get("title") in ("둘러보기","Overview","Dwains Dashboard"),"Unexpected old dashboard title; stop before mutation"
+          before=[digest("dwains_dashboard"),digest("dwains_more")]
+          system=ws("frontend/get_system_data",key="core").get("value") or {}
+          user=ws("frontend/get_user_data",key="core").get("value") or {}
+          sidebar=ws("frontend/get_user_data",key="sidebar").get("value") or {}
+          print("BEFORE_DEFAULTS",system.get("default_panel"),user.get("default_panel"))
+          assert isinstance(system,dict) and isinstance(user,dict) and isinstance(sidebar,dict)
+          ws("frontend/update_panel",url_path=new,title="둘러보기",show_in_sidebar=True)
+          ws("frontend/update_panel",url_path=old,show_in_sidebar=False)
+          ws("frontend/set_system_data",key="core",value={**system,"default_panel":new})
+          ws("frontend/set_user_data",key="core",value={**user,"default_panel":new})
+          hidden=[k for k in sidebar.get("hiddenPanels",[]) if k!=new]
+          if old not in hidden: hidden.append(old)
+          order=sidebar.get("panelOrder")
+          updated={**sidebar,"hiddenPanels":hidden}
+          if isinstance(order,list) and old in order:
+              updated["panelOrder"]=[new if k==old else k for k in order if k!=new]
+          ws("frontend/set_user_data",key="sidebar",value=updated)
+          p=ws("get_panels")
+          assert p[new].get("title")=="둘러보기" and p[new].get("show_in_sidebar") is not False
+          assert p[old].get("show_in_sidebar") is False
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]==new
+          assert ws("frontend/get_user_data",key="core")["value"]["default_panel"]==new
+          assert new not in ws("frontend/get_user_data",key="sidebar")["value"]["hiddenPanels"]
+          assert before==[digest("dwains_dashboard"),digest("dwains_more")]
+          assert ws("lovelace/config",url_path=old).get("views") and ws("lovelace/config",url_path=new).get("views")
+          print("VERIFIED_PANELS",json.dumps({k:brief(k,p[k]) for k in (old,new)},ensure_ascii=False))
+          print("VERIFIED_SYSTEM_AND_USER_DEFAULT",new)
+          print("BOTH_DASHBOARD_LAYOUTS_UNCHANGED")
+          w.close()
+          PY
