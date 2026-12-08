@@ -1,0 +1,120 @@
+name: Install independent Dwains More
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/install-dwains-more-independent-20261208.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib,re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=40):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None): return json.loads(raw(p,payload))
+          def connect():
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=100,redirect_limit=0)
+              assert json.loads(w.recv())["type"]=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(w.recv())["type"]=="auth_ok"
+              return w
+          w=connect()
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1
+              w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" failed: "+str(d.get("error",{}).get("code","unknown")))
+                      return d.get("result")
+          def repos():
+              return ws("hacs/repositories/list",categories=["integration"])
+          def normalized(d):
+              s=json.dumps(d,sort_keys=True,ensure_ascii=False,separators=(",",":"))
+              s=s.replace("ddmore-","").replace("/dwains-more/","/dwains-dashboard/").replace("dwains-more/configs/","dwains-dashboard/configs/")
+              return json.loads(s)
+          def layout(d):
+              return {k:v for k,v in normalized(d).items() if k!="installed_version"}
+          def digest(d):
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          old=ws("dwains_dashboard/configuration/get")
+          assert isinstance(old,dict) and old.get("areas"),"Original configuration unavailable"
+          old_layout=layout(old)
+          print("ORIGINAL_LAYOUT",digest(old_layout),"areas",len(old_layout["areas"]),"entity settings",len(old_layout["entities"]))
+          original_name="cleverk2000-code/dwains-lovelace-dashboard"
+          new_name="cleverk2000-code/dwains-lovelace-the-more"
+          target="c753073e17f3f6af1093b09699037d77ce4ab1a0"
+          before=next((x for x in repos() if x["full_name"].lower()==original_name),None)
+          assert before and before["installed"] and before["domain"]=="dwains_dashboard","Original HACS installation not found"
+          print("ORIGINAL_INSTALLED_VERSION",before.get("installed_version"))
+          new=next((x for x in repos() if x["full_name"].lower()==new_name),None)
+          if new is None:
+              ws("hacs/repositories/add",repository=new_name,category="integration")
+              for _ in range(15):
+                  new=next((x for x in repos() if x["full_name"].lower()==new_name),None)
+                  if new: break
+                  time.sleep(2)
+          assert new and new["domain"]=="dwains_more", "New HACS domain mismatch; installation stopped"
+          assert new.get("config_flow") and str(new.get("local_path","")).rstrip("/").endswith("/dwains_more"),"New integration path is not isolated"
+          print("HACS_NEW_DOMAIN",new["domain"],"local path isolated")
+          if not new["installed"] or not str(new.get("installed_version","")).startswith(target[:7]):
+              ws("hacs/repository/download",repository=str(new["id"]),version=target)
+          new=next(x for x in repos() if x["full_name"].lower()==new_name)
+          assert new["installed"] and str(new.get("installed_version","")).startswith(target[:7]),"New installation version not verified"
+          print("HACS_INSTALL_VERIFIED",new["installed_version"])
+          # New integration is configured via its own config flow. Do not reload or restart original.
+          try:
+              entry=api("/api/config/config_entries/flow",{"handler":"dwains_more"})
+              print("CONFIG_FLOW",entry.get("type"),entry.get("reason"))
+              if entry.get("type")=="form":
+                  entry=api("/api/config/config_entries/flow/"+entry["flow_id"],{})
+                  print("CONFIG_FLOW_FINAL",entry.get("type"),entry.get("reason"))
+              assert entry.get("type")=="create_entry" or entry.get("reason") in ("single_instance_allowed","already_configured")
+          except urllib.error.HTTPError as exc:
+              print("CONFIG_FLOW_HTTP",exc.code)
+              raise RuntimeError("Installed independently, but activation requires HA integration discovery/restart") from None
+          for _ in range(18):
+              try:
+                  more=ws("dwains_more/configuration/get")
+                  if isinstance(more,dict) and more.get("areas"): break
+              except RuntimeError:
+                  pass
+              time.sleep(2)
+          else: raise RuntimeError("New configuration websocket did not become available")
+          assert layout(more)==old_layout,"Cloned layout differs from original snapshot"
+          print("EXACT_LAYOUT_MATCH",digest(layout(more)))
+          assert layout(ws("dwains_dashboard/configuration/get"))==old_layout,"Original layout changed"
+          after=next(x for x in repos() if x["full_name"].lower()==original_name)
+          assert after["installed_version"]==before["installed_version"]
+          print("ORIGINAL_UNCHANGED",after["installed_version"])
+          cfg=ws("lovelace/config",url_path="dwains-more")
+          assert cfg.get("dwains_more") and any(v.get("path")=="home" for v in cfg["views"])
+          oldcfg=ws("lovelace/config",url_path="dwains-dashboard")
+          assert oldcfg.get("dwains_dashboard")
+          served=raw("/dwains_more/js/dwains-dashboard.js")
+          assert b"ddmore-homepage-card" in served and b"DD_MORE_LANDSCAPE_V1" in served
+          print("BOTH_DASHBOARDS_VERIFIED","/dwains-dashboard/home","/dwains-more/home")
+          w.close()
+          PY
