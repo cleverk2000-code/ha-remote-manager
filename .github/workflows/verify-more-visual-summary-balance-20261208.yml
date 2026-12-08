@@ -1,0 +1,45 @@
+name: Measure visible summary clearance on both orientations
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-more-visual-summary-balance-20261208.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: npm install --no-save playwright && npx playwright install --with-deps chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > visual-summary-check.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+          const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&token);
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try{
+          const context=await browser.newContext({viewport:{width:1440,height:900}});
+          await context.addInitScript(({origin,token})=>{if(location.origin!==origin)return;localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+          const page=await context.newPage();
+          await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+          const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+          await root.locator('.dd-more-weather-header').waitFor({state:'visible',timeout:60000});
+          await page.waitForFunction(()=>{const find=(n)=>{for(const e of n.querySelectorAll('*')){if(e.localName?.startsWith('ddmore-homepage-card'))return e;if(e.shadowRoot){const p=find(e.shadowRoot);if(p)return p;}}};const h=find(document);return !!h?.badgesCard?.shadowRoot?.querySelector('.dd-header-tabs');},{},{timeout:60000});
+          for(const [w,h] of [[1440,900],[850,530],[390,844],[360,780]]){
+           await page.setViewportSize({width:w,height:h}); await page.waitForTimeout(300);
+           const v=await root.evaluate(e=>{const sr=e.badgesCard.shadowRoot,row=sr.querySelector('.dd-header-tabs'),card=sr.querySelector('ha-card'),tab=row.querySelector('.dd-header-tab'),inner=tab.firstElementChild,rr=card.getBoundingClientRect(),rs=getComputedStyle(row),icon=inner.querySelector('ha-icon'),img=inner.querySelector('img'),status=inner.querySelector('span');const deep=(n)=>{if(!n)return null;const p=n.querySelector?.('path');if(p)return p;for(const x of n.querySelectorAll?.('*')||[]){if(x.shadowRoot){const v=deep(x.shadowRoot);if(v)return v;}}return n.shadowRoot?deep(n.shadowRoot):null;};const p=deep(icon),ir=(p||icon||img).getBoundingClientRect(),range=document.createRange();range.selectNodeContents(status);const tr=range.getBoundingClientRect();return {height:rr.height,top:ir.top-rr.top,bottom:rr.bottom-tr.bottom,padTop:rs.paddingTop,padBottom:rs.paddingBottom,count:row.children.length,overflow:rs.overflowX,iconPath:!!p};});
+           assert(parseFloat(v.padTop)>parseFloat(v.padBottom),'Visual compensation missing');
+           assert(v.count>=4&&v.overflow==='auto','Summary items or horizontal scrolling missing');
+           console.log('VISUAL_SUMMARY_MEASURE',w,h,JSON.stringify(v));
+           if(v.iconPath)assert(Math.abs(v.top-v.bottom)<=7,'Visible clearance still unequal '+JSON.stringify(v));
+          }
+          }finally{await browser.close();}
+          })().catch(e=>{console.error('Visual summary browser test failed:',String(e.message).slice(0,1200));process.exitCode=1;});
+          
+          JS
+          node visual-summary-check.cjs
