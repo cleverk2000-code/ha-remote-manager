@@ -1,0 +1,66 @@
+name: Check current mobile GPS reporting
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-s25-gps-freshness-20261208.yml']
+permissions: {}
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,websocket,time
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert u.scheme=="https" and u.hostname and token and not(u.username or u.password or u.path not in ("","/") or u.query or u.fragment)
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kw):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None,method=None):
+              req=urllib.request.Request(base+p,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method=method)
+              with opener.open(req,timeout=40) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(t,**kw):
+              global i
+              i+=1;w.send(json.dumps({"id":i,"type":t,**kw}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      if not d.get("success"):raise RuntimeError(t+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,math
+          ss={v["entity_id"]:v for v in api("/api/states")}
+          home=ss["zone.home"]["attributes"]
+          def distance(a):
+              try:
+                  x,y=map(math.radians,[a["latitude"],home["latitude"]])
+                  dl=math.radians(a["longitude"]-home["longitude"])
+                  return round(6371000*2*math.asin(min(1,math.sqrt(math.sin((x-y)/2)**2+math.cos(x)*math.cos(y)*math.sin(dl/2)**2))))
+              except (KeyError,TypeError):return None
+          for e in ("sensor.sm_s938n_wi_fi_connection","device_tracker.sm_s938n","device_tracker.s25_combined_presence","person.gangeojin","input_boolean.away_active","input_boolean.away_light_only"):
+              v=ss.get(e,{})
+              a=v.get("attributes",{})
+              state=v.get("state")
+              if e.startswith("sensor."):
+                  state=state if state in ("unknown","unavailable","<unknown ssid>","Not connected","clkkk","Clkkk5g","clkkk5g") else "OTHER_SSID_OR_STATUS"
+              print("LIVE",e,json.dumps({"state":state,"last_changed":v.get("last_changed"),"last_updated":v.get("last_updated"),"last_reported":v.get("last_reported"),"restored":a.get("restored"),"source":a.get("source"),"in_zones":a.get("in_zones"),"gps_accuracy":a.get("gps_accuracy"),"distance_m":distance(a)},ensure_ascii=False))
+          prefix="{% set s = states.sensor.sm_s938n_wi_fi_connection %}"
+          print("WIFI_PREDICATES",api("/api/template",{"template":prefix+"{{ {'ssid_match': s is not none and s.state | lower in ['clkkk5g','clkkk'], 'restored': s.attributes.get('restored',false), 'age': as_timestamp(now()) - as_timestamp(s.last_reported,0), 'last_reported_defined': s.last_reported is defined} }}"}))
+          print("MOBILE_NOTIFY_SERVICES",[k for d in api("/api/services") if d["domain"]=="notify" for k in d["services"] if "s938" in k or "mobile" in k])
+          for e in ws("config/entity_registry/list"):
+              if "sm_s938n" in e["entity_id"] and any(k in e["entity_id"] for k in ("last_update_trigger","high_accuracy","doze_mode","power_save")):
+                  v=ss.get(e["entity_id"],{})
+                  print("DIAG",e["entity_id"],"disabled",e.get("disabled_by"),"state",v.get("state"))
+          w.close()
+          PY
