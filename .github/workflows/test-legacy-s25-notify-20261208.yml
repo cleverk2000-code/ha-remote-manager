@@ -1,0 +1,38 @@
+name: Test exact legacy S25 notification service
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/test-legacy-s25-notify-20261208.yml']
+permissions: {}
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path,payload=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r: return json.load(r)
+          services=next(x["services"] for x in api("/api/services") if x["domain"]=="notify")
+          name="sm_s938n"
+          print("LEGACY_REGISTERED",name in services,flush=True)
+          import urllib.error
+          try:
+              api("/api/services/notify/"+name,{"title":"기존 알림 서비스 테스트","message":"notify.sm_s938n 기존 외출·귀가 알림 경로 테스트입니다."})
+              print("LEGACY_ACCEPTED",flush=True)
+          except urllib.error.HTTPError as exc:
+              print("LEGACY_HTTP_ERROR",exc.code,flush=True)
+              raise
+          PY
