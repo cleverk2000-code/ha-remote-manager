@@ -48,8 +48,16 @@ jobs:
                       if not d.get("success"): raise RuntimeError(kind+" rejected: "+str(d.get("error",{}).get("code"))+" "+str(d.get("error",{}).get("message",""))[:200])
                       return d["result"]
           folder="baeteori"
-          page=ws("dwains_dashboard/more_page/get",foldername=folder)
           pages=ws("dwains_dashboard/more_pages/get")["more_pages"]
+          damaged=False
+          try:
+              page=ws("dwains_dashboard/more_page/get",foldername=folder)
+          except RuntimeError as exc:
+              assert "Invalid JSON in response" in str(exc),str(exc)
+              # Previous write was verified to have produced an invalid surrogate pair; repair only this known page.
+              damaged=True
+              page={**pages[folder],"card":None}
+              print("Repairing previous battery page encoding error")
           assert page["name"]=="배터리" and page["icon"]=="mdi:battery" and page["show_in_navbar"] is True and page["sort_order"]==99
           old=page["card"]
           expected_old={"sensor.bogdomosyeonsenseo_battery","sensor.jubang_jubangmosyeonsenseo_battery","sensor.hwajangsil_mosyeonsenseo_battery","sensor.setagsilcangmun_battery","sensor.roceong_nususenseo_battery_2","sensor.nususenseo_singkeudae_battery_2","sensor.jubang_temperature_humidity_sensor_battery_level","sensor.saeroceongi_battery_level","sensor.st_mqtt_zcl_controls_battery","sensor.st_mqtt_zcl_controls_battery_2","sensor.setagsilmosyeonsenseo_battery"}
@@ -103,8 +111,11 @@ jobs:
           if old==card:
               print("Already configured")
           else:
-              assert isinstance(old,dict) and ((old.get("type")=="entities" and {x.get("entity") for x in old.get("entities",[])}==expected_old) or (old.get("type")=="markdown" and str(old.get("content","")).startswith(setup) and "rows.items" in str(old.get("content","")))),"Battery page changed since audit; no write"
-              assert ws("dwains_dashboard/more_page/get",foldername=folder)==page,"Page changed concurrently"
+              assert damaged or (isinstance(old,dict) and ((old.get("type")=="entities" and {x.get("entity") for x in old.get("entities",[])}==expected_old) or (old.get("type")=="markdown" and str(old.get("content","")).startswith(setup) and "rows.items" in str(old.get("content",""))))),"Battery page changed since audit; no write"
+              if not damaged:
+                  assert ws("dwains_dashboard/more_page/get",foldername=folder)==page,"Page changed concurrently"
+              else:
+                  assert ws("dwains_dashboard/more_pages/get")["more_pages"]==pages,"Page metadata changed"
               args=dict(foldername=folder,name=page["name"],icon=page["icon"],showInNavbar=page["show_in_navbar"],card_data=json.dumps(card,ensure_ascii=False))
               ws("dwains_dashboard/edit_more_page",**args)
           after=ws("dwains_dashboard/more_page/get",foldername=folder)
