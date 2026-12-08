@@ -1,4 +1,4 @@
-name: Match More room title and enlarge main icon
+name: Fit More room temperature and humidity on one line
 on:
   push:
     branches: [main]
@@ -50,7 +50,7 @@ jobs:
           more=layout("dwains_more")
           manager=api("/api/dwain_addon/layout")
           assert manager.get("target")=="dwains_more"
-          target="b6eb2ba65a8a4983e85a885987d90cdcd8042edc"
+          target="2b3c1974130de8a2151c8a7922ec424f4a12f16d"
           name="cleverk2000-code/dwains-lovelace-the-more"
           print("BEFORE_MORE_LAYOUT",more,flush=True)
           installed=False
@@ -84,10 +84,10 @@ jobs:
               else: raise RuntimeError("More install version not confirmed")
               print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
           served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
-          assert b"DD_MORE_ROOM_TITLE_MATCH_V3" in served and b"DD_MORE_LEFT_ROOM_FONT_V1" in served and b"DD_MORE_ALL_TABS_SIDEBAR_V1" in served and b"DD_MORE_BADGE_WIDTH_V2" in served and b"DD_MORE_EQUAL_ROOMS_V1" in served and b"DD_MORE_PORTRAIT_TEXT_V1" in served and b"DD_MORE_BOTTOM_NAV_V1" in served and b'<div class="dd-more-room-controls">' not in served and b"DD_MORE_ROOM_POLISH_V1" in served and b"dd-more-portrait-nav" in served and b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
+          assert b"DD_MORE_SENSOR_FIT_V1" in served and b"DD_MORE_ROOM_TITLE_MATCH_V3" in served and b"DD_MORE_LEFT_ROOM_FONT_V1" in served and b"DD_MORE_ALL_TABS_SIDEBAR_V1" in served and b"DD_MORE_BADGE_WIDTH_V2" in served and b"DD_MORE_EQUAL_ROOMS_V1" in served and b"DD_MORE_PORTRAIT_TEXT_V1" in served and b"DD_MORE_BOTTOM_NAV_V1" in served and b'<div class="dd-more-room-controls">' not in served and b"DD_MORE_ROOM_POLISH_V1" in served and b"dd-more-portrait-nav" in served and b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
           assert b'"ddmore-dwains-card-picker"' in served and b'"ddmore-dwains-blueprint-card-editor"' in served
-          assert b"dwains-more-0d7dad81.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
-          assert raw("/dwains_more/js/dwains-more-0d7dad81.js")==served
+          assert b"dwains-more-19d661ac.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-19d661ac.js")==served
           api("/api/services/dwains_more/reload",{})
           assert more==layout("dwains_more")
           assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
@@ -115,14 +115,14 @@ jobs:
           async function inspect(){return root.evaluate(e=>{
           const sr=e.shadowRoot,rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
           const cards=[...sr.querySelectorAll('.dd-more-selected .dd-more-room-card')];
-          const header=[...sr.querySelectorAll(".dd-area-view-header h2")].find(n=>n.getBoundingClientRect().width>0&&n.getBoundingClientRect().height>0); return {rem,headerFont:header?parseFloat(getComputedStyle(header).fontSize):null,asset:performance.getEntriesByType('resource').some(e=>e.name.includes('dwains-more-0d7dad81.js')),cards:cards.map(c=>{const m=c.querySelector('.dd-more-room-main'),info=c.querySelector('.info'),b=c.getBoundingClientRect(),ir=info.getBoundingClientRect();const font=n=>n?parseFloat(getComputedStyle(n).fontSize):null;return {height:b.height,start:ir.left-b.left,title:font(m.querySelector('h3')),sensors:font(m.querySelector('.sensors')),setpoint:font(m.querySelector('.w-full > span.text-gray')),icon:m.querySelector('ha-icon')?.getBoundingClientRect().width,badgeFlow:getComputedStyle(info).flexWrap,clipped:[...info.querySelectorAll('.info-badge')].filter(n=>{const r=n.getBoundingClientRect();return r.width>0&&(r.left<b.left-2||r.right>b.right+2||r.bottom>b.bottom+2)}).length};})};
+          const header=[...sr.querySelectorAll(".dd-area-view-header h2")].find(n=>n.getBoundingClientRect().width>0&&n.getBoundingClientRect().height>0); return {rem,headerFont:header?parseFloat(getComputedStyle(header).fontSize):null,asset:performance.getEntriesByType('resource').some(e=>e.name.includes('dwains-more-19d661ac.js')),cards:cards.map(c=>{const m=c.querySelector('.dd-more-room-main'),info=c.querySelector('.info'),b=c.getBoundingClientRect(),ir=info.getBoundingClientRect();const font=n=>n?parseFloat(getComputedStyle(n).fontSize):null;const sensor=m.querySelector('.sensors'),range=document.createRange();if(sensor)range.selectNodeContents(sensor);return {sensorWidth:sensor?.clientWidth,sensorTextWidth:sensor?range.getBoundingClientRect().width:null,sensorTextHeight:sensor?range.getBoundingClientRect().height:null,sensorHeight:sensor?.getBoundingClientRect().height,sensorWrap:sensor?getComputedStyle(sensor).whiteSpace:null,height:b.height,start:ir.left-b.left,title:font(m.querySelector('h3')),sensors:font(m.querySelector('.sensors')),setpoint:font(m.querySelector('.w-full > span.text-gray')),icon:m.querySelector('ha-icon')?.getBoundingClientRect().width,badgeFlow:getComputedStyle(info).flexWrap,clipped:[...info.querySelectorAll('.info-badge')].filter(n=>{const r=n.getBoundingClientRect();return r.width>0&&(r.left<b.left-2||r.right>b.right+2||r.bottom>b.bottom+2)}).length};})};
           });}
-          for(const [width,height] of [[1440,900],[740,340]]){
+          for(const [width,height] of [[1440,900],[1024,650],[740,340],[600,320]]){
           await page.setViewportSize({width,height});await page.waitForTimeout(1000);
           const s=await inspect();console.log('ROOM_FONT_GEOMETRY',width,JSON.stringify(s));
           assert(s.asset&&s.cards.length===7);
-          for(const c of s.cards){assert(s.headerFont!==null&&Math.abs(c.title-s.headerFont)<.15,"Title differs from detail header");if(c.sensors!==null)assert(Math.abs(c.sensors-1.02*s.rem)<.15);assert(Math.abs(c.icon-2.3*s.rem)<1);assert(c.badgeFlow==='wrap'&&!c.clipped);}
-          assert(Math.max(...s.cards.map(c=>c.height))-Math.min(...s.cards.map(c=>c.height))<=1.1,'Unequal heights');
+          for(const c of s.cards){assert(s.headerFont!==null&&Math.abs(c.title-s.headerFont)<.15,"Title differs from detail header");if(c.sensors!==null){assert(c.sensors<=1.02*s.rem+.05&&c.sensors>0);assert(c.sensorWrap==='nowrap'&&c.sensorTextWidth<=c.sensorWidth+.1&&c.sensorTextHeight<=c.sensorHeight+2,'Sensor text overflow '+JSON.stringify(c));}assert(Math.abs(c.icon-2.3*s.rem)<1);assert(c.badgeFlow==='wrap'&&!c.clipped);}
+          const rows=s.cards.filter(c=>c.sensors!==null);assert(Math.max(...rows.map(c=>c.sensors))-Math.min(...rows.map(c=>c.sensors))<.05,'Different sensor sizes'); if(rows[0].sensors<1.02*s.rem-.2)assert(Math.max(...rows.map(c=>c.sensorTextWidth/c.sensorWidth))>.97,'Unnecessary font reduction'); assert(Math.max(...s.cards.map(c=>c.height))-Math.min(...s.cards.map(c=>c.height))<=1.1,'Unequal heights');
           assert(Math.max(...s.cards.map(c=>c.start))-Math.min(...s.cards.map(c=>c.start))<=1.1,'Unequal badge starts');
           }
           console.log('ROOM_FONT_CHECK_PASSED');
