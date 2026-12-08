@@ -45,7 +45,7 @@ jobs:
               while True:
                   d=json.loads(w.recv())
                   if d.get("id")==i:
-                      if not d.get("success"): raise RuntimeError(kind+" rejected: "+str(d.get("error",{}).get("code")))
+                      if not d.get("success"): raise RuntimeError(kind+" rejected: "+str(d.get("error",{}).get("code"))+" "+str(d.get("error",{}).get("message",""))[:200])
                       return d["result"]
           folder="baeteori"
           page=ws("dwains_dashboard/more_page/get",foldername=folder)
@@ -92,7 +92,7 @@ jobs:
           | 기기 | 배터리 |
           | :--- | ---: |
           {% for r in rows.items | sort(attribute='level') -%}
-          | {{ '🟢' if r.level >= 60 and r.level <= 100 else ('🟠' if r.level >= 20 and r.level < 60 else ('🔴' if r.level >= 0 and r.level < 20 else '⚪')) }} {{ r.name | replace('|','&#124;') }} | {{ (r.value ~ '%') if r.level <= 100 else ('연결 끊김' if r.value == 'unavailable' else '확인 불가') }} |
+          | {{ '✓' if r.level >= 60 and r.level <= 100 else ('△' if r.level >= 20 and r.level < 60 else ('⚠' if r.level >= 0 and r.level < 20 else '○')) }} {{ r.name | replace('|','&#124;') }} | {{ (r.value ~ '%') if r.level <= 100 else ('연결 끊김' if r.value == 'unavailable' else '확인 불가') }} |
           {% endfor %}"""
               template=setup+body
               rendered=render(template)
@@ -103,7 +103,7 @@ jobs:
           if old==card:
               print("Already configured")
           else:
-              assert isinstance(old,dict) and old.get("type")=="entities" and {x.get("entity") for x in old.get("entities",[])}==expected_old,"Battery page changed since audit; no write"
+              assert isinstance(old,dict) and ((old.get("type")=="entities" and {x.get("entity") for x in old.get("entities",[])}==expected_old) or (old.get("type")=="markdown" and str(old.get("content","")).startswith(setup) and "rows.items" in str(old.get("content","")))),"Battery page changed since audit; no write"
               assert ws("dwains_dashboard/more_page/get",foldername=folder)==page,"Page changed concurrently"
               args=dict(foldername=folder,name=page["name"],icon=page["icon"],showInNavbar=page["show_in_navbar"],card_data=json.dumps(card,ensure_ascii=False))
               ws("dwains_dashboard/edit_more_page",**args)
