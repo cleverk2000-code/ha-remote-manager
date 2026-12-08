@@ -1,0 +1,70 @@
+name: Browser verify Dwains More
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/test-dwains-more-browser-20261208.yml']
+permissions: {}
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > browser-check.cjs <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()), token=process.env.HA_TOKEN.trim();
+           assert(base.protocol==='https:'&&!base.username&&!base.password&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           const context=await browser.newContext({viewport:{width:740,height:340},deviceScaleFactor:2,isMobile:true,hasTouch:true});
+           await context.addInitScript(({origin,token})=>{
+             if(location.origin!==origin)return;
+             localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:315360000,expires_at:Date.now()+315360000000,hassUrl:origin,clientId:origin+'/'}));
+           },{origin:base.origin,token});
+           const page=await context.newPage();
+           const errors=[];
+           const redact=s=>String(s).split(token).join('[redacted]').split(base.origin).join('[HA]').slice(0,400);
+           page.on('pageerror',e=>errors.push(redact(e.message)));
+           page.on('console',m=>{if(m.type()==='error'||m.type()==='warning')errors.push(redact(m.text()));});
+           async function inspect(){
+            return page.evaluate(()=>{
+             function deep(root,sel,out=[]){if(!root)return out; for(const n of root.querySelectorAll('*')){if(n.matches(sel))out.push(n);if(n.shadowRoot)deep(n.shadowRoot,sel,out);}return out;}
+             const visible=e=>{let n=e;while(n){if(n.nodeType===1){const s=getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden')return false;}n=n.parentNode||n.host;}const r=e.getBoundingClientRect();return r.width>0&&r.height>0;};
+             const errors=deep(document,'hui-error-card').filter(visible).map(e=>({message:(e.error||e._error||e.shadowRoot?.textContent||e.textContent||'').toString().slice(0,240),type:e.config?.type||e._config?.type||null}));
+             const root=deep(document,'ddmore-homepage-card,ddmore-homepage-card-ddfix').find(visible);
+             const get=s=>root?.shadowRoot?.querySelector(s);
+             const rect=e=>{if(!e)return null;let r=e.getBoundingClientRect();return {x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),display:getComputedStyle(e).display};};
+             const columns=get('.dd-homepage-columns'),left=get('.dd-more-overview'),right=get('.dd-more-detail');
+             return {path:location.pathname,hash:location.hash,width:innerWidth,height:innerHeight,errors,registered:['ddmore-homepage-card','ddmore-devices-card','ddmore-dwains-house-information-card','ddmore-dwains-notification-card','ddmore-dwains-card-picker'].map(n=>[n,!!customElements.get(n)]),rooms:root?.shadowRoot?.querySelectorAll('.area-button[data-area-id]').length||0,columns:rect(columns),grid:columns?getComputedStyle(columns).gridTemplateColumns:null,left:rect(left),right:rect(right),room:rect(get('.dd-area-view.block')),summary:rect(get('.dd-more-home-summary')),device:deep(document,'ddmore-devices-card,ddmore-devices-card-ddfix').some(visible)};
+            });
+           }
+           async function open(path){
+             await page.goto(base.origin+path,{waitUntil:'domcontentloaded',timeout:60000});
+             await page.waitForFunction(()=>document.querySelector('home-assistant')?.hass?.connection?.connected===true,{},{timeout:45000}).catch(()=>{});
+             await page.waitForTimeout(6000);
+             return inspect();
+           }
+           try {
+             const home=await open('/dwains-more/home');
+             console.log('MOBILE_HOME',JSON.stringify(home));
+             if(home.rooms){
+                const room=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').locator('.area-button[data-area-id]').first();
+                await room.click({timeout:10000});
+                await page.waitForTimeout(3500);
+                const detail=await inspect();console.log('MOBILE_ROOM',JSON.stringify(detail));
+                if(detail.columns&&detail.left&&detail.right)console.log('SPLIT_CHECK',detail.columns.display==='grid'&&detail.right.width>0&&detail.right.x>=detail.left.x+detail.left.width-5);
+             }
+             const devices=await open('/dwains-more/devices');console.log('MOBILE_DEVICES',JSON.stringify(devices));
+             await page.setViewportSize({width:1280,height:800});
+             const desktop=await open('/dwains-more/home');console.log('DESKTOP_HOME',JSON.stringify(desktop));
+             const original=await open('/dwains-dashboard/home');console.log('ORIGINAL_ERRORS',JSON.stringify(original.errors));
+             console.log('BROWSER_ERRORS',JSON.stringify([...new Set(errors)].slice(0,30)));
+           }finally{await browser.close();}
+          })().catch(e=>{console.error('Browser check failed',String(e.message).slice(0,200));process.exitCode=1;});
+          JS
+          node browser-check.cjs
