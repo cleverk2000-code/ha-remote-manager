@@ -1,0 +1,103 @@
+name: All ST MQTT families read-only health audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-all-mqtt-families-20261208.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time,collections,re,urllib.request,websocket
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              with op.open(urllib.request.Request(base+path,headers={"Authorization":"Bearer "+token}),timeout=20) as r:return r.read().decode()
+          def logs():
+              try:return get("/api/hassio/addons/core_mosquitto/logs").splitlines()
+              except Exception as e:print("BROKER_LOG_UNAVAILABLE",type(e).__name__,str(e)[:100]);return []
+          def summarize_logs(lines,label):
+              stats=collections.defaultdict(collections.Counter)
+              for l in lines:
+                  m=re.search(r"\bstd-[0-9a-f]{8}\b",l)
+                  if not m:continue
+                  if "New client connected" in l:stats[m[0]]["connect"]+=1
+                  elif "disconnected" in l:stats[m[0]]["disconnect"]+=1
+                  elif "already connected" in l:stats[m[0]]["duplicate"]+=1
+                  elif "keepalive" in l.lower():stats[m[0]]["keepalive"]+=1
+                  if "disconnected" in l or "already connected" in l:
+                      print("BROKER_EVENT",label,l[:250])
+              print("BROKER_COUNTS",label,json.dumps(stats))
+          ws=websocket.create_connection(base.replace("https://","wss://",1)+"/api/websocket",timeout=10)
+          ws.recv();ws.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(ws.recv())["type"]=="auth_ok"
+          def call(i,t,**kw):
+              ws.send(json.dumps(dict(id=i,type=t,**kw)))
+              while True:
+                  m=json.loads(ws.recv())
+                  if m.get("id")==i and m.get("type")=="result":return m
+          r=call(1,"config/entity_registry/list");assert r["success"]
+          registry=r["result"]
+          families=collections.defaultdict(list)
+          for e in registry:
+              if e.get("platform")!="mqtt":continue
+              m=re.match(r"std_st-direct_([^_]+)_([^_]+)_([0-9a-f-]{36})_",e.get("unique_id",""))
+              if not m:continue
+              site,family,device=m.groups()
+              families[(site,family)].append((e["entity_id"],device,e.get("disabled_by")))
+          def states(label):
+              st={s["entity_id"]:s for s in json.loads(get("/api/states"))}
+              for (site,fam),entries in sorted(families.items()):
+                  enabled=[e for e in entries if not e[2]]
+                  counts=collections.Counter("missing" if e not in st else st[e]["state"] if st[e]["state"] in ("unknown","unavailable") else "available" for e,_,_ in enabled)
+                  h=7
+                  for b in ("st-direct/"+site+"/"+fam).encode():h=(h*131+b)%2147483647
+                  print("FAMILY_STATE",label,json.dumps({"site":site,"family":fam,"client":"std-%08x"%h,"devices":len({d for e,d,_ in enabled}),"enabled":len(enabled),"disabled":len(entries)-len(enabled),"counts":counts},ensure_ascii=False),flush=True)
+                  for e,d,_ in enabled:
+                      s=st.get(e,{})
+                      print("ENTITY",label,fam,e,s.get("state","missing") if s.get("state") in ("unknown","unavailable","on","off","open","closed","missing") else "value_present",s.get("last_updated",""),flush=True)
+          states("before")
+          before=logs();summarize_logs(before,"before")
+          topics=["st-direct/+/+/availability","st-direct/+/+/heartbeat","st-direct/+/+/+/available","st-direct/+/+/+/+/state/+"]
+          for i,t in enumerate(topics,10):ws.send(json.dumps({"id":i,"type":"mqtt/subscribe","topic":t,"qos":0}))
+          samples=collections.defaultdict(lambda:{"global":None,"global_changes":collections.Counter(),"heartbeat":0,"heart_times":[],"devices":{},"state_live":0,"state_retained":0,"state_topics":set(),"live_state_topics":set()})
+          start=time.monotonic();deadline=start+38
+          ws.settimeout(2)
+          while time.monotonic()<deadline:
+              try:m=json.loads(ws.recv())
+              except websocket.WebSocketTimeoutException:continue
+              if m.get("type")=="result":
+                  print("SUBSCRIBE",m.get("id"),m.get("success"),m.get("error",{}).get("code"));continue
+              if m.get("type")!="event":continue
+              e=m.get("event",{});t=e.get("topic","").split("/")
+              if len(t)<4 or t[0]!="st-direct":continue
+              d=samples[(t[1],t[2])];p=e.get("payload","");retain=e.get("retain",False)
+              if len(t)==4 and t[3]=="availability":
+                  d["global"]=p;d["global_changes"][p]+=1
+              elif len(t)==4 and t[3]=="heartbeat":
+                  if not retain:
+                      d["heartbeat"]+=1;d["heart_times"].append(round(time.monotonic()-start,1))
+              elif len(t)==5 and t[4]=="available":d["devices"][t[3]]=p
+              elif len(t)==7 and t[5]=="state":
+                  d["state_topics"].add("/".join(t[3:]))
+                  d["state_retained" if retain else "state_live"]+=1
+                  if not retain:d["live_state_topics"].add("/".join(t[3:]))
+          ws.close()
+          for (site,fam),d in sorted(samples.items()):
+              print("FAMILY_MQTT",json.dumps({"site":site,"family":fam,"global":d["global"],"global_changes":d["global_changes"],"heartbeat":d["heartbeat"],"heartbeat_seconds":d["heart_times"],"device_availability":collections.Counter(d["devices"].values()),"state_live":d["state_live"],"state_retained":d["state_retained"],"state_topics":len(d["state_topics"]),"live_state_topics":len(d["live_state_topics"])},ensure_ascii=False),flush=True)
+          states("after")
+          after=logs();summarize_logs([l for l in after if l not in set(before)],"new")
+          print("READ_ONLY_COMPLETE",flush=True)
+          PY
