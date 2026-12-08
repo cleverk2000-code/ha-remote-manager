@@ -1,0 +1,194 @@
+name: Replace bathroom lighting with simple motion and manual vacancy rules
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/replace-bathroom-motion-simple-20261208.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=45) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          import math
+          path="/api/config/automation/config/1795960755275"
+          entity="automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          p="binary_sensor.hwajangsil_mosyeonsenseo_presence"
+          l1="light.hwajangsil_jeondeung_switch"
+          l2="light.hwajangsil_jeondeung_switch_2"
+          lights=[l1,l2]
+          old=api(path)
+          assert old["id"]=="1795960755275" and "화장실 재실" in old["alias"]
+          assert api("/api/states/"+entity)["state"]=="on"
+          ss={s["entity_id"]:s for s in api("/api/states")}
+          assert all(e in ss for e in [p,l1,l2])
+          assert ss["input_boolean.away_processing"]["state"]=="off"
+          # Keep only the established external away / all-off inhibit for automatic lighting.
+          blocked="not (is_state('input_boolean.away_active','off') and is_state('input_boolean.away_light_only','off') and is_state('input_boolean.away_processing','off') and state_attr('automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe','current') | int(0) == 0)"
+          def t(x):return "{{ "+x+" }}"
+          def cond(x):return {"condition":"template","value_template":t(x)}
+          def var(**x):return {"variables":x}
+          def choose(x,yes,no=None):
+              d={"if":[cond(x)],"then":yes}
+              if no is not None:d["else"]=no
+              return d
+          def state(e):return "states('"+e+"')"
+          def stamp(e):return "as_timestamp(states['"+e+"'].last_changed,0)"
+          def on(e):return "is_state('"+e+"','on')"
+          def off(e):return "is_state('"+e+"','off')"
+          valid=" and ".join(state(e)+" in ['on','off']" for e in [p,l1,l2])
+          both_off=off(l1)+" and "+off(l2)
+          any_on="("+on(l1)+" or "+on(l2)+")"
+          # An automatic-owned light is recognized only for the particular confirmed ON transition.
+          # Manual ON, loss/recovery, or a fresh ON transition cannot inherit old automatic ownership.
+          owned1="("+on(l1)+" and auto1 | float(0) > 0 and auto1 | float(0) == "+stamp(l1)+")"
+          owned2="("+on(l2)+" and auto2 | float(0) > 0 and auto2 | float(0) == "+stamp(l2)+")"
+          m1="("+on(l1)+" and not "+owned1+")"
+          m2="("+on(l2)+" and not "+owned2+")"
+          manual="("+m1+" or "+m2+")"
+          manual_deadline="[manual_until | float(0), ("+stamp(l1)+" + 1200 if "+m1+" else 0), ("+stamp(l2)+" + 1200 if "+m2+" else 0)] | max"
+          vacancy=stamp(p)
+          deadline="(["+vacancy+" + 1200, "+manual_deadline+"] | max if "+manual+" else "+vacancy+" + 15)"
+          due=valid+" and "+off(p)+" and "+any_on+" and as_timestamp(now()) >= "+deadline
+          auto_gate=valid+" and "+on(p)+" and "+both_off+" and not ("+blocked+")"
+          observe="["+",".join([state(e) for e in [p,l1,l2]]+[stamp(e) for e in [p,l1,l2]]+[state(e) for e in ["input_boolean.away_active","input_boolean.away_light_only","input_boolean.away_processing"]]+["state_attr('automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe','current') | int(0)"])+"]"
+          initial=var(auto1=0,auto2=0,manual_until=0,retry_at=0,attempts=0,
+              prev_motion=t(state(p)),prev_motion_stamp=t(stamp(p)),
+              request_on=t("trigger is defined and trigger.id == 'motion'"),observed=[],
+              targets=[],request_time=0,cutoff_snapshot=[])
+          seq=[
+              var(observed=t(observe)),
+              # Clear automatic ownership on OFF, invalid state, or a different ON timestamp.
+              var(auto1=t("auto1 if "+owned1+" else 0"),auto2=t("auto2 if "+owned2+" else 0")),
+              # The start trigger supplies the first valid rising edge; subsequent ones are observed inside the loop.
+              var(request_on=t("request_on or (prev_motion == 'off' and "+on(p)+" and prev_motion_stamp != "+stamp(p)+")")),
+              var(prev_motion=t(state(p)),prev_motion_stamp=t(stamp(p))),
+              choose("request_on and "+auto_gate,[
+                  var(targets=t("['"+l1+"','"+l2+"'] if 7 <= now().hour < 21 else ['"+l2+"']"),request_time=t("as_timestamp(now())")),
+                  choose(auto_gate,[
+                      {"action":"light.turn_on","target":{"entity_id":t("targets")},"continue_on_error":True},
+                      {"wait_template":t("(expand(targets) | selectattr('state','eq','on') | list | count == targets | count) or not ("+valid+") or ("+blocked+")"),"timeout":"00:00:06","continue_on_timeout":True},
+                      var(auto1=t(stamp(l1)+" if '"+l1+"' in targets and "+on(l1)+" and "+stamp(l1)+" >= request_time else 0"),auto2=t(stamp(l2)+" if '"+l2+"' in targets and "+on(l2)+" and "+stamp(l2)+" >= request_time else 0"))
+                  ])
+              ]),
+              var(request_on=False),
+              # Once either light is manual, neither is touched by 15-second automation.
+              var(manual_until=t("("+manual_deadline+") if "+manual+" else 0")),
+              choose("not ("+due+")",[var(retry_at=0,attempts=0)]),
+              choose(due+" and as_timestamp(now()) >= retry_at | float(0)",[
+                  var(cutoff_snapshot=t(observe),targets=t("expand(['"+l1+"','"+l2+"']) | selectattr('state','eq','on') | map(attribute='entity_id') | list")),
+                  # Recheck immediately: no OFF if motion returns, a manual light changes, or a target becomes unavailable.
+                  choose(due+" and "+observe+" == cutoff_snapshot and targets | count > 0",[
+                      {"action":"light.turn_off","target":{"entity_id":t("targets")},"continue_on_error":True},
+                      var(attempts=t("attempts | int(0) + 1")),
+                      var(retry_at=t("as_timestamp(now()) + (30 if attempts | int(0) >= 3 else 2)"))
+                  ])
+              ]),
+              # Nothing illuminated and no pending turn-on: end cleanly. A new motion or manual ON starts another run.
+              choose(both_off,[{"stop":"Both bathroom lights off"}]),
+              # State changes wake immediately; deadlines wake only when needed. No continuous short polling.
+              {"wait_template":t(observe+" != observed"),"timeout":{"seconds":"{% set clock = as_timestamp(now()) %}{% if "+valid+" and "+off(p)+" and "+any_on+" %}{{ [0.25, ([("+deadline+"), retry_at | float(0), clock + 0.25] | max) - clock] | max }}{% else %}60{% endif %}"},"continue_on_timeout":True}
+          ]
+          cfg={
+              "id":old["id"],"alias":old["alias"],
+              "description":"단일 재실 조명 자동화. 07:00~21:00 재실 감지 시 전등1·2, 그 외 전등2 점등. 재실 중 유지, 연속 미재실 15초 후 자동 점등 소등. 전등 하나라도 수동 점등이면 자동 점등·15초 소등 금지. 수동 점등 및 재실 해제 시각 중 늦은 시각부터 연속 미재실 20분 후 전체 소등. unknown/unavailable 시 조명 명령 보류, 정상 복구 후 재판단. 기존 외출/일괄소등 중 재점등 방지 유지. 습도 로직/추가 헬퍼 없음.",
+              "triggers":[
+                  {"trigger":"state","entity_id":p,"from":"off","to":"on","id":"motion"},
+                  {"trigger":"state","entity_id":p,"from":"on","to":"off","id":"vacancy"},
+                  {"trigger":"state","entity_id":lights,"from":"off","to":"on","id":"manual_or_auto_on"},
+                  {"trigger":"state","entity_id":lights,"from":["unknown","unavailable"],"to":"on","id":"recover"},
+                  {"trigger":"homeassistant","event":"start","id":"recover"},
+                  {"trigger":"event","event_type":"automation_reloaded","id":"recover"},
+                  {"trigger":"time_pattern","minutes":"/1","id":"recover"}
+              ],
+              "conditions":[cond("(trigger is defined and trigger.id == 'motion' and "+valid+" and "+both_off+") or "+any_on)],
+              "actions":[initial,{"repeat":{"while":[cond("true")],"sequence":seq}}],
+              "mode":"single","max_exceeded":"silent","trace":{"stored_traces":20}
+          }
+          # Validate the exact runtime expressions in HA, including live render of state-dependent templates.
+          pre="{% set auto1=0 %}{% set auto2=0 %}{% set manual_until=0 %}{% set retry_at=0 %}{% set observed=[] %}"
+          for expression in (valid,owned1,owned2,manual,manual_deadline,deadline,due,auto_gate,observe):
+              api("/api/template",{"template":pre+t(expression)})
+          # Use the exact same decision expressions, substituted with synthetic state and transition timestamps.
+          def simulated(expression):
+              for e,n in [(p,"p"),(l1,"l1"),(l2,"l2")]:
+                  expression=expression.replace(state(e),n).replace(stamp(e),n+"_ts").replace(on(e),n+" == 'on'").replace(off(e),n+" == 'off'")
+              return expression.replace("as_timestamp(now())","clock").replace(blocked,"blocked")
+          def simulate(expr,expected,**overrides):
+              d=dict(p="off",l1="on",l2="on",p_ts=1000,l1_ts=990,l2_ts=990,auto1=990,auto2=990,manual_until=0,clock=1015,blocked=False)
+              d.update(overrides)
+              pre="".join("{% set "+k+" = "+json.dumps(v)+" %}" for k,v in d.items())
+              result=api("/api/template",{"template":pre+t(simulated(expr))}).strip().lower()
+              assert result==str(expected).lower(),(expected,result,overrides)
+          # Automatic timing, occupancy/retrigger, manual reset, mixed ownership, stale / invalid sensors.
+          cases=[
+              (due,False,dict(clock=1014)),
+              (due,True,dict(clock=1015)),
+              (due,False,dict(p="on",clock=9999)),
+              (due,False,dict(p_ts=2000,clock=2014)),
+              (due,True,dict(p_ts=2000,clock=2015)),
+              (due,False,dict(auto1=0,auto2=0,clock=2199)),
+              (due,True,dict(auto1=0,auto2=0,clock=2200)),
+              (due,False,dict(auto1=0,l1_ts=2100,clock=2200)),
+              (due,True,dict(auto1=0,l1_ts=2100,clock=3300)),
+              (due,False,dict(auto2=0,l2_ts=2199,clock=3398)),
+              (due,True,dict(auto2=0,l2_ts=2199,clock=3399)),
+              (due,False,dict(auto1=0,l1_ts=1100,p_ts=3000,clock=4199)),
+              (due,True,dict(auto1=0,l1_ts=1100,p_ts=3000,clock=4200)),
+              (due,False,dict(auto1=0,manual_until=5000,clock=4999)),
+              (due,True,dict(auto1=0,manual_until=5000,clock=5000)),
+              (due,False,dict(l1_ts=1010,clock=1015)),
+              (due,False,dict(p="unavailable",clock=9999)),
+              (due,False,dict(p="unknown",clock=9999)),
+              (due,False,dict(l2="unavailable",clock=9999)),
+              (due,False,dict(l1="unknown",clock=9999)),
+              (auto_gate,True,dict(p="on",l1="off",l2="off")),
+              (auto_gate,False,dict(p="on",l1="on",l2="off")),
+              (auto_gate,False,dict(p="on",l1="off",l2="on")),
+              (auto_gate,False,dict(p="unavailable",l1="off",l2="off")),
+              (auto_gate,False,dict(p="on",l1="unavailable",l2="off")),
+              (auto_gate,False,dict(p="on",l1="off",l2="off",blocked=True))
+          ]
+          for expression,expected,overrides in cases:simulate(expression,expected,**overrides)
+          # Verify daytime boundary expression separately in HA.
+          for hour,count in [(0,1),(6,1),(7,2),(20,2),(21,1),(23,1)]:
+              result=api("/api/template",{"template":"{% set h = "+str(hour)+" %}{{ (['one','two'] if 7 <= h < 21 else ['two']) | count }}"}).strip()
+              assert result==str(count)
+          assert "humidity" not in json.dumps(cfg).lower() and "hold_until" not in json.dumps(cfg)
+          assert api(path)==old
+          assert api("/api/states/input_boolean.away_processing")["state"]=="off"
+          print("BATHROOM_SIMPLE_TIMING_TESTS_PASSED",len(cases)+6,flush=True)
+          changed=False
+          try:
+              api(path,cfg);changed=True
+              saved=api(path)
+              assert all(saved.get(k)==v for k,v in cfg.items()),"Save mismatch"
+              assert api("/api/states/"+entity)["state"]=="on"
+              check=api("/api/config/core/check_config",{})
+              assert check.get("result")=="valid","Config invalid"
+          except Exception:
+              if changed:api(path,old)
+              raise
+          print("BATHROOM_SIMPLE_REPLACEMENT_VERIFIED_SAME_ID_NO_HELPERS_NO_DIRECT_LIGHT_COMMANDS",flush=True)
+          PY
