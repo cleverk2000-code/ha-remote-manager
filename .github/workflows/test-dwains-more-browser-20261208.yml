@@ -36,17 +36,19 @@ jobs:
              function deep(root,sel,out=[]){if(!root)return out; for(const n of root.querySelectorAll('*')){if(n.matches(sel))out.push(n);if(n.shadowRoot)deep(n.shadowRoot,sel,out);}return out;}
              const visible=e=>{let n=e;while(n){if(n.nodeType===1){const s=getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden')return false;}n=n.parentNode||n.host;}const r=e.getBoundingClientRect();return r.width>0&&r.height>0;};
              const errors=deep(document,'hui-error-card').filter(visible).map(e=>({message:(e.error||e._error||e.shadowRoot?.textContent||e.textContent||'').toString().slice(0,240),type:e.config?.type||e._config?.type||null}));
-             const root=deep(document,'ddmore-homepage-card,ddmore-homepage-card-ddfix').find(visible);
+             const roots=deep(document,'ddmore-homepage-card,ddmore-homepage-card-ddfix,homepage-card,homepage-card-ddfix');
+             const root=roots.find(visible)||roots[0];
              const get=s=>root?.shadowRoot?.querySelector(s);
              const rect=e=>{if(!e)return null;let r=e.getBoundingClientRect();return {x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),display:getComputedStyle(e).display};};
              const columns=get('.dd-homepage-columns'),left=get('.dd-more-overview'),right=get('.dd-more-detail');
-             return {authenticated:!!document.querySelector('home-assistant')?.hass?.states,path:location.pathname,hash:location.hash,width:innerWidth,height:innerHeight,errors,registered:['ddmore-homepage-card','ddmore-devices-card','ddmore-dwains-house-information-card','ddmore-dwains-notification-card','ddmore-dwains-card-picker'].map(n=>[n,!!customElements.get(n)]),rooms:root?.shadowRoot?.querySelectorAll('.area-button[data-area-id]').length||0,columns:rect(columns),grid:columns?getComputedStyle(columns).gridTemplateColumns:null,left:rect(left),right:rect(right),room:rect(get('.dd-area-view.block')),summary:rect(get('.dd-more-home-summary')),device:deep(document,'ddmore-devices-card,ddmore-devices-card-ddfix').some(visible)};
+             return {roots:roots.map(e=>({tag:e.localName,visible:visible(e),text:e.shadowRoot?.textContent?.slice(0,100),state:e.data?.length,selected:e.selectedArea})),tree:deep(document,'home-assistant,home-assistant-main,ha-panel-lovelace,hui-root,hui-view,ddmore-dwains-dashboard-layout,hui-error-card,ha-card').slice(0,20).map(e=>[e.localName,visible(e)]),body:document.body.innerText.slice(0,100),authenticated:!!document.querySelector('home-assistant')?.hass?.states,path:location.pathname,hash:location.hash,width:innerWidth,height:innerHeight,errors,registered:['ddmore-homepage-card','ddmore-devices-card','ddmore-dwains-house-information-card','ddmore-dwains-notification-card','ddmore-dwains-card-picker'].map(n=>[n,!!customElements.get(n)]),rooms:root?.shadowRoot?.querySelectorAll('.area-button[data-area-id]').length||0,columns:rect(columns),grid:columns?getComputedStyle(columns).gridTemplateColumns:null,left:rect(left),right:rect(right),room:rect(get('.dd-area-view.block')),summary:rect(get('.dd-more-home-summary')),device:deep(document,'ddmore-devices-card,ddmore-devices-card-ddfix').some(visible)};
             });
            }
            async function open(path){
              await page.goto(base.origin+path,{waitUntil:'domcontentloaded',timeout:60000});
              await page.waitForFunction(()=>!!document.querySelector('home-assistant')?.hass?.states,{},{timeout:25000}).catch(()=>{});
              await page.waitForTimeout(3000);
+             if(path.endsWith('/home')&&path.startsWith('/dwains-more'))await page.waitForFunction(()=>{function find(r){if(!r)return false;for(const n of r.querySelectorAll('*')){if(n.matches('.area-button[data-area-id]'))return true;if(n.shadowRoot&&find(n.shadowRoot))return true;}return false;}return find(document);},{},{timeout:20000}).catch(()=>{});
              return inspect();
            }
            try {
@@ -56,7 +58,7 @@ jobs:
              if(home.rooms){
                 const room=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').locator('.area-button[data-area-id]').first();
                 await room.click({timeout:10000});
-                await page.waitForTimeout(3500);
+                await page.waitForTimeout(1200);
                 const detail=await inspect();console.log('MOBILE_ROOM',JSON.stringify(detail));
                 if(detail.columns&&detail.left&&detail.right)console.log('SPLIT_CHECK',detail.columns.display==='grid'&&detail.right.width>0&&detail.right.x>=detail.left.x+detail.left.width-5);
              }
