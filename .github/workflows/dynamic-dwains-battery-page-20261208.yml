@@ -100,7 +100,7 @@ jobs:
             {%- set icon = 'mdi:motion-sensor' if ('모션' in name or 'motion' in e or 'mosyeon' in e) else ('mdi:water-alert' if ('누수' in name or 'nusu' in e) else ('mdi:window-open-variant' if ('창문' in name or 'cangmun' in e) else ('mdi:thermometer-water' if ('온습도' in name or 'temperature_humidity' in e) else ('mdi:gesture-tap-button' if ('버튼' in name or 'button' in e or 'zcl_controls' in e) else ('mdi:light-switch' if ('스위치' in name or 'seuwici' in e) else 'mdi:devices'))))) -%}
             {%- set rows.items = rows.items + [dict(name=name, value=value, level=value|float(101), icon=icon)] -%}
           {%- endfor %}
-          <table width="100%"><thead><tr><th align="left">기기</th><th align="right" width="30%">배터리</th></tr></thead><tbody>
+          <table width="100%"><thead><tr><th align="center">기기</th><th align="center" width="30%">배터리</th></tr></thead><tbody>
           {% for r in rows.items | sort(attribute='level') -%}
           {%- set valid = 0 <= r.level <= 100 -%}
           {%- set step = ((r.level / 10) | round(0, 'floor') | int) * 10 if valid else 0 -%}
@@ -111,7 +111,7 @@ jobs:
               template=setup+body
               rendered=render(template)
               assert "거실조명스위치" in rendered and "주방조명스위치" in rendered and "새로청이 배터리" not in rendered and "SM-S938N" not in rendered
-              assert rendered.count("<ha-icon") == 2 * len(ids) and "mdi:battery" in rendered and rendered.count("<tr>")==len(ids)+1 and '<table width="100%">' in rendered and rendered.strip().endswith("</tbody></table>"), "Icon and table width output validation failed"
+              assert rendered.count("<ha-icon") == 2 * len(ids) and "mdi:battery" in rendered and '<th align="center">기기</th><th align="center" width="30%">배터리</th>' in rendered and rendered.count("<tr>")==len(ids)+1 and '<table width="100%">' in rendered and rendered.strip().endswith("</tbody></table>"), "Icon and table width output validation failed"
               print("Verified native markdown template output",rendered)
               card={"type":"markdown","content":template}
               mode="native markdown"
