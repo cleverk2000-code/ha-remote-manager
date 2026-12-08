@@ -34,6 +34,9 @@ jobs:
           for e in ("update.dwains_dashboard_update","update.hacs_update"):
               d=get("/api/states/"+e)
               if d: print(e,{k:d["attributes"].get(k) for k in ("installed_version","latest_version","supported_features")})
+          services=get("/api/services")
+          if isinstance(services,list):
+              print("INSTALL_RELATED_SERVICES",[(x.get("domain"),[k for k in x.get("services",{}) if any(t in k.lower() for t in ("install","download","repository","file","command","deploy"))]) for x in services if x.get("domain") in ("shell_command","dwain_addon","dwains_dashboard","update","hacs","hassio","file_editor","command_line")])
           d=get("/api/hassio/addons")
           if d:
               print("ADDONS",[(a.get("slug"),a.get("state"),a.get("name")) for a in d.get("data",{}).get("addons",[]) if any(x in a.get("slug","") for x in ("configurator","ssh","file_editor"))])
