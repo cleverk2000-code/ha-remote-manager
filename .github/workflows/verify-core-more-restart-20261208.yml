@@ -1,0 +1,59 @@
+name: Verify HA readiness after restart
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-core-more-restart-20261208.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None,timeout=30):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=timeout) as r:return json.load(r)
+          def connect():
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+              assert json.loads(w.recv())["type"]=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+              return w
+          def ws(w,kind,**kw):
+              w.send(json.dumps({"id":1,"type":kind,**kw}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==1:
+                      if not d.get("success"):raise RuntimeError(kind)
+                      return d["result"]
+          for _ in range(20):
+              try:
+                  cfg=api("/api/config",timeout=8)
+                  if cfg.get("state")=="RUNNING" and "dwains_more" in cfg.get("components",[]):
+                      w=connect()
+                      try: current=ws(w,"dwains_more/configuration/get")
+                      finally: w.close()
+                      snap=api("/api/dwain_addon/layout",timeout=10)
+                      assert current.get("installed_version")=="3.12.8" and snap.get("target")=="dwains_more"
+                      print("CORE_RUNNING",cfg["version"],"MORE",current["installed_version"],"MANAGER_OK",flush=True)
+                      break
+              except Exception as e: print("READINESS",type(e).__name__,flush=True)
+              time.sleep(5)
+          else: raise RuntimeError("HA readiness not confirmed")
+          PY
