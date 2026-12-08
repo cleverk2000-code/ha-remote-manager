@@ -49,7 +49,7 @@ jobs:
               return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
           original=layout("dwains_dashboard"); more=layout("dwains_more")
           original_update=api("/api/states/update.dwains_dashboard_update")["attributes"]["installed_version"]
-          target="583ec4c253bada32199d227f1c891e5fb1634476"
+          target="c40caaae63ff4d42852b9f3106e550f6a87c453f"
           name="cleverk2000-code/dwains-lovelace-the-more"
           print("BEFORE_LAYOUTS",original,more,flush=True)
           installed=False
@@ -85,6 +85,8 @@ jobs:
           served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
           assert b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
           assert b'"ddmore-dwains-card-picker"' in served and b'"ddmore-dwains-blueprint-card-editor"' in served
+          assert b"dwains-more-6c48284d.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-6c48284d.js")==served
           assert b"DD_MORE_MOBILE_V2" not in raw("/dwains_dashboard/js/dwains-dashboard.js")
           api("/api/services/dwains_more/reload",{})
           assert original==layout("dwains_dashboard") and more==layout("dwains_more")
