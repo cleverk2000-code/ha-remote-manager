@@ -50,7 +50,7 @@ jobs:
           more=layout("dwains_more")
           manager=api("/api/dwain_addon/layout")
           assert manager.get("target")=="dwains_more"
-          target="c0b04992e7d550fbe83e2348a580b86d29362cc5"
+          target="b6eb2ba65a8a4983e85a885987d90cdcd8042edc"
           name="cleverk2000-code/dwains-lovelace-the-more"
           print("BEFORE_MORE_LAYOUT",more,flush=True)
           installed=False
@@ -84,10 +84,10 @@ jobs:
               else: raise RuntimeError("More install version not confirmed")
               print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
           served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
-          assert b"DD_MORE_ROOM_TITLE_MATCH_V2" in served and b"DD_MORE_LEFT_ROOM_FONT_V1" in served and b"DD_MORE_ALL_TABS_SIDEBAR_V1" in served and b"DD_MORE_BADGE_WIDTH_V2" in served and b"DD_MORE_EQUAL_ROOMS_V1" in served and b"DD_MORE_PORTRAIT_TEXT_V1" in served and b"DD_MORE_BOTTOM_NAV_V1" in served and b'<div class="dd-more-room-controls">' not in served and b"DD_MORE_ROOM_POLISH_V1" in served and b"dd-more-portrait-nav" in served and b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
+          assert b"DD_MORE_ROOM_TITLE_MATCH_V3" in served and b"DD_MORE_LEFT_ROOM_FONT_V1" in served and b"DD_MORE_ALL_TABS_SIDEBAR_V1" in served and b"DD_MORE_BADGE_WIDTH_V2" in served and b"DD_MORE_EQUAL_ROOMS_V1" in served and b"DD_MORE_PORTRAIT_TEXT_V1" in served and b"DD_MORE_BOTTOM_NAV_V1" in served and b'<div class="dd-more-room-controls">' not in served and b"DD_MORE_ROOM_POLISH_V1" in served and b"dd-more-portrait-nav" in served and b"DD_MORE_MOBILE_V2" in served and b'startsWith("ddmore-")' in served and b'startsWith("dwains-")' not in served
           assert b'"ddmore-dwains-card-picker"' in served and b'"ddmore-dwains-blueprint-card-editor"' in served
-          assert b"dwains-more-986b7783.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
-          assert raw("/dwains_more/js/dwains-more-986b7783.js")==served
+          assert b"dwains-more-0d7dad81.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-0d7dad81.js")==served
           api("/api/services/dwains_more/reload",{})
           assert more==layout("dwains_more")
           assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
@@ -115,7 +115,7 @@ jobs:
           async function inspect(){return root.evaluate(e=>{
           const sr=e.shadowRoot,rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
           const cards=[...sr.querySelectorAll('.dd-more-selected .dd-more-room-card')];
-          const header=[...sr.querySelectorAll(".dd-area-view-header h2")].find(n=>n.getBoundingClientRect().width>0&&n.getBoundingClientRect().height>0); return {rem,headerFont:header?parseFloat(getComputedStyle(header).fontSize):null,asset:performance.getEntriesByType('resource').some(e=>e.name.includes('dwains-more-986b7783.js')),cards:cards.map(c=>{const m=c.querySelector('.dd-more-room-main'),info=c.querySelector('.info'),b=c.getBoundingClientRect(),ir=info.getBoundingClientRect();const font=n=>n?parseFloat(getComputedStyle(n).fontSize):null;return {height:b.height,start:ir.left-b.left,title:font(m.querySelector('h3')),sensors:font(m.querySelector('.sensors')),setpoint:font(m.querySelector('.w-full > span.text-gray')),icon:m.querySelector('ha-icon')?.getBoundingClientRect().width,badgeFlow:getComputedStyle(info).flexWrap,clipped:[...info.querySelectorAll('.info-badge')].filter(n=>{const r=n.getBoundingClientRect();return r.width>0&&(r.left<b.left-2||r.right>b.right+2||r.bottom>b.bottom+2)}).length};})};
+          const header=[...sr.querySelectorAll(".dd-area-view-header h2")].find(n=>n.getBoundingClientRect().width>0&&n.getBoundingClientRect().height>0); return {rem,headerFont:header?parseFloat(getComputedStyle(header).fontSize):null,asset:performance.getEntriesByType('resource').some(e=>e.name.includes('dwains-more-0d7dad81.js')),cards:cards.map(c=>{const m=c.querySelector('.dd-more-room-main'),info=c.querySelector('.info'),b=c.getBoundingClientRect(),ir=info.getBoundingClientRect();const font=n=>n?parseFloat(getComputedStyle(n).fontSize):null;return {height:b.height,start:ir.left-b.left,title:font(m.querySelector('h3')),sensors:font(m.querySelector('.sensors')),setpoint:font(m.querySelector('.w-full > span.text-gray')),icon:m.querySelector('ha-icon')?.getBoundingClientRect().width,badgeFlow:getComputedStyle(info).flexWrap,clipped:[...info.querySelectorAll('.info-badge')].filter(n=>{const r=n.getBoundingClientRect();return r.width>0&&(r.left<b.left-2||r.right>b.right+2||r.bottom>b.bottom+2)}).length};})};
           });}
           for(const [width,height] of [[1440,900],[740,340]]){
           await page.setViewportSize({width,height});await page.waitForTimeout(1000);
