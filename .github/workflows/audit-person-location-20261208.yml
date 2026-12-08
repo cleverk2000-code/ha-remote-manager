@@ -1,0 +1,47 @@
+name: Audit person and device tracker location without coordinates
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-person-location-20261208.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,urllib.request,math,datetime as dt
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              req=urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})
+              with opener.open(req,timeout=35) as r: return json.load(r)
+          states={s["entity_id"]:s for s in get("/api/states")}
+          home=states.get("zone.home",{}).get("attributes",{})
+          def dist(a):
+              try:
+                  p1,p2=map(math.radians,[float(home["latitude"]),float(a["latitude"])])
+                  dp=p2-p1; dl=math.radians(float(a["longitude"])-float(home["longitude"]))
+                  return round(6371000*2*math.asin(min(1,math.sqrt(math.sin(dp/2)**2+math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2))))
+              except (KeyError,ValueError,TypeError):return None
+          print("HOME_ZONE_RADIUS",home.get("radius"))
+          for e,s in states.items():
+              a=s["attributes"];dom=e.split(".")[0]
+              if dom in ("person","device_tracker") or e in ("input_boolean.away_active","input_boolean.away_light_only","input_boolean.away_processing") or (dom=="sensor" and any(k in e for k in ("sm_s938n","s25","sm_s938")) and any(k in e for k in ("wifi","wi_fi","ssid","location","geocoded","last_update","connection","network"))):
+                  result={k:a.get(k) for k in ("friendly_name","source","source_type","device_trackers","gps_accuracy","last_update_trigger","restored","connected","icon") if k in a}
+                  result["distance_from_home_m"]=dist(a)
+                  state=s["state"]
+                  if "geocoded" in e or "ssid" in e or "bssid" in e:state="available" if state not in ("unknown","unavailable") else state
+                  print("PRESENCE",json.dumps({"entity":e,"state":state,"last_changed":s["last_changed"],"last_updated":s["last_updated"],"attributes":result},ensure_ascii=False))
+          print("AUDIT_COMPLETE")
+          PY
