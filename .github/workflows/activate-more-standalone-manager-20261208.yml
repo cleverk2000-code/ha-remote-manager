@@ -1,0 +1,122 @@
+name: Activate standalone More and Manager
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/activate-more-standalone-manager-20261208.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,hashlib,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          def connect():
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+              assert json.loads(w.recv())["type"]=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(w.recv())["type"]=="auth_ok"
+              return w
+          w=connect(); seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def layout(domain):
+              d=ws(domain+"/configuration/get"); d.pop("installed_version",None); return d
+          def digest(d): return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          old=layout("dwains_dashboard"); more=layout("dwains_more")
+          print("BEFORE_LAYOUTS",digest(old),digest(more),flush=True)
+          assert more.get("areas") and more.get("entities")
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          states=api("/api/states")
+          targets=[
+           ("cleverk2000-code/dwains-lovelace-the-more","6f47faa1d91c323cd25c90e418b6128960b72e8b"),
+           ("cleverk2000-code/dwain-addon","d0ed22378aeb211e70cb74c89cb621074d2ebcd5")]
+          selected=[]
+          for name,commit in targets:
+              choices=[s for s in states if s["entity_id"].startswith("update.") and name in str(s["attributes"].get("release_url","")).lower() and int(s["attributes"].get("supported_features",0))&1]
+              print("INSTALL_CANDIDATES",name,[s["entity_id"] for s in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("Missing unique authorized repository update entity: "+name)
+              selected.append((choices[0]["entity_id"],commit))
+          assert len({e for e,_ in selected})==2
+          for e,commit in selected:
+              a=api("/api/states/"+e)["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(commit[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":commit},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(commit[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("Install verification failed: "+e)
+              print("INSTALLED",e,a["installed_version"],flush=True)
+          assert "Dwains More (둘러보기)" in raw("/dwain_addon_assets/manager.js?v=1.1.0").decode()
+          assert old==layout("dwains_dashboard") and more==layout("dwains_more")
+          print("PRE_RESTART_LAYOUTS_UNCHANGED",flush=True)
+          # Check HA configuration before restart. Do not restart if a reported error exists.
+          check=api("/api/config/core/check_config",{},timeout=110)
+          assert check.get("result")=="valid", "HA config check not valid"
+          print("CORE_CONFIG_VALID",flush=True)
+          w.close()
+          try: api("/api/services/homeassistant/restart",{},timeout=25)
+          except (OSError,urllib.error.URLError): pass
+          print("RESTART_REQUESTED",flush=True)
+          time.sleep(12)
+          for _ in range(36):
+              try:
+                  w=connect()
+                  current=ws("dwains_more/configuration/get")
+                  if current.get("installed_version")=="3.12.0":
+                      snap=api("/api/dwain_addon/layout")
+                      if snap.get("target")=="dwains_more": break
+                  w.close()
+              except Exception: pass
+              time.sleep(5)
+          else: raise RuntimeError("Post-restart More and Manager readiness not confirmed")
+          assert old==layout("dwains_dashboard") and more==layout("dwains_more")
+          assert snap["configuration"]["areas"]==more["areas"] and snap["configuration"]["entities"]==more["entities"]
+          assert not snap.get("pending")
+          # Exercise Manager preview and a no-op apply on an existing registered setting.
+          area=next((a for a,v in more["areas"].items() if a in snap["registry"]["areas"] and type(v.get("sort_order")) is int and 1<=v["sort_order"]<=10000),None)
+          assert area, "No existing valid area sort order for no-op verification"
+          rank=more["areas"][area]["sort_order"]
+          patch={"areas":{area:{"sort_order":rank}}}
+          preview=api("/api/dwain_addon/layout",{"action":"preview","revision":snap["revision"],"patch":patch})
+          assert preview["changes"]==[]
+          result=api("/api/dwain_addon/layout",{"action":"apply","revision":snap["revision"],"patch":patch})
+          assert result["changed"] is False and result.get("backup_id") is None
+          assert snap["revision"]==api("/api/dwain_addon/layout")["revision"]
+          assert old==layout("dwains_dashboard") and more==layout("dwains_more")
+          panels=ws("get_panels")
+          assert panels["dwains-more"]["title"]=="둘러보기" and panels["dwains-dashboard"]["show_in_sidebar"] is False
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("VERIFIED_MANAGER_TARGET",snap["target"],"areas",len(snap["configuration"]["areas"]),"entities",len(snap["configuration"]["entities"]),flush=True)
+          print("VERIFIED_NOOP_APPLY_AND_LAYOUTS_UNCHANGED",flush=True)
+          print("VERIFIED_MORE_VERSION",current["installed_version"],"default dwains-more",flush=True)
+          w.close()
+          PY
