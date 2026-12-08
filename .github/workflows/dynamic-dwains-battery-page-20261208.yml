@@ -1,0 +1,115 @@
+name: Make Dwains battery page automatically populated
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dynamic-dwains-battery-page-20261208.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Validate dynamic filter and save battery page only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def render(template):
+              req=urllib.request.Request(base+"/api/template",data=json.dumps({"template":template}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=30) as r: return r.read().decode()
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(kind,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      if not d.get("success"): raise RuntimeError(kind+" rejected: "+str(d.get("error",{}).get("code")))
+                      return d["result"]
+          folder="baeteori"
+          page=ws("dwains_dashboard/more_page/get",foldername=folder)
+          pages=ws("dwains_dashboard/more_pages/get")["more_pages"]
+          assert page["name"]=="배터리" and page["icon"]=="mdi:battery" and page["show_in_navbar"] is True and page["sort_order"]==99
+          old=page["card"]
+          expected_old={"sensor.bogdomosyeonsenseo_battery","sensor.jubang_jubangmosyeonsenseo_battery","sensor.hwajangsil_mosyeonsenseo_battery","sensor.setagsilcangmun_battery","sensor.roceong_nususenseo_battery_2","sensor.nususenseo_singkeudae_battery_2","sensor.jubang_temperature_humidity_sensor_battery_level","sensor.saeroceongi_battery_level","sensor.st_mqtt_zcl_controls_battery","sensor.st_mqtt_zcl_controls_battery_2","sensor.setagsilmosyeonsenseo_battery"}
+          expected=(expected_old-{"sensor.saeroceongi_battery_level"})|{"sensor.geosiljomyeongseuwici_battery","sensor.jubangjomyeongseuwici_battery"}
+          # Use entity IDs as exact exclusions plus registry device membership for all vacuum devices.
+          # Retain temporarily unavailable battery sensors, and use percent/name fallback for nonstandard sensors.
+          setup="""{%- set ns = namespace(vacuum_devices=[], ids=[]) -%}
+          {%- for v in states.vacuum -%}
+            {%- set d = device_id(v.entity_id) -%}
+            {%- if d -%}{%- set ns.vacuum_devices = ns.vacuum_devices + [d] -%}{%- endif -%}
+          {%- endfor -%}
+          {%- for s in states.sensor -%}
+            {%- set e = s.entity_id -%}
+            {%- set d = device_id(e) -%}
+            {%- if (s.attributes.get('device_class') == 'battery' or (s.attributes.get('unit_of_measurement') == '%' and (e | regex_search('battery|baeteori', ignorecase=True)))) and e not in ['sensor.saeroceongi_battery_level','sensor.zhimi_v3_c92d_battery_level','sensor.sm_s938n_battery_level'] and not e.startswith('sensor.sm_s938n_') and (not d or d not in ns.vacuum_devices) and e not in integration_entities('dreame_vacuum') -%}
+              {%- set ns.ids = ns.ids + [e] -%}
+            {%- endif -%}
+          {%- endfor -%}"""
+          id_template=setup+"{{ ns.ids | to_json }}"
+          ids=json.loads(render(id_template))
+          assert isinstance(ids,list) and len(ids)==len(set(ids)) and expected.issubset(ids), "Expected battery missing from template"
+          assert not {"sensor.saeroceongi_battery_level","sensor.zhimi_v3_c92d_battery_level","sensor.sm_s938n_battery_level"}.intersection(ids)
+          print("Verified current dynamic selection",len(ids),json.dumps(ids,ensure_ascii=False))
+          # Use Auto-Entities if already installed, without installing a new dependency.
+          try:
+              resources=ws("lovelace/resources")
+          except RuntimeError:
+              resources=[]
+          installed=any("auto-entities" in str(x.get("url","")).lower() for x in resources) if isinstance(resources,list) else False
+          if installed:
+              card={"type":"custom:auto-entities","card":{"type":"entities","show_header_toggle":False},"filter":{"template":id_template},"sort":{"method":"state","numeric":True},"unique":True,"show_empty":True}
+              mode="auto-entities"
+          else:
+              # Native Markdown updates with HA template subscriptions, without HACS or restart.
+              body="""{%- set rows = namespace(items=[]) -%}
+          {%- for e in ns.ids -%}
+            {%- set value = states(e) -%}
+            {%- set rows.items = rows.items + [dict(name=state_attr(e,'friendly_name') or e, value=value, level=value|float(101))] -%}
+          {%- endfor %}
+          | 기기 | 배터리 |
+          | :--- | ---: |
+          {% for r in rows.items | sort(attribute='level') -%}
+          | {{ '🟢' if r.level >= 60 and r.level <= 100 else ('🟠' if r.level >= 20 and r.level < 60 else ('🔴' if r.level >= 0 and r.level < 20 else '⚪')) }} {{ r.name | replace('|','&#124;') }} | {{ (r.value ~ '%') if r.level <= 100 else ('연결 끊김' if r.value == 'unavailable' else '확인 불가') }} |
+          {% endfor %}"""
+              template=setup+body
+              rendered=render(template)
+              assert "거실조명스위치" in rendered and "주방조명스위치" in rendered and "새로청이 배터리" not in rendered and "SM-S938N" not in rendered
+              print("Verified native markdown template output",rendered)
+              card={"type":"markdown","content":template}
+              mode="native markdown"
+          if old==card:
+              print("Already configured")
+          else:
+              assert isinstance(old,dict) and old.get("type")=="entities" and {x.get("entity") for x in old.get("entities",[])}==expected_old,"Battery page changed since audit; no write"
+              assert ws("dwains_dashboard/more_page/get",foldername=folder)==page,"Page changed concurrently"
+              args=dict(foldername=folder,name=page["name"],icon=page["icon"],showInNavbar=page["show_in_navbar"],card_data=json.dumps(card,ensure_ascii=False))
+              ws("dwains_dashboard/edit_more_page",**args)
+          after=ws("dwains_dashboard/more_page/get",foldername=folder)
+          assert after["card"]==card,"Saved card differs"
+          assert ws("dwains_dashboard/more_pages/get")["more_pages"]==pages,"Page navigation metadata changed"
+          print("VERIFIED dynamic battery page mode:",mode,"count:",len(ids),"navigation unchanged")
+          w.close()
+          PY
