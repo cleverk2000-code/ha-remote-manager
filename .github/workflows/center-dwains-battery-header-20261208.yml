@@ -1,0 +1,77 @@
+name: Center Dwains battery headers only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/center-dwains-battery-header-20261208.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Center the two header cells and verify saved configuration
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def render(template):
+              req=urllib.request.Request(base+"/api/template",data=json.dumps({"template":template}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=30) as r: return r.read().decode()
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(kind,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      if not d.get("success"): raise RuntimeError(kind+" rejected: "+str(d.get("error",{}).get("code"))+" "+str(d.get("error",{}).get("message",""))[:200])
+                      return d["result"]
+          folder="baeteori"
+          pages=ws("dwains_dashboard/more_pages/get")["more_pages"]
+          page=ws("dwains_dashboard/more_page/get",foldername=folder)
+          assert page["name"]=="배터리" and page["icon"]=="mdi:battery"
+          card=page["card"]
+          assert card["type"]=="markdown"
+          content=card["content"]
+          before='<th align="center">기기</th><th align="center" width="30%">배터리</th>'
+          after='<th align="center"><center>기기</center></th><th align="center" width="30%"><center>배터리</center></th>'
+          assert content.count(before)==1 or content.count(after)==1, "Unexpected header; no write"
+          new={**card,"content":content.replace(before,after)}
+          resources=ws("lovelace/resources")
+          if isinstance(resources,list) and any("card-mod" in str(x.get("url","")).lower() for x in resources):
+              assert not new.get("card_mod"), "Existing card-mod configuration; no write"
+              new["card_mod"]={"style":{"ha-markdown $":"ha-markdown-element thead th, thead th { text-align: center !important; }"}}
+              print("Card-mod resource detected; added scoped header CSS")
+          else:
+              print("Using native center elements inside the two header cells")
+          rendered=render(new["content"])
+          assert after in rendered and rendered.count("<center>")==2
+          assert render(content).replace(before,after)==rendered, "Rendered content changed beyond header; no write"
+          assert ws("dwains_dashboard/more_page/get",foldername=folder)==page, "Concurrent change; no write"
+          ws("dwains_dashboard/edit_more_page",foldername=folder,name=page["name"],icon=page["icon"],showInNavbar=page["show_in_navbar"],card_data=json.dumps(new,ensure_ascii=False))
+          assert ws("dwains_dashboard/more_page/get",foldername=folder)["card"]==new
+          assert ws("dwains_dashboard/more_pages/get")["more_pages"]==pages
+          print("VERIFIED: both battery header cells centered in saved configuration; body and navigation preserved")
+          w.close()
+          PY
