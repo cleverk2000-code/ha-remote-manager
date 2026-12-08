@@ -1,0 +1,123 @@
+name: Reset bathroom 15 minute vacancy deadline on manual lighting
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/reset-bathroom-vacancy-on-manual-light-20261208.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=45) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          path="/api/config/automation/config/1795960755275"
+          entity="automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          presence="binary_sensor.hwajangsil_mosyeonsenseo_presence"
+          l1="light.hwajangsil_jeondeung_switch"
+          l2="light.hwajangsil_jeondeung_switch_2"
+          old=api(path)
+          cfg=copy.deepcopy(old)
+          assert cfg["mode"]=="single" and cfg["id"]=="1795960755275" and "화장실 재실" in cfg["alias"]
+          assert api("/api/states/"+entity)["state"]=="on"
+          assert api("/api/states/input_boolean.away_processing")["state"]=="off"
+          initial=cfg["actions"][0]["variables"]
+          assert "manual_until" not in initial and all(x in initial for x in ("owned1","owned2","pending1","pending2"))
+          initial["manual_until"]=0
+          seq=cfg["actions"][1]["repeat"]["sequence"]
+          assert "observed" in seq[0]["variables"] and "if" in seq[1]
+          # Use light's actual state transition time, not the loop time or repeated reports.
+          # Only non-owned lights qualify; the existing automatic ownership flags remain intact.
+          manual_parts=[f"(as_timestamp(states['{light}'].last_changed,0) + 900 if not owned{n} and is_state('{light}','on') else 0)" for n,light in enumerate((l1,l2),1)]
+          manual_expr="[manual_until | float(0),"+",".join(manual_parts)+"] | max"
+          vacancy_time=f"as_timestamp(states['{presence}'].last_changed,0)"
+          raw_cutoff=f"is_state('{presence}','off') and as_timestamp(now()) - {vacancy_time} >= 900"
+          new_cutoff=f"is_state('{presence}','off') and as_timestamp(now()) >= [{vacancy_time} + 900, ({manual_expr})] | max"
+          # Replace every loop-local 15-min guard together, including the final recheck before sending OFF.
+          count=0
+          def patch(x):
+              global count
+              if isinstance(x,dict):return {k:patch(v) for k,v in x.items()}
+              if isinstance(x,list):return [patch(v) for v in x]
+              if isinstance(x,str):
+                  count+=x.count(raw_cutoff)
+                  return x.replace(raw_cutoff,new_cutoff)
+              return x
+          seq[:]=patch(seq)
+          assert count>=9,count
+          seq.insert(1,{"variables":{"manual_until":"{{ "+manual_expr+" }}"}})
+          # Wake on state transitions even if a rapid OFF->ON cycle ends at the same state.
+          obs=seq[0]["variables"]["observed"]
+          suffix=f",as_timestamp(states['{l1}'].last_changed,0),as_timestamp(states['{l2}'].last_changed,0)"
+          assert obs.endswith("] }}")
+          new_obs=obs[:-4]+suffix+"] }}"
+          seq[0]["variables"]["observed"]=new_obs
+          waiter=seq[-1]["then"][0]
+          assert waiter["wait_template"]==obs.replace("] }}","] != observed }}")
+          waiter["wait_template"]=new_obs.replace("] }}","] != observed }}")
+          timeout=waiter["timeout"]["seconds"]
+          assert timeout.count("vacant_since + 900")==1
+          waiter["timeout"]["seconds"]=timeout.replace("vacant_since + 900","[vacant_since + 900, manual_until | float(0)] | max")
+          # Existing top-level light-on trigger starts the loop even when raw vacancy already exceeded 15 minutes.
+          assert any(t["id"]=="light_on" and t["to"]=="on" for t in cfg["triggers"])
+          assert old["triggers"]==cfg["triggers"] and old["conditions"]==cfg["conditions"]
+          cfg["description"]=cfg["description"].replace("연속 미재실 15분이면 수동 포함 전체 소등(습도 유지보다 우선)","연속 미재실 15분이면 전체 소등하되 수동 점등 시 마지막 수동 점등부터 15분 추가 보장(재실 해제 시각과 수동 점등 시각 중 늦은 시각 기준, 습도 유지보다 우선)")
+          assert cfg["description"]!=old["description"]
+          # Test the same deadline expression in HA's template renderer with synthetic inputs.
+          synthetic=new_cutoff.replace(f"is_state('{presence}','off')","vacant").replace(vacancy_time,"vacant_since").replace("as_timestamp(now())","clock")
+          for n,light in enumerate((l1,l2),1):
+              synthetic=synthetic.replace(f"as_timestamp(states['{light}'].last_changed,0)",f"on_since{n}").replace(f"is_state('{light}','on')",f"on{n}")
+          assert "states[" not in synthetic and "is_state(" not in synthetic
+          cases=[
+              # label, current, vacancy, manual prior, light1 on/time/owned, light2 on/time/owned, vacancy, expected cutoff
+              ("original_15m",1900,1000,0,True,1000,True,False,0,False,True,True),
+              ("manual_at_10m",1900,1000,0,True,1600,False,False,0,False,True,False),
+              ("manual_deadline",2500,1000,0,True,1600,False,False,0,False,True,True),
+              ("manual_after_long_vacancy",3000,1000,0,False,0,False,True,3000,False,True,False),
+              ("auto_humidity_no_reset",1900,1000,0,False,0,False,True,1850,True,True,True),
+              ("second_manual_resets",2500,1000,2500,True,1600,False,True,2400,False,True,False),
+              ("retained_manual_deadline",2000,1000,2500,False,0,False,True,1000,True,True,False),
+              ("new_vacancy_later",2500,2400,2500,True,1600,False,False,0,False,True,False),
+              ("occupied_never_cutoff",3000,1000,0,True,1600,False,False,0,False,False,False)
+          ]
+          for case in cases:
+              label,clock,vacant_since,manual_until,on1,on_since1,owned1,on2,on_since2,owned2,vacant,expected=case
+              values=dict(clock=clock,vacant_since=vacant_since,manual_until=manual_until,on1=on1,on_since1=on_since1,owned1=owned1,on2=on2,on_since2=on_since2,owned2=owned2,vacant=vacant)
+              pre="".join("{% set "+k+" = "+str(v).lower()+" %}" for k,v in values.items())
+              result=api("/api/template",{"template":pre+"{{ "+synthetic+" }}"}).strip().lower()
+              assert result==str(expected).lower(),(label,result,expected)
+          print("MANUAL_VACANCY_RESET_TESTS_PASSED",len(cases),"guards_updated",count,flush=True)
+          assert api(path)==old,"Concurrent config change"
+          changed=False
+          try:
+              api(path,cfg);changed=True
+              saved=api(path)
+              assert all(saved.get(k)==v for k,v in cfg.items()),"Save mismatch"
+              assert api("/api/states/"+entity)["state"]=="on"
+              check=api("/api/config/core/check_config",{})
+              assert check.get("result")=="valid","Config check failed"
+          except Exception:
+              if changed:api(path,old)
+              raise
+          print("BATHROOM_MANUAL_15MIN_RESET_VERIFIED_NO_NEW_HELPER_NO_LIGHT_COMMANDS",flush=True)
+          PY
