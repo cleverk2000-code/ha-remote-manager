@@ -1,0 +1,105 @@
+name: Configure low-power native WiFi and GPS person tracking
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/setup-home-wifi-presence-20261208.yml']
+permissions: {}
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,websocket,time
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert u.scheme=="https" and u.hostname and token and not(u.username or u.password or u.path not in ("","/") or u.query or u.fragment)
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kw):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None,method=None):
+              req=urllib.request.Request(base+p,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method=method)
+              with opener.open(req,timeout=40) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(t,**kw):
+              global i
+              i+=1;w.send(json.dumps({"id":i,"type":t,**kw}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      if not d.get("success"):raise RuntimeError(t+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          sensor="sensor.sm_s938n_wi_fi_connection"
+          gps="device_tracker.sm_s938n"
+          person="gangeojin"
+          name="S25 Home WiFi Presence"
+          assert api("/api/states/zone.home")["attributes"]["radius"]==100
+          reg=ws("config/entity_registry/list")
+          assert any(e["entity_id"]==sensor and e["platform"]=="mobile_app" and e.get("disabled_by") is None for e in reg)
+          p=next(p for p in ws("person/list")["storage"] if p["id"]==person)
+          assert p["device_trackers"]==[gps],"Unexpected person tracker config"
+          assert not any(e["entity_id"]=="device_tracker.s25_home_wifi_presence" for e in reg)
+          # Only a fresh affirmative SSID report can override GPS. Missing or stale WiFi does not mean away.
+          expr="{% set s = states.sensor.sm_s938n_wi_fi_connection %}{{ ['zone.home'] if s is defined and s is not none and s.state | lower in ['clkk5g','clkk'] and not s.attributes.get('restored',false) and 0 <= as_timestamp(now()) - as_timestamp(s.last_reported,0) < 3600 else [] }}"
+          result=api("/api/template",{"template":expr}).strip()
+          assert result in ("[]","['zone.home']","[\"zone.home\"]"),"Unexpected template result"
+          print("LIVE_WIFI_HOME_MATCH",result!="[]",flush=True)
+          f=api("/api/config/config_entries/flow",{"handler":"template","show_advanced_options":False})
+          fid=f["flow_id"];created=None;attached=False
+          try:
+              assert f["type"]=="menu" and "device_tracker" in f["menu_options"]
+              f=api("/api/config/config_entries/flow/"+fid,{"next_step_id":"device_tracker"})
+              assert f["type"]=="form" and f["step_id"]=="device_tracker"
+              f=api("/api/config/config_entries/flow/"+fid,{"name":name,"in_zones":expr})
+              if f.get("type")!="create_entry":
+                  print("FLOW_RESULT",f.get("type"),f.get("step_id"),f.get("errors"),flush=True)
+                  raise RuntimeError("Template tracker creation not confirmed")
+              created=f.get("result",{}).get("entry_id")
+              if not created:
+                  entries=ws("config_entries/get")
+                  match=[e for e in entries if e.get("domain")=="template" and e.get("title")==name]
+                  assert len(match)==1
+                  created=match[0]["entry_id"]
+              for _ in range(20):
+                  reg=ws("config/entity_registry/list")
+                  matches=[e for e in reg if e.get("config_entry_id")==created and e["entity_id"].startswith("device_tracker.")]
+                  if len(matches)==1:break
+                  time.sleep(1)
+              else:raise RuntimeError("Template entity not found")
+              e=matches[0]["entity_id"]
+              for _ in range(15):
+                  ss=api("/api/states")
+                  tracker=next((s for s in ss if s["entity_id"]==e),None)
+                  if tracker and tracker["state"] in ("home","not_home"):break
+                  time.sleep(1)
+              else:raise RuntimeError("Template tracker not ready")
+              assert tracker["attributes"].get("tracking_type")=="connection", "Not a connection tracker"
+              assert tracker["state"]==("home" if result!="[]" else "not_home"),"Unexpected tracker result"
+              ws("person/update",person_id=person,device_trackers=[gps,e])
+              attached=True
+              p2=next(p for p in ws("person/list")["storage"] if p["id"]==person)
+              assert p2["device_trackers"]==[gps,e]
+              ss=api("/api/states")
+              state=next(s for s in ss if s["entity_id"]=="person.gangeojin")
+              wifi=next((s for s in ss if s["entity_id"]==sensor),None)
+              print("PRESENCE_TRACKER_VERIFIED",e,tracker["state"],"person",state["state"],"source",state["attributes"].get("source"),"wifi_data_received",bool(wifi and wifi["state"] not in ("unknown","unavailable")),flush=True)
+              print("HOME_ZONE_100M_GPS_WIFI_CONFIGURED_NO_PHONE_POLLING",flush=True)
+          except Exception:
+              if attached:ws("person/update",person_id=person,device_trackers=[gps])
+              if created:api("/api/config/config_entries/entry/"+created,method="DELETE")
+              else:
+                  try:api("/api/config/config_entries/flow/"+fid,method="DELETE")
+                  except Exception:pass
+              raise
+          finally:w.close()
+          PY
