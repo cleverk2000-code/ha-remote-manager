@@ -63,38 +63,27 @@ jobs:
           assert isinstance(old,dict) and old.get("areas"),"Original configuration unavailable"
           old_layout=layout(old)
           print("ORIGINAL_LAYOUT",digest(old_layout),"areas",len(old_layout["areas"]),"entity settings",len(old_layout["entities"]))
-          original_name="cleverk2000-code/dwains-lovelace-dashboard"
-          new_name="cleverk2000-code/dwains-lovelace-the-more"
-          target="c753073e17f3f6af1093b09699037d77ce4ab1a0"
-          before=next((x for x in repos() if x["full_name"].lower()==original_name),None)
-          assert before and before["installed"] and before["domain"]=="dwains_dashboard","Original HACS installation not found"
-          print("ORIGINAL_INSTALLED_VERSION",before.get("installed_version"))
-          new=next((x for x in repos() if x["full_name"].lower()==new_name),None)
-          if new is None:
-              ws("hacs/repositories/add",repository=new_name,category="integration")
-              for _ in range(15):
-                  new=next((x for x in repos() if x["full_name"].lower()==new_name),None)
-                  if new: break
-                  time.sleep(2)
-          assert new and new["domain"]=="dwains_more", "New HACS domain mismatch; installation stopped"
-          assert new.get("config_flow") and str(new.get("local_path","")).rstrip("/").endswith("/dwains_more"),"New integration path is not isolated"
-          print("HACS_NEW_DOMAIN",new["domain"],"local path isolated")
-          if not new["installed"] or not str(new.get("installed_version","")).startswith(target[:7]):
-              ws("hacs/repository/download",repository=str(new["id"]),version=target)
-          new=next(x for x in repos() if x["full_name"].lower()==new_name)
-          assert new["installed"] and str(new.get("installed_version","")).startswith(target[:7]),"New installation version not verified"
-          print("HACS_INSTALL_VERIFIED",new["installed_version"])
-          # New integration is configured via its own config flow. Do not reload or restart original.
-          try:
-              entry=api("/api/config/config_entries/flow",{"handler":"dwains_more"})
-              print("CONFIG_FLOW",entry.get("type"),entry.get("reason"))
-              if entry.get("type")=="form":
-                  entry=api("/api/config/config_entries/flow/"+entry["flow_id"],{})
-                  print("CONFIG_FLOW_FINAL",entry.get("type"),entry.get("reason"))
-              assert entry.get("type")=="create_entry" or entry.get("reason") in ("single_instance_allowed","already_configured")
-          except urllib.error.HTTPError as exc:
-              print("CONFIG_FLOW_HTTP",exc.code)
-              raise RuntimeError("Installed independently, but activation requires HA integration discovery/restart") from None
+          original_state=api("/api/states/update.dwains_dashboard_update")
+          original_version=original_state["attributes"]["installed_version"]
+          print("ORIGINAL_INSTALLED_VERSION",original_version)
+          entries=api("/api/config/config_entries/entry")
+          if isinstance(entries,dict): entries=entries.get("entries",[])
+          existing=next((x for x in entries if x.get("domain")=="dwains_more"),None)
+          print("MORE_ENTRY",existing.get("state") if existing else "not yet configured")
+          # User has installed More. Activate only its own entry.
+          if not existing:
+              try:
+                  entry=api("/api/config/config_entries/flow",{"handler":"dwains_more"})
+                  print("CONFIG_FLOW",entry.get("type"),entry.get("reason"))
+                  if entry.get("type")=="form":
+                      entry=api("/api/config/config_entries/flow/"+entry["flow_id"],{})
+                      print("CONFIG_FLOW_FINAL",entry.get("type"),entry.get("reason"))
+                  assert entry.get("type")=="create_entry" or entry.get("reason") in ("single_instance_allowed","already_configured")
+              except urllib.error.HTTPError as exc:
+                  print("CONFIG_FLOW_HTTP",exc.code)
+                  raise RuntimeError("New integration activation unavailable; inspect restart/discovery") from None
+          elif existing.get("state")!="loaded":
+              ws("config_entries/reload",entry_id=existing["entry_id"])
           for _ in range(18):
               try:
                   more=ws("dwains_more/configuration/get")
@@ -103,12 +92,18 @@ jobs:
                   pass
               time.sleep(2)
           else: raise RuntimeError("New configuration websocket did not become available")
-          assert layout(more)==old_layout,"Cloned layout differs from original snapshot"
+          if layout(more)!=old_layout:
+              print("DIFFERENT_SECTIONS",[k for k in old_layout if old_layout[k]!=layout(more).get(k)])
+              for k in old_layout:
+                  if isinstance(old_layout[k],dict) and isinstance(layout(more).get(k),dict):
+                      a,b=old_layout[k],layout(more)[k]
+                      if a!=b: print("SECTION_DIFF",k,"original",len(a),"more",len(b),"different",sum(a.get(x)!=b.get(x) for x in a.keys()|b.keys()))
+              raise RuntimeError("Layout comparison failed; no original data changed")
           print("EXACT_LAYOUT_MATCH",digest(layout(more)))
           assert layout(ws("dwains_dashboard/configuration/get"))==old_layout,"Original layout changed"
-          after=next(x for x in repos() if x["full_name"].lower()==original_name)
-          assert after["installed_version"]==before["installed_version"]
-          print("ORIGINAL_UNCHANGED",after["installed_version"])
+          after=api("/api/states/update.dwains_dashboard_update")
+          assert after["attributes"]["installed_version"]==original_version
+          print("ORIGINAL_UNCHANGED",original_version)
           cfg=ws("lovelace/config",url_path="dwains-more")
           assert cfg.get("dwains_more") and any(v.get("path")=="home" for v in cfg["views"])
           oldcfg=ws("lovelace/config",url_path="dwains-dashboard")
