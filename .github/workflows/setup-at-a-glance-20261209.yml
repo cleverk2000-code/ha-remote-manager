@@ -84,14 +84,16 @@ jobs:
           alias="light.bogdo_bogdojeondeung_switch"
           for e,s in states.items():
               r=byid.get(e,{})
-              if r.get("disabled_by") or r.get("hidden_by"): continue
+              if r.get("disabled_by") or r.get("entity_category") or (r.get("hidden_by") and e not in (corridor,alias)): continue
+              if re.search(r"auto_update|firmware|자동 업데이트",e+" "+name(e),re.I): continue
               if e.startswith("light."):
                   if any(t in e.lower() for t in ("indicator","backlight","night_light")): continue
-                  if e==alias and corridor in states: continue
-              elif e==corridor or (e.startswith("switch.") and (s["attributes"].get("device_class")=="light" or re.search(r"전등|조명|무드등|공부스탠드",name(e))) and not re.search(r"일괄|전체|외출|버튼|인디케이터|스위치 설정",name(e))):
+                  if e==alias and corridor in states and states[corridor]["state"] not in ("unknown","unavailable"): continue
+              elif (e==corridor and (alias not in states or states[e]["state"] not in ("unknown","unavailable"))) or (e.startswith("switch.") and (s["attributes"].get("device_class")=="light" or re.search(r"전등|조명|무드등|공부스탠드",name(e))) and not re.search(r"일괄|전체|외출|버튼|인디케이터|스위치 설정",name(e))):
                   pass
               else: continue
               a=area(e)
+              if e in (corridor,alias) and not a: a=next((k for k,v in area_names.items() if "복도" in v),None)
               rooms.setdefault(a,[]).append(e)
           assert sum(map(len,rooms.values()))>=5,"Unexpectedly few lighting entities"
           def full(card): return {**card,"grid_options":{"columns":"full","rows":"auto"}}
