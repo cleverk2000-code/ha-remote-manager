@@ -1,0 +1,123 @@
+name: Configure existing 한눈에 dashboard
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/setup-at-a-glance-20261209.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json, os, urllib.request, copy, re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path):
+              req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=25) as r: return json.load(r)
+          assert api("/api/").get("message")=="API running."
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          dash=ws("lovelace/dashboards/list")
+          matches=[d for d in dash if d.get("title")=="한눈에"]
+          assert len(matches)==1 and matches[0].get("mode")=="storage","Target not uniquely identified as storage dashboard"
+          path=matches[0]["url_path"]
+          try:
+              old=ws("lovelace/config",url_path=path)
+          except RuntimeError as e:
+              if "config_not_found" not in str(e): raise
+              old=None
+          assert not old or all(not v.get("cards") and not any(s.get("cards") for s in v.get("sections",[])) for v in old.get("views",[])), "Target not empty; refusing overwrite"
+          states={s["entity_id"]:s for s in api("/api/states")}
+          reg=ws("config/entity_registry/list")
+          dev={d["id"]:d for d in ws("config/device_registry/list")}
+          areas=ws("config/area_registry/list")
+          area_names={a["area_id"]:a["name"] for a in areas}
+          conf=ws("dwains_more/configuration/get")
+          page=None
+          for domain in ("dwains_more","dwains_dashboard"):
+              try:
+                  page=ws(domain+"/more_page/get",foldername="baeteori")
+                  if page.get("name")=="배터리": break
+              except RuntimeError: pass
+          assert page and page.get("name")=="배터리"
+          battery=copy.deepcopy(page["card"])
+          assert battery["type"]=="custom:auto-entities" and battery["card"]["type"]=="entities"
+          weather=conf.get("homepage_header",{}).get("weather_entity")
+          assert weather in states and weather.startswith("weather.")
+          climates=[f"climate.bestin_thermostats_{n}" for n in range(1,5)]
+          assert all(e in states for e in climates)
+          byid={e["entity_id"]:e for e in reg}
+          def area(e):
+              r=byid.get(e,{})
+              return r.get("area_id") or dev.get(r.get("device_id"),{}).get("area_id")
+          def name(e):
+              return states[e]["attributes"].get("friendly_name") or e
+          rooms={}
+          corridor="switch.bogdojeondeung_switch"
+          alias="light.bogdo_bogdojeondeung_switch"
+          for e,s in states.items():
+              r=byid.get(e,{})
+              if r.get("disabled_by") or r.get("hidden_by"): continue
+              if e.startswith("light."):
+                  if any(t in e.lower() for t in ("indicator","backlight","night_light")): continue
+                  if e==alias and corridor in states: continue
+              elif e==corridor or (e.startswith("switch.") and (s["attributes"].get("device_class")=="light" or re.search(r"전등|조명|무드등|공부스탠드",name(e))) and not re.search(r"일괄|전체|외출|버튼|인디케이터|스위치 설정",name(e))):
+                  pass
+              else: continue
+              a=area(e)
+              rooms.setdefault(a,[]).append(e)
+          assert sum(map(len,rooms.values()))>=5,"Unexpectedly few lighting entities"
+          def full(card): return {**card,"grid_options":{"columns":"full","rows":"auto"}}
+          def tile(e):
+              return {"type":"tile","entity":e,"name":name(e),"icon":"mdi:lightbulb","tap_action":{"action":"toggle"},"icon_tap_action":{"action":"toggle"},"vertical":False}
+          def roomcard(a,es):
+              return {"type":"vertical-stack","cards":[{"type":"heading","heading":area_names.get(a,"기타 조명"),"icon":"mdi:lightbulb-group"},{"type":"grid","columns":2,"square":False,"cards":[tile(e) for e in sorted(es,key=name)]}]}
+          ordered=sorted(rooms,key=lambda a:(a is None, next((i for i,x in enumerate(("거실","안방","해담","늘","하늘","주방","복도","세탁")) if x in area_names.get(a,"")),99),area_names.get(a,"")))
+          lights={"type":"grid","columns":2,"square":False,"cards":[roomcard(a,rooms[a]) for a in ordered]}
+          heat={"type":"grid","columns":2,"square":False,"cards":[{"type":"thermostat","entity":e,"name":area_names.get(area(e),name(e))} for e in climates]}
+          clock={"type":"markdown","content":"# {{ now().strftime('%H:%M') }}\n{{ now().strftime('%m월 %d일') }} · {{ ['월','화','수','목','금','토','일'][now().weekday()] }}요일"}
+          forecast={"type":"weather-forecast","entity":weather,"show_current":True,"show_forecast":True,"forecast_type":"daily"}
+          header={"type":"horizontal-stack","cards":[clock,forecast]}
+          right=[{"type":"heading","heading":"조명","icon":"mdi:lightbulb-group"},lights,{"type":"heading","heading":"배터리","icon":"mdi:battery"},battery]
+          left=[{"type":"heading","heading":"난방","icon":"mdi:radiator"},heat]
+          resources=ws("lovelace/resources")
+          layout=any("layout-card" in str(r.get("url","")) for r in resources)
+          if layout:
+              view={"title":"한눈에","path":"home","type":"custom:grid-layout","layout":{"grid-template-columns":"minmax(0,1fr) minmax(0,2fr)","grid-template-areas":'"header header" "heating right"',"grid-gap":"10px","mediaquery":{"(max-width: 650px)":{"grid-template-columns":"1fr","grid-template-areas":'"header" "heating" "right"'}}},"cards":[{**header,"view_layout":{"grid-area":"header"}},{"type":"vertical-stack","cards":left,"view_layout":{"grid-area":"heating"}},{"type":"vertical-stack","cards":right,"view_layout":{"grid-area":"right"}}]}
+          else:
+              view={"title":"한눈에","path":"home","type":"sections","max_columns":3,"dense_section_placement":False,"sections":[{"type":"grid","column_span":3,"cards":[full(header)]},{"type":"grid","column_span":1,"cards":[full(c) for c in left]},{"type":"grid","column_span":2,"cards":[full(c) for c in right]}]}
+          new={**(old or {}),"views":[view]}
+          print("TARGET",path,"LAYOUT",view["type"],"WEATHER",weather,"HEATING",[(e,area_names.get(area(e),name(e))) for e in climates],flush=True)
+          for a in ordered: print("ROOM",area_names.get(a,"기타"),len(rooms[a]),[(e,name(e)) for e in rooms[a]],flush=True)
+          print("BATTERY_REUSED",battery["type"],flush=True)
+          if old is not None: assert ws("lovelace/config",url_path=path)==old,"Dashboard changed concurrently"
+          ws("lovelace/config/save",url_path=path,config=new)
+          assert ws("lovelace/config",url_path=path)==new,"Read-back mismatch"
+          print("VERIFIED_SAVED",path,flush=True)
+          w.close()
+          PY
