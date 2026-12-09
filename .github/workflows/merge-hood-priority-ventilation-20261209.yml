@@ -1,0 +1,181 @@
+name: Merge hood priority and BESTIN ventilation schedule
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/merge-hood-priority-ventilation-20261209.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,urllib.request,urllib.error,time,re
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method=method)
+              with opener.open(req,timeout=30) as f:
+                  raw=f.read().decode()
+                  return raw if path=="/api/template" else (json.loads(raw) if raw else None)
+          sid,hid,aid="1794020223508","1796810709000","1794581479489"
+          base="/api/config/automation/config/"
+          old={i:api(base+i) for i in (sid,hid,aid)}
+          states={s["entity_id"]:s for s in api("/api/states")}
+          def entity(i):
+              found=[e for e,s in states.items() if e.startswith("automation.") and str(s["attributes"].get("id"))==i]
+              assert len(found)==1,(i,found)
+              return found[0]
+          sched,hood,away=map(entity,(sid,hid,aid))
+          fan="fan.bestin_ventilation"; power="sensor.jubang_jubanghudeu_power"; awayflag="input_boolean.away_active"
+          assert all(e in states for e in (fan,power,awayflag))
+          assert sched=="automation.beseutin_hwangi_5hoe_yeyag_unjeon"
+          assert states[away]["state"]=="on" and states[hood]["state"]=="on"
+          assert states[power]["attributes"]["unit_of_measurement"]=="W"
+          starts=old[sid]["triggers"][0]["at"]; ends=old[sid]["triggers"][1]["at"]
+          assert starts==["04:00:00","09:00:00","13:00:00","17:00:00","23:00:00"] and ends==["04:30:00","09:30:00","13:30:00","17:30:00","23:30:00"]
+          p="states('"+power+"')"; f="states('"+fan+"')"; pct="state_attr('"+fan+"','percentage') | int(-1)"
+          valid="(is_number("+p+") and "+p+" | float(-1) >= 0)"
+          high="("+valid+" and "+p+" | float(-1) >= 30)"
+          low="("+valid+" and "+p+" | float(-1) <= 3)"
+          mid="("+valid+" and 3 < "+p+" | float(-1) < 30)"
+          known="("+f+" in ['on','off'])"
+          slot="(now().hour in [4,9,13,17,23] and now().minute < 30)"
+          home="is_state('"+awayflag+"','off')"
+          away_known="states('"+awayflag+"') in ['on','off']"
+          def t(x):return "{{ "+x+" }}"
+          def cond(x):return {"condition":"template","value_template":t(x)}
+          def act(s,data=None):
+              a={"action":"fan."+s,"target":{"entity_id":fan},"continue_on_error":True}
+              if data is not None:a["data"]=data
+              return a
+          def match(n):
+              return ("("+f+" == 'off')" if n==0 else "("+f+" == 'on' and "+pct+" == "+str(n)+")")
+          tr="(trigger is defined and trigger.id | default('manual') in ['high','strong_reassert'])"
+          desired="100 if ("+high+" or ("+mid+" and (("+f+" == 'on' and "+pct+" == 100) or "+tr+"))) else (33 if "+slot+" and "+home+" else 0)"
+          guard="("+valid+" and "+known+" and ("+away_known+" or "+high+") and ("+desired+") | int(-1) == target_speed | int(-2))"
+          dynamic_match="("+f+" == 'off' if target_speed | int == 0 else ("+f+" == 'on' and "+pct+" == target_speed | int))"
+          # Use one controller; only high demand is reasserted outside scheduled transitions.
+          triggers=[
+              {"trigger":"time","at":starts,"id":"start"},
+              {"trigger":"time","at":ends,"id":"end"},
+              {"trigger":"template","value_template":t(high),"id":"high"},
+              {"trigger":"template","value_template":t(low),"for":"00:00:10","id":"low"},
+              {"trigger":"template","value_template":t("("+high+" and "+known+" and not "+match(100)+")"),"for":"00:00:03","id":"strong_reassert"},
+              {"trigger":"template","value_template":t(valid),"id":"power_recovered"},
+              {"trigger":"state","entity_id":fan,"from":["unavailable","unknown"],"to":["on","off"],"id":"fan_recovered"},
+              {"trigger":"state","entity_id":awayflag,"to":["on","off"],"id":"away"},
+              {"trigger":"homeassistant","event":"start","id":"boot"},
+              {"trigger":"event","event_type":"automation_reloaded","id":"reload"},
+              {"trigger":"event","event_type":"bestin_ventilation_reconcile","id":"reconcile"}]
+          # A boundary during a new low reading cannot stop a hood before its 10 s delay.
+          low_age="(as_timestamp(now()) - as_timestamp(states['"+power+"'].last_changed,0))"
+          actions=[
+              {"if":[{"condition":"trigger","id":"boot"}],"then":[{"delay":"00:00:15"}]},
+              cond(valid+" and "+known+" and ("+away_known+" or "+high+")"),
+              {"if":[cond(low+" and "+low_age+" < 10 and not (trigger is defined and trigger.id | default('manual') == 'low')")],"then":[{"delay":{"seconds":t("[0, (10 - "+low_age+") | round(0,'ceil') | int] | max")}}]},
+              cond(valid+" and "+known+" and ("+away_known+" or "+high+")"),
+              {"variables":{"target_speed":t(desired)}},
+              {"repeat":{"while":[cond("repeat.index <= 3 and "+guard+" and (not "+dynamic_match+" or (repeat.index == 1 and target_speed | int == 33))")],"sequence":[
+                  {"choose":[{"conditions":[cond("target_speed | int == 0")],"sequence":[act("turn_off")]},
+                             {"conditions":[cond("target_speed | int in [33,100]")],"sequence":[
+                                  {"if":[cond(f+" == 'off'")],"then":[act("turn_on"),{"wait_template":t(f+" == 'on' or not "+guard),"timeout":"00:00:08","continue_on_timeout":True},{"delay":"00:00:02"}]},
+                                  {"if":[cond(guard+" and "+f+" == 'on'")],"then":[act("set_percentage",{"percentage":t("target_speed | int")})]}]}]},
+                  {"delay":"00:00:03"}]}},
+              {"if":[cond(guard+" and not "+dynamic_match)],"then":[{"action":"notify.send_message","target":{"entity_id":"notify.sm_s938n"},"continue_on_error":True,"data":{"message":"베스틴 환기 목표 풍량 {{ target_speed }}% 설정 실패 (최대 3회). 현재 {{ states('fan.bestin_ventilation') }} / {{ state_attr('fan.bestin_ventilation','percentage') }}%."}}]}]
+          cfg={"id":sid,"alias":"베스틴 환기 통합 제어 (후드 우선·예약 운전)","description":"후드 30W 이상 강풍 100% 최우선(외출 포함), 3W 이하 10초 후 예약 시간·귀가 상태에 따라 약풍 33% 또는 정지. 3~30W 구간은 기존 강풍 요구 유지(환기 강풍 상태 기준). 예약 04·09·13·17·23시 각 30분. 약풍은 전원 ON 확인 후 2초 안정화, 명시적 풍량 설정, 3초 후 확인 및 최대 3회 재시도. 미확인 상태는 명령하지 않으며 복구 시 재판단. 추가 헬퍼 없음.","triggers":triggers,"conditions":[],"actions":actions,"mode":"restart","max_exceeded":"silent","trace":{"stored_traces":20}}
+          newaway=copy.deepcopy(old[aid])
+          # Validate precise live structure, then remove competing direct control and retain all unrelated actions.
+          def at(root,path):
+              for k in path:root=root[k]
+              return root
+          paths=[("actions",4,"choose",0,"sequence",2,"then",0),("actions",5,"then",0),("actions",6,"then",6,"parallel",0,"sequence",6,"then",0)]
+          for path in paths:
+              node=at(newaway,path)
+              assert node.get("target",{}).get("entity_id")==sched and node["action"] in ("automation.turn_off","automation.turn_on"),path
+          event={"event":"bestin_ventilation_reconcile"}
+          # Replace home conditional as a whole so reconciliation occurs even when controller stays enabled.
+          parent=at(newaway,paths[2][:-3])
+          assert "if" in parent and len(parent.get("then",[]))==1 and not parent.get("else"),parent
+          at(newaway,paths[2][:-4])[paths[2][-4]]=copy.deepcopy(event)
+          for path in paths[:2]:
+              at(newaway,path[:-1])[path[-1]]=copy.deepcopy(event)
+          off=at(newaway,("actions",5,"then",5))
+          assert fan in json.dumps(off) and "fan.turn_off" in json.dumps(off)
+          # Controller already receives away flag and reconciliation event; allow its asynchronous feedback to settle.
+          at(newaway,("actions",5,"then"))[5]={"wait_template":t("not "+low+" or "+f+" == 'off'"),"timeout":"00:00:12","continue_on_timeout":True}
+          rv=at(newaway,("actions",5,"then",6,"variables"))
+          before=rv["retry_off_entities"]
+          rv["retry_off_entities"]=re.sub(r"\s*\{% if is_state\('fan\.bestin_ventilation', 'on'\) %\}.*?\{% endif %\}","",before,flags=re.S)
+          rv["retry_off_entities"]=re.sub(r"\s*\{% if not is_state\('automation\.beseutin_hwangi_5hoe_yeyag_unjeon', 'off'\) %\}.*?\{% endif %\}","",rv["retry_off_entities"],flags=re.S)
+          assert fan not in rv["retry_off_entities"] and sched not in rv["retry_off_entities"] and "all_lights + heating_entities + purifier_fans" in rv["retry_off_entities"]
+          rem=at(newaway,("actions",5,"then",8,"variables"))
+          assert fan in rem["remaining_bestin_fan"] and sched in rem["remaining_vent_auto"]
+          rem["remaining_bestin_fan"]=t(low+" and not is_state('"+fan+"','off')")
+          rem["remaining_vent_auto"]=t("not is_state('"+sched+"','on')")
+          newaway["description"]=newaway["description"].replace("환기 OFF","환기는 후드 우선 통합 제어에 위임").replace("환기 예약 복구","환기 통합 제어 재판단")
+          def scan(x,p=()):
+              if isinstance(x,dict):
+                  if x.get("action") in ("automation.turn_off","automation.turn_on","fan.turn_off","fan.turn_on","fan.set_percentage") and (sched in json.dumps(x.get("target")) or fan in json.dumps(x.get("target"))):raise AssertionError(("remaining competing command",p))
+                  for k,v in x.items():scan(v,p+(k,))
+              elif isinstance(x,list):
+                  for i,v in enumerate(x):scan(v,p+(i,))
+          scan(newaway)
+          # Evaluate decision matrix in HA's own template engine.
+          for w,fs,pc,slotval,homeval,expected in [(30,"off",0,False,False,100),(55,"on",33,True,True,100),(3,"on",100,True,True,33),(0,"on",100,False,True,0),(0,"on",100,True,False,0),(10,"on",100,True,False,100),(10,"on",33,True,True,33),(10,"off",0,False,True,0)]:
+              expr=desired.replace(p,json.dumps(str(w))).replace(f,json.dumps(fs)).replace(pct,str(pc)).replace(slot,str(slotval).lower()).replace(home,str(homeval).lower()).replace(tr,"false")
+              result=api("/api/template",{"template":t(expr)})
+              assert int(str(result).strip())==expected,(w,fs,slotval,homeval,result,expected)
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          print("PRECHECK_OK",sched,hood,"8 priority scenarios passed","away modifications scoped")
+          def service(domain,name,entity_id):
+              return api("/api/services/"+domain+"/"+name,{"entity_id":entity_id})
+          def readstate(e):return api("/api/states/"+e)
+          try:
+              service("automation","turn_off",hood)
+              assert readstate(hood)["state"]=="off"
+              api(base+aid,newaway)
+              api(base+sid,cfg)
+              service("automation","turn_on",sched)
+              assert readstate(sched)["state"]=="on"
+              for i,c in [(aid,newaway),(sid,cfg)]:
+                  saved=api(base+i)
+                  assert all(saved.get(k)==v for k,v in c.items()),i
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          except Exception:
+              print("ROLLBACK")
+              for i in (aid,sid):
+                  try:api(base+i,old[i])
+                  except Exception as e:print("ROLLBACK_ERROR",i,type(e).__name__)
+              for e in (sched,hood):
+                  try:service("automation","turn_on" if states[e]["state"]=="on" else "turn_off",e)
+                  except Exception as ex:print("ROLLBACK_STATE_ERROR",e,type(ex).__name__)
+              raise
+          # Remove old duplicate only after both modified configs pass verification.
+          assert readstate(hood)["state"]=="off"
+          api(base+hid,method="DELETE")
+          try:api(base+hid)
+          except urllib.error.HTTPError as e:assert e.code==404
+          else:raise RuntimeError("Old hood config still exists")
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          api("/api/events/bestin_ventilation_reconcile",{})
+          for _ in range(10):
+              time.sleep(2)
+              fs=readstate(fan); ps=readstate(power)
+              print("LIVE_VERIFY",fs["state"],fs["attributes"].get("percentage"),ps["state"],"controller",readstate(sched)["state"],flush=True)
+              if fs["state"]=="on" and fs["attributes"].get("percentage")==33 and float(ps["state"])<=3:break
+              if fs["state"]=="on" and fs["attributes"].get("percentage")==100 and float(ps["state"])>=30:break
+              if fs["state"]=="off" and float(ps["state"])<=3 and not (time.localtime().tm_hour in [4,9,13,17,23]):break
+          print("MERGE_VERIFIED",sched,"old hood removed","away controller references verified","config valid")
+          PY
