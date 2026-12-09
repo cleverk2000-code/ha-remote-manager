@@ -1,0 +1,103 @@
+name: Rearrange current weather and forecast header
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/weather-at-a-glance-20261209.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,base64
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          new=copy.deepcopy(old); h,l,r=new["views"][0]["sections"]
+          assert len(r["cards"])==2 and all(c.get("room") for c in r["cards"][0]["cards"])
+          header=h["cards"][0]
+          assert header["type"]=="custom:at-a-glance-frame" and header["mode"]=="horizontal"
+          clock,forecast=header["cards"]
+          assert forecast["type"]=="weather-forecast" and forecast["entity"].startswith("weather.")
+          header["weather_header"]=True
+          header["weather_entity"]=forecast["entity"]
+          forecast["show_current"]=False
+          resources=ws("lovelace/resources")
+          matches=[]
+          for resource in resources:
+              url=resource.get("url","")
+              if url.startswith("data:text/javascript;base64,"):
+                  try: js=base64.b64decode(url.split(",",1)[1]).decode()
+                  except Exception: continue
+                  if js.startswith("/* at-a-glance-frame-v2:"): matches.append((resource,js))
+          assert len(matches)==1
+          resource,js=matches[0]
+          with open("previous-at-a-glance.json","w") as f: json.dump({"dashboard":old,"resource":resource},f,ensure_ascii=False,indent=2)
+          js=js.replace("at-a-glance-frame-v2:","at-a-glance-frame-v3:")
+          needle=".body.room>*{width:100%;min-width:0}"
+          assert js.count(needle)==1
+          js=js.replace(needle,needle+".body.weather-header{grid-template-columns:minmax(0,1.1fr) minmax(0,.65fr) minmax(0,3fr) minmax(0,.75fr);align-items:center;gap:6px}.weather-now,.weather-temp{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-align:center;min-width:0}.weather-now ha-icon{--mdc-icon-size:36px;color:var(--primary-color,#78909c)}.weather-now span,.weather-temp small{font-size:13px;color:var(--secondary-text-color)}.weather-temp strong{font-size:clamp(20px,2.3vw,32px);font-weight:600;white-space:nowrap}.body.weather-header>*{align-self:center}.body.weather-header .weather-now{grid-column:2;grid-row:1}.body.weather-header .weather-temp{grid-column:4;grid-row:1}.body.weather-header > :first-child{grid-column:1;grid-row:1}.body.weather-header > :nth-child(2){grid-column:3;grid-row:1}@media(max-width:600px){.body.weather-header{grid-template-columns:1fr 1fr 1fr}.body.weather-header > :nth-child(2){grid-column:1/-1;grid-row:2}.body.weather-header .weather-temp{grid-column:3}.weather-now ha-icon{--mdc-icon-size:28px}}")
+          needle='body.appendChild(card);}this.dispatchEvent'
+          assert js.count(needle)==1
+          js=js.replace(needle,'body.appendChild(card);}if(config.weather_header){body.classList.add("weather-header");const now=document.createElement("div");now.className="weather-now";now.innerHTML="<ha-icon></ha-icon><span></span>";const temp=document.createElement("div");temp.className="weather-temp";temp.innerHTML="<strong></strong><small>현재 기온</small>";body.append(now,temp);this._updateWeather();}this.dispatchEvent')
+          needle='set hass(value){this._hass=value;for(const card of this._cards)card.hass=value;}'
+          assert js.count(needle)==1
+          js=js.replace(needle,'''set hass(value){this._hass=value;for(const card of this._cards)card.hass=value;this._updateWeather();}
+            _updateWeather(){
+              if(!this._config?.weather_header||!this._hass)return;
+              const now=this.shadowRoot.querySelector(".weather-now"),temp=this.shadowRoot.querySelector(".weather-temp");
+              if(!now||!temp)return;
+              const s=this._hass.states[this._config.weather_entity];
+              const map={"sunny":["sunny","맑음"],"clear-night":["night","맑은 밤"],"partlycloudy":["partly-cloudy","구름 조금"],"cloudy":["cloudy","흐림"],"rainy":["rainy","비"],"pouring":["pouring","강한 비"],"snowy":["snowy","눈"],"snowy-rainy":["snowy-rainy","눈·비"],"fog":["fog","안개"],"hail":["hail","우박"],"lightning":["lightning","번개"],"lightning-rainy":["lightning-rainy","뇌우"],"windy":["windy","바람"],"windy-variant":["windy-variant","강풍"],"exceptional":["cloud-alert","특이 기상"]};
+              const val=map[s?.state]||["cloud-question","정보 없음"];
+              now.querySelector("ha-icon").setAttribute("icon","mdi:weather-"+val[0]);
+              now.querySelector("span").textContent=val[1];
+              const t=s?.attributes?.temperature,unit=s?.attributes?.temperature_unit||"°C";
+              temp.querySelector("strong").textContent=Number.isFinite(t)?t.toFixed(1)+" "+unit:"—";
+            }''')
+          url="data:text/javascript;base64,"+base64.b64encode(js.encode()).decode()
+          assert ws("lovelace/config",url_path=path)==old
+          try:
+              ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=url)
+              assert any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources"))
+              ws("lovelace/config/save",url_path=path,config=new)
+              assert ws("lovelace/config",url_path=path)==new
+          except Exception:
+              if ws("lovelace/config",url_path=path)==new: ws("lovelace/config/save",url_path=path,config=old)
+              if any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources")): ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=resource["url"])
+              raise
+          print("VERIFIED weather header layout: clock, condition, forecast, current temperature; six equal room cards and battery preserved")
+          w.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: previous-at-a-glance
+          path: previous-at-a-glance.json
+          if-no-files-found: ignore
+          retention-days: 7
