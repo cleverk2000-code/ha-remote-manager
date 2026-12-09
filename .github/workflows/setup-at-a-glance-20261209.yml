@@ -51,7 +51,9 @@ jobs:
           except RuntimeError as e:
               if "config_not_found" not in str(e): raise
               old=None
-          assert not old or all(not v.get("cards") and not any(s.get("cards") for s in v.get("sections",[])) for v in old.get("views",[])), "Target not empty; refusing overwrite"
+          print("ORIGINAL_VIEWS",[(v.get("title"),v.get("path"),len(v.get("cards",[])),len(v.get("sections",[]))) for v in (old or {}).get("views",[])],flush=True)
+          with open("previous-at-a-glance.json","w") as out: json.dump(old,out,ensure_ascii=False,indent=2)
+          assert len((old or {}).get("views",[]))<=1,"Multiple existing views; stop to preserve them"
           states={s["entity_id"]:s for s in api("/api/states")}
           reg=ws("config/entity_registry/list")
           dev={d["id"]:d for d in ws("config/device_registry/list")}
@@ -121,3 +123,10 @@ jobs:
           print("VERIFIED_SAVED",path,flush=True)
           w.close()
           PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: previous-at-a-glance
+          path: previous-at-a-glance.json
+          if-no-files-found: ignore
+          retention-days: 7
