@@ -32,47 +32,13 @@ jobs:
           services={x["domain"]:set(x["services"]) for x in api("/api/services")}
           print("INVENTORY",len(autos),collections.Counter(s["state"] for s in autos),"CORE",api("/api/config").get("version"))
           print("CONFIG_VALID",api("/api/config/core/check_config",{}))
-          def scrub(o):
-              if isinstance(o,dict):return {k:("[redacted]" if re.search(r"password|token|secret|api_key|webhook_id",k,re.I) else scrub(v)) for k,v in o.items()}
-              if isinstance(o,list):return [scrub(v) for v in o]
-              if isinstance(o,str):return re.sub(r"https?://[^\s'\x22]+","[url redacted]",o).replace(token,"[redacted]")
-              return o
-          def fetch(s):
-              try:return s,api("/api/config/automation/config/"+quote(str(s["attributes"]["id"]),safe="")),None
-              except Exception as e:return s,None,type(e).__name__
-          configs={}
-          writers=collections.defaultdict(set); event_emit=collections.defaultdict(set); event_receive=collections.defaultdict(set)
-          domains="light|switch|fan|climate|sensor|binary_sensor|input_boolean|input_text|timer|automation|script|cover|event|media_player|notify|sun|input_number|select|number|button|person|device_tracker|input_select|input_datetime|counter|zone|update|vacuum|lock"
-          for s,c,err in concurrent.futures.ThreadPoolExecutor(max_workers=6).map(fetch,autos):
-              e=s["entity_id"]; a=s["attributes"];print("AUTO",e,s["state"],a.get("mode"),a.get("current"),a.get("last_triggered"),a.get("id"),a.get("friendly_name"))
-              if err:print("READ_ERROR",e,err);continue
-              configs[e]=c
-              raw=json.dumps(scrub(c),ensure_ascii=False,separators=(",",":"))
-              print("CFG",e,raw)
-              refs=set(re.findall(r"\b(?:"+domains+r")\.[a-z0-9_]+\b",raw))
-              missing=sorted(x for x in refs if x not in states and x.split(".")[1] not in services.get(x.split(".")[0],set()) and not x.startswith(("notify.","event.")))
-              unavailable=sorted(x for x in refs if x in states and states[x]["state"] in ("unavailable","unknown"))
-              if missing or unavailable:print("REF",e,json.dumps({"missing":missing,"unavailable":unavailable}))
-              def walk(x,p=()):
-                  if isinstance(x,dict):
-                      a=x.get("action",x.get("service"))
-                      if isinstance(a,str) and "." in a and "{{" not in a:
-                          d,n=a.split(".",1)
-                          if n not in services.get(d,set()):print("MISSING_SERVICE",e,p,a)
-                          if n in ("turn_on","turn_off","toggle","set_percentage","set_hvac_mode","set_temperature","open_cover","close_cover","set_value","set_cover_position","start","cancel"):
-                              for y in (x.get("target",{}).get("entity_id"),x.get("data",{}).get("entity_id")):
-                                  for z in y if isinstance(y,list) else [y]:
-                                      if isinstance(z,str) and re.fullmatch(r"[a-z_]+\.[a-z0-9_]+",z):writers[z].add(e)
-                      if isinstance(x.get("event"),str):event_emit[x["event"]].add(e)
-                      if x.get("trigger",x.get("platform"))=="event" and isinstance(x.get("event_type"),str):event_receive[x["event_type"]].add(e)
-                      for k,v in x.items():walk(v,p+(k,))
-                  elif isinstance(x,list):
-                      for i,v in enumerate(x):walk(v,p+(i,))
-              walk(c)
-          for e,owners in sorted(writers.items()):
-              if len(owners)>1:print("SHARED_WRITER",e,sorted(owners))
-          for e,owners in sorted(event_emit.items()):
-              print("EVENT_LINK",e,sorted(owners),sorted(event_receive.get(e,set())))
+          ids=["fan.bestin_ventilation","sensor.jubang_jubanghudeu_power","cover.setagsilcangmun_window","sensor.zigbee_switch_power_2","input_boolean.away_active","input_boolean.away_light_only","input_boolean.away_processing","switch.bogdojeondeung_switch","binary_sensor.bogdomosyeonsenseo_presence","light.hwajangsil_jeondeung_switch","light.hwajangsil_jeondeung_switch_2","binary_sensor.hwajangsil_mosyeonsenseo_presence","notify.sm_s938n","switch.elbe_switch"]
+          for e in ids:
+              s=states.get(e,{})
+              print("LIVE",e,s.get("state"),{k:s.get("attributes",{}).get(k) for k in ("percentage","current_position","last_triggered","supported_features") if k in s.get("attributes",{})})
+          print("NOTIFY_SERVICE", "mobile_app_sm_s938n" in services.get("notify",set()), "send_message" in services.get("notify",set()))
+          for e,s in states.items():
+              if e.startswith(("climate.bestin_thermostats","fan.zhimi_")):print("DEVICE",e,s["state"],{k:s["attributes"].get(k) for k in ("temperature","preset_mode","preset_modes") if k in s["attributes"]})
           ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=15,redirect_limit=0)
           assert json.loads(ws.recv())["type"]=="auth_required"
           ws.send(json.dumps({"type":"auth","access_token":token}))
@@ -86,31 +52,25 @@ jobs:
                   if r.get("id")==n:
                       if not r.get("success"):print("WS_ERROR",typ,r.get("error",{}).get("code"));return None
                       return r.get("result")
-          for e,c in configs.items():
-              aid=str(states[e]["attributes"]["id"])
+          log=call("supervisor/api",endpoint="/core/logs",method="get")
+          if log is not None:
+              if not isinstance(log,str):log=json.dumps(log,ensure_ascii=False)
+              lines=log.splitlines()
+              relevant=[x for x in lines if re.search(r"automation|script|template|bestin|error executing|mqtt",x,re.I) and re.search(r"error|warning|exception|failed|invalid|unavailable|timeout|already running",x,re.I)]
+              for x in relevant[-50:]:
+                  if not re.search(r"token|password|secret|api.key|https?://",x,re.I):print("CORE_LOG",x[:700])
+              print("LOG_SUM",len(lines),len(relevant))
+          for aid in ("1795184182435","1794131877514","1795875310765"):
               ts=call("trace/list",domain="automation",item_id=aid)
               if not isinstance(ts,list):continue
-              counts=collections.Counter(str(t.get("script_execution")) for t in ts)
-              print("TRACE_SUM",e,len(ts),dict(counts))
-              bad=[t for t in ts if t.get("error") or t.get("script_execution") in ("error","aborted","failed","max_exceeded")]
-              recent=sorted(ts,key=lambda x:x.get("timestamp",{}).get("start",""),reverse=True)
-              for t in (bad[:4] if bad else recent[:1]):
-                  d=call("trace/get",domain="automation",item_id=aid,run_id=t["run_id"]) or {}
-                  tr=d.get("trace") or {}
-                  print("TRACE_RECENT",e,json.dumps(scrub({k:t.get(k) for k in ("timestamp","script_execution","last_step","error","trigger")}),ensure_ascii=False))
-                  for path,items in tr.items():
+              for tr in sorted(ts,key=lambda x:x.get("timestamp",{}).get("start",""),reverse=True)[:3]:
+                  d=call("trace/get",domain="automation",item_id=aid,run_id=tr["run_id"]) or {}
+                  print("TRACE",aid,tr.get("script_execution"),tr.get("last_step"),tr.get("timestamp"))
+                  for path,items in (d.get("trace") or {}).items():
                       if not isinstance(items,list):continue
                       for item in items:
                           res=item.get("result") or {}
-                          if item.get("error") or res.get("error"):
-                              print("TRACE_ERR",e,path,str(scrub(item.get("error") or res.get("error")))[:500])
+                          if "params" in res or item.get("error") or path==tr.get("last_step"):print("STEP",aid,path,json.dumps(res,ensure_ascii=False)[:800])
           ws.close()
-          try:
-              req=urllib.request.Request("https://"+u.netloc+"/api/error_log",headers={"Authorization":"Bearer "+token})
-              with opener.open(req,timeout=20) as f:logs=f.read().decode(errors="replace")
-              hits=[x for x in logs.splitlines() if re.search(r"automation|script|template|bestin|error executing",x,re.I) and re.search(r"error|warning|exception|failed|invalid|unavailable|timeout",x,re.I)]
-              for x in hits[-100:]:print("CORE_LOG",scrub(x)[:900])
-              print("LOG_LINES",len(logs.splitlines()),"MATCHES",len(hits))
-          except Exception as e:print("LOG_ERROR",type(e).__name__)
-          print("AUDIT_COMPLETE",len(configs))
+          print("FOLLOWUP_COMPLETE")
           PY
