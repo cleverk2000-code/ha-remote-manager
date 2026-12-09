@@ -1,0 +1,79 @@
+name: Verify and finalize automation reliability fixes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-automation-improvements-20261209.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,copy,websocket,collections,time
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              req=urllib.request.Request("https://"+u.netloc+p,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=30) as f:
+                  raw=f.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          base="/api/config/automation/config/"
+          hid="1794131877514"
+          old=api(base+hid); heat=copy.deepcopy(old)
+          a=heat["actions"]
+          assert a[1]["if"][0]["value_template"].find("'boot'")>=0
+          assert a[1]["then"][1]["value_template"]=="{{ is_state('input_boolean.away_active','off') }}"
+          # Abort the entire outer action list on away boot, not just its if branch.
+          a[1]["then"]=a[1]["then"][:1]
+          a.insert(2,{"condition":"template","value_template":"{{ source_id != 'boot' or is_state('input_boolean.away_active','off') }}"})
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          api(base+hid,heat)
+          try:
+              saved=api(base+hid)
+              assert all(saved.get(k)==v for k,v in heat.items())
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          except Exception:
+              api(base+hid,old)
+              raise
+          print("HEAT_BOOT_GUARD_VERIFIED")
+          # Do not reload the active window session just to remove a logically redundant predicate.
+          st={s["entity_id"]:s for s in api("/api/states")}
+          autos=[s for s in st.values() if s["entity_id"].startswith("automation.")]
+          print("INVENTORY",len(autos),dict(collections.Counter(s["state"] for s in autos)))
+          assert len(autos)==19
+          for e in ("fan.bestin_ventilation","sensor.jubang_jubanghudeu_power","input_boolean.bestin_hood_demand","cover.setagsilcangmun_window","sensor.zigbee_switch_power_2","automation.setagsil_onseubdo_yeondong_cangmun_jadong_gaepye","automation.jeonce_nanbang_tonghab_jadonghwa","automation.haedamibang_beseutin_jomyeong_yagan_jadong_sodeung","input_boolean.away_active"):
+              s=st[e];print("STATE",e,s["state"],{k:s["attributes"][k] for k in ("percentage","current") if k in s["attributes"]})
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=15,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1;ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      assert r.get("success"),(typ,r.get("error"))
+                      return r.get("result")
+          for aid in ("1794020223508","1795184182435","1794131877514"):
+              ts=call("trace/list",domain="automation",item_id=aid)
+              recent=sorted(ts,key=lambda t:t.get("timestamp",{}).get("start",""),reverse=True)[:3]
+              for tr in recent:
+                  print("TRACE",aid,tr.get("script_execution"),tr.get("last_step"),tr.get("timestamp"),"error",tr.get("error"))
+          ws.close()
+          print("FINAL_CONFIG",api("/api/config/core/check_config",{}))
+          PY
