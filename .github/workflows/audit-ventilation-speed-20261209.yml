@@ -32,49 +32,16 @@ jobs:
           def read(s):
               try:return s,get("/api/config/automation/config/"+quote(str(s["attributes"]["id"]),safe=""))
               except Exception:return s,{}
-          matched=[]
-          with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
-              for s,c in ex.map(read,autos):
-                  if fan in json.dumps(c,ensure_ascii=False) or power in json.dumps(c,ensure_ascii=False) or "환기" in str(c.get("alias","")):
-                      print("AUTO",s["entity_id"],s["state"],s["attributes"].get("last_triggered"),json.dumps(c,ensure_ascii=False)[:26000]);matched.append((s,c))
-          start=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=8)).isoformat()
-          ids=[fan,power]+[s["entity_id"] for s,c in matched]
-          h=get("/api/history/period/"+quote(start,safe="")+"?"+urlencode({"filter_entity_id":",".join(ids)}))
-          for group in h:
-              if not group:continue
-              eid=group[0]["entity_id"]
-              if eid==power:
-                  group=[x for x in group if float(x["state"])>=30] if all(x["state"].replace(".","",1).isdigit() for x in group) else group
-              if eid!=fan:continue
-              print("HISTORY",eid,json.dumps([{"s":x["state"],"t":x.get("last_updated",x.get("last_changed")),"pct":x.get("attributes",{}).get("percentage"),"last_triggered":x.get("attributes",{}).get("last_triggered")} for x in group[-80:]],ensure_ascii=False))
-          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=15,redirect_limit=0)
-          assert json.loads(ws.recv())["type"]=="auth_required"
-          ws.send(json.dumps({"type":"auth","access_token":token}))
-          assert json.loads(ws.recv())["type"]=="auth_ok"
-          n=0
-          def call(typ,**kw):
-              global n
-              n+=1; ws.send(json.dumps(dict(id=n,type=typ,**kw)))
-              while True:
-                  r=json.loads(ws.recv())
-                  if r.get("id")==n:return r.get("result") if r.get("success") else None
-          for s,c in matched:
-              if s["attributes"]["id"]!="1794020223508":continue
-              aid=str(s["attributes"]["id"])
-              traces=call("trace/list",domain="automation",item_id=aid)
-              if not isinstance(traces,list):continue
-              for t in sorted(traces,key=lambda x:x.get("timestamp",{}).get("start",""),reverse=True)[:2]:
-                  print("TRACE",s["entity_id"],json.dumps(t,ensure_ascii=False)[:2000])
-                  if t.get("run_id"):
-                      detail=call("trace/get",domain="automation",item_id=aid,run_id=t["run_id"]) or {}
-                      tr=detail.get("trace",detail)
-                      print("DETAIL KEYS",list(detail),list(tr) if isinstance(tr,dict) else type(tr).__name__)
-                      if isinstance(tr,dict):
-                          for path,items in (tr.get("trace",tr) or {}).items():
-                              if not isinstance(items,list):continue
-                              for item in items:
-                                  res=item.get("result") or {}
-                                  if res:
-                                      print("TRACE ACTION",s["entity_id"],path,json.dumps(res,ensure_ascii=False)[:2500])
-          ws.close()
+          s,c=read(next(s for s in autos if str(s["attributes"]["id"])=="1794581479489"))
+          def walk(x,p=()):
+              if isinstance(x,dict):
+                  if "action" in x and ("beseutin_hwangi" in json.dumps(x.get("target")) or fan in json.dumps(x.get("target"))):print("REF",p,json.dumps(x,ensure_ascii=False))
+                  if "variables" in x:
+                      for k,v in x["variables"].items():
+                          if "beseutin_hwangi" in str(v) or fan in str(v):print("VAR",p,k,v)
+                  for k,v in x.items():walk(v,p+(k,))
+              elif isinstance(x,list):
+                  for i,v in enumerate(x):walk(v,p+(i,))
+          walk(c)
+          print("AWAY",next(s["state"] for s in states if s["entity_id"]=="input_boolean.away_active"))
           PY
