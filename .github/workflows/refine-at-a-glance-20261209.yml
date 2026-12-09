@@ -1,0 +1,112 @@
+name: Refine 한눈에 visual grouping
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/refine-at-a-glance-20261209.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]
+          old=ws("lovelace/config",url_path=path)
+          new=copy.deepcopy(old)
+          assert len(new["views"])==1 and new["views"][0]["type"]=="sections"
+          view=new["views"][0]; header,left,right=view["sections"]
+          assert [s["column_span"] for s in (header,left,right)]==[3,1,2]
+          assert len(header["cards"])==1 and len(left["cards"])==2 and len(right["cards"])==4
+          assert right["cards"][3]["type"]=="custom:auto-entities"
+          with open("previous-at-a-glance.json","w") as f: json.dump(old,f,ensure_ascii=False,indent=2)
+          resources=ws("lovelace/resources")
+          urls=[r.get("url","") for r in resources]
+          print("CARD_RESOURCES",[x.split("?")[0] for x in urls if any(y in x.lower() for y in ("stack","card-mod","hui-element","weather","button-card"))])
+          stack=any("stack-in-card" in x for x in urls)
+          mod=any("card-mod" in x for x in urls)
+          hui=any("hui-element" in x for x in urls)
+          def full(c): return {**c,"grid_options":{"columns":"full","rows":"auto"}}
+          def strip(c): return {k:v for k,v in c.items() if k!="grid_options"}
+          def shell(cards,title=None,horizontal=False):
+              if stack:
+                  return {"type":"custom:stack-in-card","mode":"horizontal" if horizontal else "vertical",**({"title":title} if title else {}),"cards":cards}
+              if mod:
+                  return {"type":"custom:mod-card","card_mod":{"style":"ha-card { padding: 10px; overflow: hidden; }"},"card":{"type":"horizontal-stack" if horizontal else "vertical-stack","cards":([{"type":"heading","heading":title}] if title else [])+cards}}
+              if hui:
+                  return {"type":"entities",**({"title":title} if title else {}),"show_header_toggle":False,"entities":[{"type":"custom:hui-element","card_type":"horizontal-stack" if horizontal else "vertical-stack","cards":cards}]}
+              raise RuntimeError("No supported card wrapper installed")
+          h=strip(header["cards"][0])
+          assert h["type"]=="horizontal-stack"
+          clock,forecast=h["cards"]
+          # Use the same real weather feed and keep the clock within the same visual frame.
+          clock["content"]="# {{ now().strftime('%H:%M') }}\n{{ now().strftime('%m월 %d일') }} · {{ ['월','화','수','목','금','토','일'][now().weekday()] }}요일"
+          if mod:
+              clock["card_mod"]={"style":"ha-card { border: 0; box-shadow: none; background: transparent; } ha-markdown { padding: 16px !important; } ha-markdown $: h1 { font-size: 2.5rem; line-height: 1.1; margin: 0 0 8px; }"}
+          header["cards"]=[full(shell([clock,forecast],horizontal=True))]
+          heating=strip(left["cards"][1]); assert heating["type"]=="grid" and len(heating["cards"])==4
+          left["cards"]=[full(shell([heating],title="난방"))]
+          lighting=strip(right["cards"][1]); assert lighting["type"]=="grid"
+          rooms=[]
+          duplicate="light.geosil_geosilmudeudeung"
+          primary="light.geosilmudeudeung_switch"
+          removed=0
+          for room in lighting["cards"]:
+              heading,grid=room["cards"]
+              label=heading["heading"]
+              tiles=grid["cards"]
+              if label=="거실":
+                  assert any(t["entity"]==primary for t in tiles)
+                  before=len(tiles)
+                  tiles=[t for t in tiles if t["entity"]!=duplicate]
+                  removed+=before-len(tiles)
+              if label=="메인 침실": label="안방"
+              for t in tiles:
+                  t["name"]=t["name"].removesuffix(" Switch")
+                  if t["entity"]=="light.hwajangsil_jeondeung_switch": t["name"]="화장실 전등 1"
+                  elif t["entity"]=="light.hwajangsil_jeondeung_switch_2": t["name"]="화장실 전등 2"
+              grid["cards"]=tiles
+              rooms.append(shell([grid],title=label))
+          assert removed==1 and len(rooms)==6
+          lighting["cards"]=rooms
+          right["cards"][1]=full(lighting)
+          assert right["cards"][3]==old["views"][0]["sections"][2]["cards"][3]
+          assert ws("lovelace/config",url_path=path)==old
+          ws("lovelace/config/save",url_path=path,config=new)
+          assert ws("lovelace/config",url_path=path)==new
+          print("VERIFIED", "stack-in-card" if stack else "card-mod" if mod else "hui-element","header 1, heating 1 (4 thermostats), room frames",len(rooms),"duplicate removed",removed,"battery unchanged")
+          w.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: previous-at-a-glance
+          path: previous-at-a-glance.json
+          if-no-files-found: ignore
+          retention-days: 7
