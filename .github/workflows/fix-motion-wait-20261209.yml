@@ -1,0 +1,61 @@
+name: Fix motion light ownership during mood schedules
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fix-motion-wait-20261209.yml']
+permissions: {}
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              req=urllib.request.Request("https://"+u.netloc+p,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=25) as f:return json.load(f)
+          base="/api/config/automation/config/"
+          ids=["1795690977903","1795877479746"]
+          old={i:api(base+i) for i in ids}
+          new=copy.deepcopy(old)
+          needle=" and state_attr('automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe','current') | int(0) == 0"
+          for i,c in new.items():
+              assert c["mode"]=="single" and len(c["actions"])==8
+              assert needle in json.dumps(c["conditions"]) and all(needle in json.dumps(x) for x in (c["actions"][0],c["actions"][2],c["actions"][3]))
+              assert "owned_since" in c["actions"][4]["variables"]
+              tail=json.dumps(c["actions"][5:],ensure_ascii=False)
+              count=tail.count(needle)
+              assert count>=5
+              c["actions"][5:]=json.loads(tail.replace(needle,""))
+              c["description"]+=" 전체 소등 자동화의 실행 여부는 점등 시작 단계에서만 확인. 자동 점등 후 무드등 예약으로 소등 대기를 취소하지 않음."
+              assert c["triggers"]==old[i]["triggers"] and c["conditions"]==old[i]["conditions"] and c["actions"][:5]==old[i]["actions"][:5]
+              assert needle not in json.dumps(c["actions"][5:])
+              assert "input_boolean.away_active" in json.dumps(c["actions"][5:]) and "owned_since" in json.dumps(c["actions"][5:])
+              print("PRECHECK",i,"removed post-ownership gates",count)
+          assert api("/api/config/core/check_config",{})["result"]=="valid"
+          states={s["attributes"].get("id"):s for s in api("/api/states") if s["entity_id"].startswith("automation.")}
+          assert all(states[i]["state"]=="on" for i in ids)
+          changed=[]
+          try:
+              for i in ids:
+                  changed.append(i);api(base+i,new[i])
+                  assert api(base+i)==new[i]
+                  print("UPDATED",states[i]["entity_id"])
+              assert api("/api/config/core/check_config",{})["result"]=="valid"
+              for i in ids:assert api("/api/states/"+states[i]["entity_id"])["state"]=="on"
+          except Exception:
+              for i in reversed(changed):api(base+i,old[i])
+              print("ROLLED_BACK")
+              raise
+          print("AUTOMATIONS_VERIFIED")
+          PY
