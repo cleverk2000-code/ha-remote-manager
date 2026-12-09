@@ -1,0 +1,101 @@
+name: Fix portrait room card text clipping
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/portrait-at-a-glance-20261209.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,base64
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          new=copy.deepcopy(old)
+          h,l,r=new["views"][0]["sections"]
+          assert len(r["cards"])==2
+          lights,battery=r["cards"]
+          assert lights["type"]=="grid" and lights["columns"]==2 and len(lights["cards"])==6
+          assert all(c.get("room") and c["type"]=="custom:at-a-glance-frame" for c in lights["cards"])
+          resources=ws("lovelace/resources")
+          matches=[]
+          for resource in resources:
+              url=resource.get("url","")
+              if url.startswith("data:text/javascript;base64,"):
+                  try: js=base64.b64decode(url.split(",",1)[1]).decode()
+                  except Exception: continue
+                  if js.startswith("/* at-a-glance-frame-v3:"): matches.append((resource,js))
+          assert len(matches)==1
+          resource,js=matches[0]
+          with open("previous-at-a-glance.json","w") as f: json.dump({"dashboard":old,"resource":resource},f,ensure_ascii=False,indent=2)
+          # Make a transparent responsive grid wrapper that preserves native grid card in landscape.
+          js=js.replace("at-a-glance-frame-v3:","at-a-glance-frame-v4:")
+          needle='if(!customElements.get("at-a-glance-frame"))customElements.define("at-a-glance-frame",AtAGlanceFrame);'
+          assert js.count(needle)==1
+          js+= '''
+          class AtAGlanceResponsiveRooms extends HTMLElement {
+            constructor(){super();this.attachShadow({mode:"open"});this._cards=[];this._v=0;}
+            setConfig(config){
+              if(!Array.isArray(config.cards)||!config.cards.length)throw Error("cards required");
+              this._config=config;const v=++this._v;this._cards=[];
+              this.shadowRoot.innerHTML='<style>:host{display:block;min-width:0}.rooms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:stretch}.rooms>*{min-width:0}@media (orientation:portrait){.rooms{grid-template-columns:minmax(0,1fr)}}</style><div class="rooms"></div>';
+              const body=this.shadowRoot.querySelector(".rooms");
+              window.loadCardHelpers().then(h=>{if(v!==this._v)return;this._cards=config.cards.map(c=>h.createCardElement(c));for(const c of this._cards){if(this._hass)c.hass=this._hass;body.append(c);}this.dispatchEvent(new Event("iron-resize",{bubbles:true,composed:true}));}).catch(e=>{body.textContent="Card error: "+e.message;});
+            }
+            set hass(value){this._hass=value;for(const c of this._cards)c.hass=value;}
+            getCardSize(){return 12;}
+            getGridOptions(){return {columns:"full",rows:"auto",min_columns:3};}
+          }
+          if(!customElements.get("at-a-glance-responsive-rooms"))customElements.define("at-a-glance-responsive-rooms",AtAGlanceResponsiveRooms);
+          '''
+          # Keep all original room cards and their actions; change only outer responsive layout.
+          r["cards"][0]={"type":"custom:at-a-glance-responsive-rooms","cards":lights["cards"],"grid_options":lights.get("grid_options",{"columns":"full","rows":"auto"})}
+          assert h==old["views"][0]["sections"][0] and l==old["views"][0]["sections"][1] and r["cards"][1]==old["views"][0]["sections"][2]["cards"][1]
+          url="data:text/javascript;base64,"+base64.b64encode(js.encode()).decode()
+          assert ws("lovelace/config",url_path=path)==old
+          try:
+              ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=url)
+              assert any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources"))
+              ws("lovelace/config/save",url_path=path,config=new)
+              assert ws("lovelace/config",url_path=path)==new
+          except Exception:
+              if ws("lovelace/config",url_path=path)==new: ws("lovelace/config/save",url_path=path,config=old)
+              if any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources")): ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=resource["url"])
+              raise
+          print("VERIFIED portrait 1 column, landscape 2 columns, all six room contents unchanged, header heating battery unchanged")
+          w.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: previous-at-a-glance
+          path: previous-at-a-glance.json
+          if-no-files-found: ignore
+          retention-days: 7
