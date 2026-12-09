@@ -1,0 +1,293 @@
+name: Apply scoped automation reliability fixes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/improve-automations-20261209.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,urllib.request,urllib.error,websocket,time,re,concurrent.futures
+          from urllib.parse import urlsplit,quote
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+p,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method=method)
+              with opener.open(req,timeout=30) as f:
+                  raw=f.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          base="/api/config/automation/config/"
+          ids={"away":"1794581479489","alloff":"1796222710017","vent":"1794020223508","window":"1795184182435","corridor":"1795690977903","kitchen":"1795877479746","bath":"1795960755275","heat":"1794131877514","child":"1794228171683","manager":"1794230947479","test":"1796488471400"}
+          states={s["entity_id"]:s for s in api("/api/states")}
+          def ent(i):
+              es=[e for e,s in states.items() if e.startswith("automation.") and str(s["attributes"].get("id"))==i]
+              assert len(es)==1,(i,es)
+              return es[0]
+          entities={k:ent(i) for k,i in ids.items()}
+          old={k:api(base+i) for k,i in ids.items()}
+          new=copy.deepcopy(old)
+          assert states["input_boolean.away_processing"]["state"]=="off"
+          assert all(states[entities[k]]["attributes"].get("current",0)==0 for k in ("away","alloff","heat","child"))
+          assert "light.bogdo_bogdojeondeung_switch" in states
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=15,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1;ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      assert r.get("success"),(typ,r.get("error"))
+                      return r.get("result")
+          reg=call("config/entity_registry/list")
+          entry=next(e for e in reg if e["entity_id"]=="light.bogdo_bogdojeondeung_switch")
+          assert entry.get("options",{}).get("switch_as_x",{}).get("entity_id")=="switch.bogdojeondeung_switch"
+          print("CORRIDOR_ALIAS_VERIFIED",entry["entity_id"])
+          def t(x):return "{{ "+x+" }}"
+          def cond(x):return {"condition":"template","value_template":t(x)}
+          def svc(s,e,d=None):
+              a={"action":s,"target":{"entity_id":e},"continue_on_error":True}
+              if d is not None:a["data"]=d
+              return a
+          def notify(msg):return svc("notify.send_message","notify.sm_s938n",{"message":msg})
+          def iff(c,seq,els=None):
+              a={"if":[cond(c)],"then":seq}
+              if els is not None:a["else"]=els
+              return a
+          def wait(x,d):return {"wait_template":t(x),"timeout":d,"continue_on_timeout":True}
+          def trig(id):return "(trigger is defined and trigger.id | default('manual') == '"+id+"')"
+          def boot():return {"trigger":"homeassistant","event":"start","id":"boot"}
+          def event(name,id):return {"trigger":"event","event_type":name,"id":id}
+          def state(e,s):return "is_state('"+e+"','"+s+"')"
+          def st(e):return "states('"+e+"')"
+          def stamp(e):return "as_timestamp(states['"+e+"'].last_changed,0)"
+          def num(e):return "(is_number("+st(e)+") and "+st(e)+" | float(-1) >= 0)"
+          # Button actions must be fresh timestamped pushed/held events, never a replay.
+          fresh="(trigger.from_state is defined and trigger.from_state is not none and trigger.to_state is defined and trigger.to_state is not none and as_timestamp(trigger.from_state.state,0) > 0 and as_timestamp(trigger.to_state.state,0) > as_timestamp(trigger.from_state.state,0) and 0 <= as_timestamp(now()) - as_timestamp(trigger.to_state.state,0) <= 15)"
+          pushed=fresh+" and trigger.to_state.attributes.get('event_type') == 'pushed'"
+          held=fresh+" and trigger.to_state.attributes.get('event_type') == 'held'"
+          new["away"]["conditions"].insert(0,cond("not "+trig("switch_toggle")+" or ("+pushed+")"))
+          new["alloff"]["conditions"].insert(0,cond("(not "+trig("all_off")+" or ("+pushed+")) and (not "+trig("bedroom_hold")+" or ("+held+"))"))
+          assert new["away"]["triggers"]==old["away"]["triggers"]
+          new["away"]["description"]=new["away"]["description"].replace("외출: 인디케이터 제외 전체 조명·난방·공기청정기·환기는 후드 우선 통합 제어에 위임","외출: 인디케이터 제외 전체 조명·난방·공기청정기 OFF, 환기는 후드 우선 통합 제어에 위임")
+          def rename_text(x):
+              if isinstance(x,dict):return {k:rename_text(v) for k,v in x.items()}
+              if isinstance(x,list):return [rename_text(v) for v in x]
+              if isinstance(x,str):return x.replace("환기 자동화 {{ 'OFF 실패' if remaining_vent_auto","환기 자동화 {{ '활성화 확인 실패' if remaining_vent_auto")
+              return x
+          new["away"]=rename_text(new["away"])
+          # Use persistent demand latch for true hysteresis, independent of manual fan speed.
+          fan="fan.bestin_ventilation"; hp="sensor.jubang_jubanghudeu_power"; latch="input_boolean.bestin_hood_demand"
+          fp=st(fan); pct="state_attr('"+fan+"','percentage') | int(-1)"
+          valid=num(hp); high="("+valid+" and "+st(hp)+" | float(-1) >= 30)"; low="("+valid+" and "+st(hp)+" | float(-1) <= 3)"
+          known=fp+" in ['on','off']"; h_on=state(latch,"on"); h_known=st(latch)+" in ['on','off']"
+          home=state("input_boolean.away_active","off"); home_known=st("input_boolean.away_active")+" in ['on','off']"
+          slot="(now().hour in [4,9,13,17,23] and now().minute < 30)"
+          desired="100 if ("+h_on+" or "+high+") else (33 if "+home+" and "+slot+" else 0)"
+          guard="("+known+" and "+h_known+" and ("+home_known+" or "+h_on+" or "+high+") and ("+desired+") | int == target_speed | int)"
+          match="("+fp+" == 'off' if target_speed | int == 0 else ("+fp+" == 'on' and "+pct+" == target_speed | int))"
+          vt=copy.deepcopy(old["vent"]["triggers"][:2])
+          vt += [{"trigger":"template","value_template":t(high),"id":"high"},{"trigger":"template","value_template":t(low),"for":"00:00:10","id":"low"},{"trigger":"template","value_template":t("("+h_on+" or "+high+") and "+known+" and not ("+fp+" == 'on' and "+pct+" == 100)"),"for":"00:00:03","id":"strong_reassert"},{"trigger":"template","value_template":t(valid),"id":"power_recovered"},{"trigger":"state","entity_id":fan,"from":["unavailable","unknown"],"to":["on","off"],"id":"fan_recovered"},{"trigger":"state","entity_id":"input_boolean.away_active","to":["on","off"],"id":"away"},boot(),event("automation_reloaded","reload"),event("bestin_ventilation_reconcile","reconcile")]
+          va=[iff(trig("boot"),[{"delay":"00:00:15"}]),cond(h_known),
+              iff("("+high+" or "+trig("high")+") and not "+h_on,[svc("input_boolean.turn_on",latch)]),
+              iff(h_on+" and "+low,[iff(trig("low"),[svc("input_boolean.turn_off",latch)],[wait("not "+low,"00:00:10"),iff("not wait.completed and "+low,[svc("input_boolean.turn_off",latch)])])]),
+              cond(known+" and "+h_known+" and ("+home_known+" or "+h_on+" or "+high+")"),
+              {"variables":{"target_speed":t(desired)}},
+              {"repeat":{"while":[cond("repeat.index <= 3 and "+guard+" and (not "+match+" or (repeat.index == 1 and target_speed | int == 33))")],"sequence":[
+                  {"choose":[{"conditions":[cond("target_speed | int == 0")],"sequence":[svc("fan.turn_off",fan)]}],"default":[iff(fp+" == 'off'",[svc("fan.turn_on",fan),wait(fp+" == 'on' or not "+guard,"00:00:08"),{"delay":"00:00:02"}]),iff(guard+" and "+fp+" == 'on'",[svc("fan.set_percentage",fan,{"percentage":t("target_speed | int")})])]},
+                  {"delay":"00:00:03"}]}},
+              iff(guard+" and not "+match,[notify("베스틴 환기 목표 {{ target_speed }}% 설정 실패 (최대 3회).")])]
+          new["vent"].update({"description":"후드 30W 이상 강풍 우선, 3W 이하 연속 10초 후 요구 해제. 중간 전력·통신 단절은 마지막 후드 요구 유지(저장 헬퍼 1개). 후드가 꺼진 상태에서는 센서 불명이어도 예약/외출 처리. 04·09·13·17·23시 각 30분 약풍. 켜짐 확인 후 2초 안정화, 명시적 풍량 및 3초 확인·최대 3회.","triggers":vt,"actions":va})
+          # Preserve away notification semantics during persistent hood demand.
+          def update_away_refs(x):
+              if isinstance(x,dict):
+                  for k,v in list(x.items()):
+                      if k=="remaining_bestin_fan":x[k]=t("not "+h_on+" and not "+high+" and not "+state(fan,"off"))
+                      elif k=="wait_template" and isinstance(v,str) and hp in v and fan in v:x[k]=t(h_on+" or "+high+" or "+state(fan,"off"))
+                      else:update_away_refs(v)
+              elif isinstance(x,list):
+                  for v in x:update_away_refs(v)
+          update_away_refs(new["away"])
+          # Window: single active session; bounded physical commands; preserve continuous low timer.
+          cover="cover.setagsilcangmun_window"; wp="sensor.zigbee_switch_power_2"; wvalid=num(wp); whigh="("+wvalid+" and "+st(wp)+" | float(-1) >= 100)"; wlow="("+wvalid+" and "+st(wp)+" | float(-1) < 50)"
+          cs=st(cover); ck=cs+" in ['open','opening','closed','closing']"
+          idle="(this.attributes.current | int(0) == 0)"
+          recover="(trigger is defined and trigger.id | default('manual') in ['recover','apply','cover_recovered'])"
+          open_state=cs+" in ['open','opening']"
+          wc=copy.deepcopy(old["window"])
+          wc["triggers"]=[x for x in wc["triggers"] if x.get("id")!="high_recheck"]+[{"trigger":"template","value_template":t(whigh+" and "+idle),"for":"00:00:30","id":"qualified_idle_high"},{"trigger":"state","entity_id":cover,"from":["unknown","unavailable"],"to":["open","opening","closed"],"id":"cover_recovered"}]
+          # Only one qualified high trigger is needed; idle-qualified trigger also recovers missed starts.
+          wc["triggers"]=[x for x in wc["triggers"] if x.get("id")!="qualified_high"]
+          # Template trigger cannot refer to this reliably at setup; use explicit automation entity.
+          for x in wc["triggers"]:
+              if x.get("id")=="qualified_idle_high":x["value_template"]=x["value_template"].replace("this.attributes.current","state_attr('"+entities["window"]+"','current')")
+          wc["conditions"]=[cond(idle+" and (("+recover+" and "+open_state+") or "+whigh+")")]
+          qualification=iff("not "+trig("qualified_idle_high")+" and not ("+recover+" and "+open_state+")",[cond(whigh),wait("not "+whigh,"00:00:30"),cond("not wait.completed and "+whigh)])
+          opening=[
+              iff("need_open and "+wvalid+" and "+ck,[
+                  iff(cs+" == 'open'",[{"variables":{"need_open":False,"open_checks":0}}],[{"variables":{"open_checks":t("open_checks | int(0) + 1")}},
+                      iff(cs+" in ['closed','closing']",[svc("cover.open_cover",cover)]),
+                      wait(cs+" == 'open' or not "+ck+" or not "+wvalid,"00:00:45"),
+                      iff(cs+" == 'open'",[{"variables":{"need_open":False,"open_checks":0}},notify("세탁실 창문 열기 완료.")],
+                          [iff("open_checks | int >= 3 and "+ck+" and "+wvalid,[{"variables":{"need_open":False}},notify("세탁실 창문 열기 확인 실패 (최대 3회).")])])])])]
+          close_seq=[
+              {"variables":{"close_checks":0,"close_commanded":False}},
+              {"repeat":{"while":[cond(wlow+" and "+cs+" != 'closed' and close_checks | int(0) < 3")],"sequence":[
+                  iff(ck,[{"variables":{"close_checks":t("close_checks | int(0) + 1")}},iff(cs+" in ['open','opening']", [svc("cover.close_cover",cover),{"variables":{"close_commanded":True}}])]),
+                  wait("not "+wlow+" or "+cs+" == 'closed' or ("+ck+" and "+cs+" in ['open','opening'] and not "+ck+")","00:00:45")]}},
+              iff(wlow+" and "+cs+" == 'closed'",[iff("close_commanded",[notify("세탁실 창문 닫기 완료.")]),{"stop":"Confirmed closed"}]),
+              iff(wlow+" and close_checks | int(0) >= 3",[notify("세탁실 창문 닫기 확인 실패 (최대 3회)."),{"stop":"Bounded close attempts exhausted"}]),
+              iff("close_commanded or "+cs+" == 'closing'",[{"variables":{"need_open":True,"open_checks":0}}])]
+          wc["actions"]=[qualification,{"variables":{"need_open":t(cs+" != 'open'"),"open_checks":0,"close_checks":0,"close_commanded":False,"observed":[]}},
+              {"repeat":{"while":[cond("true")],"sequence":opening+[
+                  iff(wlow,[wait("not "+wlow,"00:30:00"),iff("not wait.completed and "+wlow,close_seq)],
+                      [{"variables":{"observed":t("["+st(wp)+","+cs+"]")}},wait("["+st(wp)+","+cs+"] != observed","00:00:30")])]} }]
+          # A power rise while closing must reopen; unknown power pauses all physical commands.
+          wc["description"]="음식물처리기 100W 이상 30초 개방. 활성 세션에서 50W 미만 30분 연속 후 닫기, 상승/미확인 시 대기 초기화. 개폐 확인 최대 3회(이미 열림/닫힘·이동 중 중복 명령 방지). 닫기 중 전력 상승 시 재개방. 수동 닫힘은 같은 세션에서 다시 열지 않음(닫기 진행 중 전력 상승 제외). 미확인 상태에서 명령 보류. 재시작/리로드 시 열린 창문 세션 복구. 추가 헬퍼 없음."
+          new["window"]=wc
+          # Common lighting exclusion/ownership policy. No changes to the global event watcher.
+          flags=["input_boolean.away_active","input_boolean.away_light_only","input_boolean.away_processing"]
+          permitted=" and ".join(state(e,"off") for e in flags)+" and state_attr('"+entities["alloff"]+"','current') | int(0) == 0"
+          def motion_config(k,light,sensor,lux,seconds,domain,limit):
+              c=copy.deepcopy(old[k]); own="("+state(light,"on")+" and "+stamp(light)+" == owned_since | float(0))"
+              stable=state(sensor,"off")+" and as_timestamp(now()) - "+stamp(sensor)+" >= "+str(seconds)
+              luxcond="is_number("+st(lux)+") and "+st(lux)+" | float(-1) >= 0 and "+st(lux)+" | float(-1) "+limit
+              c["triggers"]=[{"trigger":"state","entity_id":sensor,"from":["off","unknown","unavailable"],"to":"on","id":"motion"}]
+              c["conditions"]=[cond(permitted),cond(state(light,"off")),cond(luxcond)]
+              c["actions"]=[cond(permitted+" and "+state(sensor,"on")+" and "+state(light,"off")+" and "+luxcond),
+                  svc(domain+".turn_on",light),wait(state(light,"on")+" or not ("+permitted+")","00:00:05"),cond(state(light,"on")+" and "+permitted),
+                  {"variables":{"owned_since":t(stamp(light))}},
+                  {"repeat":{"while":[cond(own+" and "+permitted+" and not ("+stable+")")],"sequence":[wait("not "+own+" or not ("+permitted+") or "+state(sensor,"off"),"00:01:00"),
+                      iff(state(sensor,"off")+" and "+own+" and "+permitted+" and not ("+stable+")",[wait("not "+state(sensor,"off")+" or not "+own+" or not ("+permitted+")",{"seconds":t("[0.1, "+str(seconds)+" - (as_timestamp(now()) - "+stamp(sensor)+")] | max")})])]}},
+                  {"repeat":{"while":[cond("repeat.index <= 3 and "+own+" and "+permitted+" and "+stable)],"sequence":[svc(domain+".turn_off",light),wait("not "+own+" or not ("+permitted+") or not "+state(sensor,"off"),"00:00:02")]}},
+                  iff(own+" and "+permitted+" and "+stable,[notify(c["alias"]+" 자동 소등 확인 실패.")])]
+              c["description"]=("재실 자동 점등, 조도 "+limit+" lx, 연속 미재실 "+str(seconds)+"초 후 자동 점등된 전등만 소등. 수동 점등 보호. 외출·조명 전용 외출·일괄소등 중 점등 차단. 센서 연결 복구 시 상태 재판단, 불명 상태에서는 소등하지 않음. 소등 최대 3회, 추가 헬퍼 없음.")
+              c["mode"]="single";c["max_exceeded"]="silent"
+              return c
+          new["corridor"]=motion_config("corridor","switch.bogdojeondeung_switch","binary_sensor.bogdomosyeonsenseo_presence","sensor.bogdomosyeonsenseo_illuminance",10,"switch","< 1000")
+          new["kitchen"]=motion_config("kitchen","light.bestin_light_1_1","binary_sensor.jubang_jubangmosyeonsenseo_presence","sensor.jubang_jubangmosyeonsenseo_illuminance",30,"light","<= 3")
+          b=new["bath"]; motion=next(x for x in b["triggers"] if x.get("id")=="motion");motion["from"]=["off","unknown","unavailable"]
+          b["alias"]="화장실 재실 조명 통합 자동화";b["description"]=b["description"].replace("습도 로직/추가 헬퍼 없음","센서 복구 시 재실 재판단. 습도 로직/추가 헬퍼 없음")
+          # Heating: boot restoration uses the existing schedule calculation, not a new timetable.
+          heat=new["heat"];heat["triggers"].append(boot())
+          ha=heat["actions"]
+          hvars=ha[1]["variables"]["heating_steps"]
+          assert "{% if source_id == 'restore_request' %}" in hvars
+          ha[1]["variables"]["heating_steps"]=hvars.replace("{% if source_id == 'restore_request' %}","{% if source_id in ['restore_request','boot'] %}")
+          def slow_waits(x):
+              if isinstance(x,dict):
+                  for k,v in x.items():
+                      if k=="timeout" and isinstance(v,dict) and v.get("milliseconds") in (400,600):v["milliseconds"]=2000
+                      else:slow_waits(v)
+              elif isinstance(x,list):
+                  for v in x:slow_waits(v)
+          slow_waits(ha[4])
+          # Existing final loop only waited; one actual additional command per mismatched target.
+          assert "repeat" in ha[5] and "delay" in ha[5]["repeat"]["sequence"][0]
+          hr=[{"variables":{"target_entity":t("repeat.item.entity"),"target_mode":t("repeat.item.mode"),"target_temp":t("repeat.item.temp | default(none)")}},
+              iff("(target_mode == 'off' or "+home+") and states(target_entity) in ['heat','off'] and not is_state(target_entity,target_mode)",[svc("climate.set_hvac_mode",t("target_entity"),{"hvac_mode":t("target_mode")}),wait("is_state(target_entity,target_mode)","00:00:03")]),
+              iff("target_mode == 'heat' and "+home+" and is_state(target_entity,'heat') and target_temp is not none and state_attr(target_entity,'temperature') | float(-999) | round(1) != target_temp | float | round(1)",[svc("climate.set_temperature",t("target_entity"),{"temperature":t("target_temp | float")}),wait("state_attr(target_entity,'temperature') | float(-999) | round(1) == target_temp | float | round(1)","00:00:03")])]
+          ha[5]={"repeat":{"for_each":t("heating_steps"),"sequence":hr}}
+          ha.insert(1,iff(trig("boot"),[{"delay":"00:00:20"},cond(home)]))
+          heat["description"] += " HA 재시작 20초 후 귀가 상태에서 현 시간표 복구. 미반영 대상은 최종 실제 명령 1회 추가."
+          # Keep only one night shutdown automation, no dependency on a timed enable/disable manager.
+          child=new["child"];child["triggers"].append(boot());child["conditions"]=[cond("now().hour >= 21")]
+          child["actions"]=[iff(trig("boot"),[{"delay":"00:00:15"},cond("now().hour >= 21")])]
+          for e in ("light.bestin_light_3_0","light.bestin_light_3_1"):
+              child["actions"] += [iff(state(e,"on"),[svc("light.turn_off",e)]),{"delay":{"milliseconds":500}}]
+          child["description"]="21~24시 해담이방 베스틴 전등 2개 자동 소등. 시간 조건으로 항상 활성 유지, HA 재시작 시 야간이면 재판단. 별도 시간 관리 자동화 없음."
+          new["test"]["description"]="수동 테스트 전용. 엘리베이터 스위치 ON 후 2초 뒤 OFF."
+          # Validate relevant targets and current definitions; never modify unrelated configs.
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          assert new["heat"]["actions"][0]==old["heat"]["actions"][0],"Schedule changed"
+          assert new["away"]["triggers"]==old["away"]["triggers"],"Global event watcher changed"
+          assert new["alloff"]["triggers"]==old["alloff"]["triggers"]
+          assert new["vent"]["triggers"][:2]==old["vent"]["triggers"][:2]
+          manager_entity=entities["manager"]
+          for s in states.values():
+              if not s["entity_id"].startswith("automation.") or not s["attributes"].get("id"):continue
+              i=str(s["attributes"]["id"])
+              if i==ids["manager"]:continue
+              cfg=api(base+i)
+              assert manager_entity not in json.dumps(cfg,ensure_ascii=False),("Manager referenced",s["entity_id"])
+          for w,l,homev,slotv,expected in [(30,False,False,False,100),(10,True,False,False,100),(10,False,True,True,33),(10,False,False,True,0),(0,False,True,True,33),("unavailable",True,False,False,100),("unavailable",False,True,True,33)]:
+              expr=desired.replace(st(hp),json.dumps(str(w))).replace(h_on,str(l).lower()).replace(home,str(homev).lower()).replace(slot,str(slotv).lower())
+              r=api("/api/template",{"template":t(expr)})
+              assert int(str(r).strip())==expected,(w,l,r,expected)
+          print("PRECHECK_OK","corridor alias, unchanged watcher and schedule, 7 hood matrix tests, manager references")
+          def state_read(e):return api("/api/states/"+e)
+          def service(name,e):return api("/api/services/"+name.replace(".","/"),{"entity_id":e})
+          made=False
+          changed=[]
+          try:
+              if latch not in states:
+                  r=call("input_boolean/create",name="bestin_hood_demand",icon="mdi:fan-auto")
+                  made=True
+                  assert r.get("id")=="bestin_hood_demand",r
+                  for _ in range(10):
+                      try:
+                          if state_read(latch)["state"] in ("on","off"):break
+                      except urllib.error.HTTPError:pass
+                      time.sleep(.5)
+                  else:raise RuntimeError("Helper unavailable")
+                  try:pv=float(state_read(hp)["state"])
+                  except ValueError:pv=-1
+                  if pv>=30 or (3<pv<30 and state_read(fan)["attributes"].get("percentage")==100 and state_read(fan)["state"]=="on"):service("input_boolean.turn_on",latch)
+              # Disable the redundant night manager before changing its target. Other enabled states are preserved.
+              service("automation.turn_off",entities["manager"])
+              for k in ("away","alloff","vent","window","corridor","kitchen","bath","heat","child","test"):
+                  if new[k]==old[k]:continue
+                  changed.append(k)
+                  api(base+ids[k],new[k])
+                  saved=api(base+ids[k])
+                  assert all(saved.get(key)==v for key,v in new[k].items()),k
+                  print("SAVED",k,entities[k])
+              service("automation.turn_on",entities["child"])
+              assert state_read(entities["child"])["state"]=="on"
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+              for k in changed:
+                  e=state_read(entities[k])
+                  assert e["state"] in ("on","off") and (k=="child" or e["state"]==states[entities[k]]["state"]),(k,e["state"])
+          except Exception:
+              print("ROLLBACK",changed)
+              for k in reversed(changed):
+                  try:api(base+ids[k],old[k])
+                  except Exception as ex:print("ROLLBACK_ERROR",k,type(ex).__name__)
+              for k in ("child","manager"):
+                  try:service("automation.turn_"+states[entities[k]]["state"],entities[k])
+                  except Exception as ex:print("ROLLBACK_STATE_ERROR",k,type(ex).__name__)
+              if made:
+                  try:call("input_boolean/delete",input_boolean_id="bestin_hood_demand")
+                  except Exception as ex:print("HELPER_ROLLBACK_ERROR",type(ex).__name__)
+              raise
+          api(base+ids["manager"],method="DELETE")
+          try:api(base+ids["manager"])
+          except urllib.error.HTTPError as ex:assert ex.code==404
+          else:raise RuntimeError("Manager still exists")
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          api("/api/events/bestin_ventilation_reconcile",{})
+          time.sleep(5)
+          final=api("/api/states")
+          fs={s["entity_id"]:s for s in final}
+          for e in (fan,hp,latch,cover,wp,entities["window"],entities["vent"],entities["child"],"light.bogdo_bogdojeondeung_switch"):
+              s=fs[e];print("FINAL",e,s["state"],{k:s["attributes"].get(k) for k in ("percentage","current","last_triggered") if k in s["attributes"]})
+          print("VERIFIED",len(changed),"configs saved; manager removed; core valid; 1 and 3 unchanged; no physical test commands")
+          ws.close()
+          PY
