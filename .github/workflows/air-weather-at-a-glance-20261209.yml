@@ -1,0 +1,150 @@
+name: Move ventilation and show today's high low temperature
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/air-weather-at-a-glance-20261209.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,base64,datetime
+          from zoneinfo import ZoneInfo
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          new=copy.deepcopy(old); h,l,r=new["views"][0]["sections"]
+          assert len(l["cards"])==2 and len(r["cards"])==2
+          air=l["cards"][1]; rows=air["entities"]
+          vent="fan.bestin_ventilation"; window="cover.setagsilcangmun_window"
+          assert air["type"]=="entities" and rows[-1]["entity"]==window
+          indices=[i for i,row in enumerate(rows) if row.get("entity")==vent]
+          assert len(indices)==1
+          row=rows.pop(indices[0]); rows.insert(len(rows)-1,row)
+          assert [row["entity"] for row in rows[-2:]]==[vent,window]
+          header=h["cards"][0]; weather=header["weather_entity"]
+          assert header["weather_header"] and weather==header["cards"][1]["entity"]
+          # Verify the actual daily forecast feed contains both temperatures for today's local date.
+          tz=ZoneInfo(ws("get_config")["time_zone"]); today=datetime.datetime.now(tz).date()
+          seq+=1; mid=seq
+          w.send(json.dumps({"id":mid,"type":"weather/subscribe_forecast","entity_id":weather,"forecast_type":"daily"}))
+          while True:
+              d=json.loads(w.recv())
+              if d.get("id")!=mid: continue
+              if d.get("type")=="result": assert d.get("success"),"Forecast subscription failed"
+              elif d.get("type")=="event":
+                  forecast=d["event"]["forecast"]; break
+          ws("unsubscribe_events",subscription=mid)
+          daily=[f for f in forecast if datetime.datetime.fromisoformat(f["datetime"].replace("Z","+00:00")).astimezone(tz).date()==today]
+          assert daily and isinstance(daily[0].get("temperature"),(int,float)) and isinstance(daily[0].get("templow"),(int,float)), "Today's max/min not present"
+          print("TODAY_FORECAST",str(today),daily[0]["temperature"],daily[0]["templow"])
+          resources=ws("lovelace/resources"); matches=[]
+          for resource in resources:
+              url=resource.get("url","")
+              if url.startswith("data:text/javascript;base64,"):
+                  try: js=base64.b64decode(url.split(",",1)[1]).decode()
+                  except Exception: continue
+                  if js.startswith("/* at-a-glance-frame-v5:"): matches.append((resource,js))
+          assert len(matches)==1
+          resource,js=matches[0]
+          with open("previous-at-a-glance.json","w") as f: json.dump({"dashboard":old,"resource":resource},f,ensure_ascii=False,indent=2)
+          js=js.replace("at-a-glance-frame-v5:","at-a-glance-frame-v6:")
+          needle=".weather-now span,.weather-temp small{"
+          assert js.count(needle)==1
+          js=js.replace(needle,".weather-now .today-range{display:flex;flex-wrap:wrap;justify-content:center;gap:2px 6px;white-space:nowrap;font-size:clamp(10px,1vw,13px);line-height:1.25}.today-high{color:var(--error-color,#d65b54)}.today-low{color:var(--info-color,#5894ca)}"+needle)
+          needle='now.innerHTML="<ha-icon></ha-icon><span></span>";'
+          assert js.count(needle)==1
+          js=js.replace(needle,'now.innerHTML=\'<ha-icon></ha-icon><span></span><div class="today-range"><b class="today-high"></b><b class="today-low"></b></div>\';')
+          needle="connectedCallback(){queueMicrotask(()=>this._nativePortrait());}"
+          assert js.count(needle)==1
+          js=js.replace(needle,'''connectedCallback(){queueMicrotask(()=>{this._nativePortrait();this._syncTodayForecast();});}
+            disconnectedCallback(){this._stopTodayForecast();}
+            _stopTodayForecast(){
+              this._forecastGeneration=(this._forecastGeneration||0)+1;
+              this._forecastKey=null;
+              this._forecastData=null;
+              if(this._forecastUnsub){const unsub=this._forecastUnsub;this._forecastUnsub=null;Promise.resolve().then(()=>unsub()).catch(()=>{});}
+            }
+            _syncTodayForecast(){
+              if(!this.isConnected||!this._config?.weather_header||!this._hass?.connection)return;
+              const entity=this._config.weather_entity,conn=this._hass.connection;
+              if(this._forecastKey===entity&&this._forecastConn===conn)return;
+              this._stopTodayForecast();this._forecastKey=entity;this._forecastConn=conn;
+              const generation=this._forecastGeneration;
+              conn.subscribeMessage(event=>{
+                if(generation!==this._forecastGeneration)return;
+                this._forecastData=Array.isArray(event?.forecast)?event.forecast:[];
+                this._updateTodayRange();
+              },{type:"weather/subscribe_forecast",entity_id:entity,forecast_type:"daily"}).then(unsub=>{
+                if(generation!==this._forecastGeneration){Promise.resolve().then(()=>unsub()).catch(()=>{});return;}
+                this._forecastUnsub=unsub;
+              }).catch(()=>{if(generation===this._forecastGeneration){this._forecastData=[];this._updateTodayRange();}});
+            }
+            _updateTodayRange(){
+              const hi=this.shadowRoot.querySelector(".today-high"),lo=this.shadowRoot.querySelector(".today-low");
+              if(!hi||!lo)return;
+              const zone=this._hass?.config?.time_zone;
+              let fmt;try{fmt=new Intl.DateTimeFormat("en-CA",{timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit"});}catch{fmt=new Intl.DateTimeFormat("en-CA",{year:"numeric",month:"2-digit",day:"2-digit"});}
+              const today=fmt.format(new Date());
+              const f=this._forecastData?.find(x=>{const d=new Date(x.datetime);return Number.isFinite(d.getTime())&&fmt.format(d)===today;});
+              const show=x=>Number.isFinite(x)?Number(x.toFixed(1))+"°":"—";
+              hi.textContent="최고 "+show(f?.temperature);
+              lo.textContent="최저 "+show(f?.templow);
+            }''')
+          needle="this._updateWeather();}this._nativePortrait();this.dispatchEvent"
+          assert js.count(needle)==1
+          js=js.replace(needle,"this._updateWeather();this._syncTodayForecast();this._updateTodayRange();}this._nativePortrait();this.dispatchEvent")
+          needle="set hass(value){this._hass=value;for(const card of this._cards)card.hass=value;this._updateWeather();}"
+          assert js.count(needle)==1
+          js=js.replace(needle,"set hass(value){this._hass=value;for(const card of this._cards)card.hass=value;this._updateWeather();if(this._config?.weather_header){this._syncTodayForecast();this._updateTodayRange();}}")
+          with open("frame-module.mjs","w") as f: f.write(js)
+          import subprocess
+          subprocess.run(["node","--check","frame-module.mjs"],check=True)
+          url="data:text/javascript;base64,"+base64.b64encode(js.encode()).decode()
+          assert h==old["views"][0]["sections"][0] and l["cards"][0]==old["views"][0]["sections"][1]["cards"][0] and r==old["views"][0]["sections"][2]
+          assert ws("lovelace/config",url_path=path)==old
+          try:
+              ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=url)
+              assert any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources"))
+              ws("lovelace/config/save",url_path=path,config=new)
+              assert ws("lovelace/config",url_path=path)==new
+          except Exception:
+              if ws("lovelace/config",url_path=path)==new: ws("lovelace/config/save",url_path=path,config=old)
+              if any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources")): ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=resource["url"])
+              raise
+          print("VERIFIED vent immediately before window, live daily high/low weather header, all remaining cards unchanged")
+          w.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: previous-at-a-glance
+          path: previous-at-a-glance.json
+          if-no-files-found: ignore
+          retention-days: 7
