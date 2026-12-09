@@ -105,11 +105,8 @@ jobs:
               node=at(newaway,path)
               assert node.get("target",{}).get("entity_id")==sched and node["action"] in ("automation.turn_off","automation.turn_on"),path
           event={"event":"bestin_ventilation_reconcile"}
-          # Replace home conditional as a whole so reconciliation occurs even when controller stays enabled.
-          parent=at(newaway,paths[2][:-2])
-          assert "if" in parent and len(parent.get("then",[]))==1 and not parent.get("else"),parent
-          at(newaway,paths[2][:-3])[paths[2][-3]]=copy.deepcopy(event)
-          for path in paths[:2]:
+          # Keep the entire home restoration conditional and its success checks intact.
+          for path in paths:
               at(newaway,path[:-1])[path[-1]]=copy.deepcopy(event)
           off=at(newaway,("actions",5,"then",5))
           assert fan in json.dumps(off) and "fan.turn_off" in json.dumps(off)
