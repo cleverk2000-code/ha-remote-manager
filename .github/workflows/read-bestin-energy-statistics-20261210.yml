@@ -1,0 +1,68 @@
+name: Read BESTIN energy recorder statistics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-bestin-energy-statistics-20261210.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,datetime as dt,websocket
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=30) as r:return json.load(r)
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False,separators=(",",":")),flush=True)
+          kst=dt.timezone(dt.timedelta(hours=9));now=dt.datetime.now(kst)
+          states=[s for s in get("/api/states") if s["entity_id"].startswith("sensor.") and "bestin" in s["entity_id"] and "energy" in s["entity_id"]]
+          out("NOW",now.isoformat())
+          for s in states:
+              out("SENSOR",{"id":s["entity_id"],"state":s["state"],"attributes":{k:s["attributes"].get(k) for k in ("unit_of_measurement","state_class","device_class")},"last_changed":s.get("last_changed")})
+          ids=[s["entity_id"] for s in states if "total" in s["entity_id"] or s["attributes"].get("state_class") in ("total","total_increasing")]
+          assert ids,"no total sensors"
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          seq=0
+          def call(typ,**kw):
+              global seq
+              seq+=1;ws.send(json.dumps(dict(id=seq,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):out("WS_ERROR",{"type":typ,"error":r.get("error")});return None
+                      return r.get("result")
+          meta=call("recorder/list_statistic_ids")
+          if isinstance(meta,list):out("META",[m for m in meta if m.get("statistic_id") in ids])
+          for period,start in (("month",dt.datetime(2020,1,1,tzinfo=kst)),("day",now.replace(hour=0,minute=0,second=0,microsecond=0)-dt.timedelta(days=14)),("hour",now.replace(day=1,hour=0,minute=0,second=0,microsecond=0))):
+              data=call("recorder/statistics_during_period",start_time=start.isoformat(),end_time=now.isoformat(),statistic_ids=ids,period=period,types=["state","sum","change"])
+              if not isinstance(data,dict):continue
+              for eid in ids:
+                  rows=data.get(eid,[])
+                  if period=="hour":
+                      valid=[r for r in rows if r.get("sum") is not None]
+                      out("MONTH_HOURLY_SUMMARY",{"id":eid,"count":len(rows),"valid":len(valid),"first":valid[0] if valid else None,"last":valid[-1] if valid else None,"change_sum":sum(r.get("change") or 0 for r in valid)})
+                  else:out("STAT_"+period.upper(),{"id":eid,"count":len(rows),"rows":rows})
+          ws.close()
+          start=now-dt.timedelta(hours=24)
+          q=urllib.parse.urlencode({"filter_entity_id":",".join(ids),"end_time":now.isoformat(),"no_attributes":"true"})
+          try:
+              history=get("/api/history/period/"+urllib.parse.quote(start.isoformat(),safe="")+"?"+q)
+              for rows in history:
+                  if rows:out("HISTORY_24H",{"id":rows[0].get("entity_id"),"count":len(rows),"first":rows[0],"last":rows[-1]})
+          except Exception as e:out("HISTORY_ERROR",type(e).__name__)
+          print("READ_COMPLETE",flush=True)
+          PY
