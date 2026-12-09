@@ -51,7 +51,9 @@ jobs:
                       return r.get("result")
           reg=call("config/entity_registry/list") or []
           for e in reg:
-              if e.get("entity_id") in ids:print("REG", {k:e.get(k) for k in ("entity_id","platform","device_id","config_entry_id","disabled_by","hidden_by","original_name","options")})
+              if e.get("entity_id") in ids or e.get("device_id")=="441cd17fef4d50686bee32fe126ffa38" or "bogdo" in e.get("entity_id","") or e.get("platform")=="switch_as_x":print("REG", {k:e.get(k) for k in ("entity_id","platform","device_id","config_entry_id","disabled_by","hidden_by","original_name","options")})
+          for e,s in states.items():
+              if e.startswith("light.") and ("bogdo" in e or "복도" in s["attributes"].get("friendly_name","")):print("CORRIDOR_LIGHT",e,s["state"],s["attributes"])
           entries=call("config_entries/get",domain="switch_as_x") or []
           for e in entries:print("SWITCH_AS_X",{k:e.get(k) for k in ("entry_id","domain","state","title")})
           import urllib.parse
