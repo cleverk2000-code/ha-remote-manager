@@ -106,9 +106,9 @@ jobs:
               assert node.get("target",{}).get("entity_id")==sched and node["action"] in ("automation.turn_off","automation.turn_on"),path
           event={"event":"bestin_ventilation_reconcile"}
           # Replace home conditional as a whole so reconciliation occurs even when controller stays enabled.
-          parent=at(newaway,paths[2][:-3])
+          parent=at(newaway,paths[2][:-2])
           assert "if" in parent and len(parent.get("then",[]))==1 and not parent.get("else"),parent
-          at(newaway,paths[2][:-4])[paths[2][-4]]=copy.deepcopy(event)
+          at(newaway,paths[2][:-3])[paths[2][-3]]=copy.deepcopy(event)
           for path in paths[:2]:
               at(newaway,path[:-1])[path[-1]]=copy.deepcopy(event)
           off=at(newaway,("actions",5,"then",5))
@@ -176,6 +176,6 @@ jobs:
               print("LIVE_VERIFY",fs["state"],fs["attributes"].get("percentage"),ps["state"],"controller",readstate(sched)["state"],flush=True)
               if fs["state"]=="on" and fs["attributes"].get("percentage")==33 and float(ps["state"])<=3:break
               if fs["state"]=="on" and fs["attributes"].get("percentage")==100 and float(ps["state"])>=30:break
-              if fs["state"]=="off" and float(ps["state"])<=3 and not (time.localtime().tm_hour in [4,9,13,17,23]):break
+              if fs["state"]=="off" and float(ps["state"])<=3 and str(api("/api/template",{"template":t(slot+" and "+home)})).strip().lower()=="false":break
           print("MERGE_VERIFIED",sched,"old hood removed","away controller references verified","config valid")
           PY
