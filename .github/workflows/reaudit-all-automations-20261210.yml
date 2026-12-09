@@ -1,0 +1,135 @@
+name: Comprehensive read-only HA re-audit after fixes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/reaudit-all-automations-20261210.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,re,websocket,collections,concurrent.futures,datetime
+          from urllib.parse import urlsplit,quote,urlencode
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path,data=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=30) as f:
+                  raw=f.read().decode()
+                  return json.loads(raw) if raw else None
+          states={s["entity_id"]:s for s in api("/api/states")}
+          autos=[s for e,s in states.items() if e.startswith("automation.")]
+          services={x["domain"]:set(x["services"]) for x in api("/api/services")}
+          print("INVENTORY",len(autos),collections.Counter(s["state"] for s in autos),"CORE",api("/api/config").get("version"))
+          print("CONFIG_VALID",api("/api/config/core/check_config",{}))
+          def scrub(o):
+              if isinstance(o,dict):return {k:("[redacted]" if re.search(r"password|token|secret|api_key|webhook_id",k,re.I) else scrub(v)) for k,v in o.items()}
+              if isinstance(o,list):return [scrub(v) for v in o]
+              if isinstance(o,str):return re.sub(r"https?://[^\s'\x22]+","[url redacted]",o).replace(token,"[redacted]")
+              return o
+          def fetch(s):
+              try:return s,api("/api/config/automation/config/"+quote(str(s["attributes"]["id"]),safe="")),None
+              except Exception as e:return s,None,type(e).__name__
+          configs={}
+          writers=collections.defaultdict(set); event_emit=collections.defaultdict(set); event_receive=collections.defaultdict(set)
+          domains="light|switch|fan|climate|sensor|binary_sensor|input_boolean|input_text|timer|automation|script|cover|event|media_player|notify|sun|input_number|select|number|button|person|device_tracker|input_select|input_datetime|counter|zone|update|vacuum|lock"
+          for s,c,err in concurrent.futures.ThreadPoolExecutor(max_workers=6).map(fetch,autos):
+              e=s["entity_id"]; a=s["attributes"];print("AUTO",e,s["state"],a.get("mode"),a.get("current"),a.get("last_triggered"),a.get("id"),a.get("friendly_name"))
+              if err:print("READ_ERROR",e,err);continue
+              configs[e]=c
+              raw=json.dumps(scrub(c),ensure_ascii=False,separators=(",",":"))
+              print("CFG",e,raw)
+              refs=set(re.findall(r"\b(?:"+domains+r")\.[a-z0-9_]+\b",raw))
+              missing=sorted(x for x in refs if x not in states and x.split(".")[1] not in services.get(x.split(".")[0],set()) and not x.startswith(("notify.","event.")))
+              unavailable=sorted(x for x in refs if x in states and states[x]["state"] in ("unavailable","unknown"))
+              if missing or unavailable:print("REF",e,json.dumps({"missing":missing,"unavailable":unavailable}))
+              def walk(x,p=()):
+                  if isinstance(x,dict):
+                      a=x.get("action",x.get("service"))
+                      if isinstance(a,str) and "." in a and "{{" not in a:
+                          d,n=a.split(".",1)
+                          if n not in services.get(d,set()):print("MISSING_SERVICE",e,p,a)
+                          if n in ("turn_on","turn_off","toggle","set_percentage","set_hvac_mode","set_temperature","open_cover","close_cover","set_value","set_cover_position","start","cancel"):
+                              for y in (x.get("target",{}).get("entity_id"),x.get("data",{}).get("entity_id")):
+                                  for z in y if isinstance(y,list) else [y]:
+                                      if isinstance(z,str) and re.fullmatch(r"[a-z_]+\.[a-z0-9_]+",z):writers[z].add(e)
+                      if isinstance(x.get("event"),str):event_emit[x["event"]].add(e)
+                      if x.get("trigger",x.get("platform"))=="event" and isinstance(x.get("event_type"),str):event_receive[x["event_type"]].add(e)
+                      for k,v in x.items():walk(v,p+(k,))
+                  elif isinstance(x,list):
+                      for i,v in enumerate(x):walk(v,p+(i,))
+              walk(c)
+          for e,owners in sorted(writers.items()):
+              if len(owners)>1:print("SHARED_WRITER",e,sorted(owners))
+          for e,owners in sorted(event_emit.items()):
+              print("EVENT_LINK",e,sorted(owners),sorted(event_receive.get(e,set())))
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=15,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1;ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"):print("WS_ERROR",typ,r.get("error",{}).get("code"));return None
+                      return r.get("result")
+          for e,c in configs.items():
+              aid=str(states[e]["attributes"]["id"])
+              ts=call("trace/list",domain="automation",item_id=aid)
+              if not isinstance(ts,list):continue
+              counts=collections.Counter(str(t.get("script_execution")) for t in ts)
+              print("TRACE_SUM",e,len(ts),dict(counts))
+              bad=[t for t in ts if t.get("error") or t.get("script_execution") in ("error","aborted","failed","max_exceeded")]
+              recent=sorted(ts,key=lambda x:x.get("timestamp",{}).get("start",""),reverse=True)
+              for t in (bad[:4] if bad else recent[:1]):
+                  d=call("trace/get",domain="automation",item_id=aid,run_id=t["run_id"]) or {}
+                  tr=d.get("trace") or {}
+                  print("TRACE_RECENT",e,json.dumps(scrub({k:t.get(k) for k in ("timestamp","script_execution","last_step","error","trigger")}),ensure_ascii=False))
+                  for path,items in tr.items():
+                      if not isinstance(items,list):continue
+                      for item in items:
+                          res=item.get("result") or {}
+                          if item.get("error") or res.get("error"):
+                              print("TRACE_ERR",e,path,str(scrub(item.get("error") or res.get("error")))[:500])
+          ws.close()
+          try:
+              req=urllib.request.Request("https://"+u.netloc+"/api/error_log",headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=20) as f:logs=f.read().decode(errors="replace")
+              hits=[x for x in logs.splitlines() if re.search(r"automation|script|template|bestin|error executing",x,re.I) and re.search(r"error|warning|exception|failed|invalid|unavailable|timeout",x,re.I)]
+              for x in hits[-100:]:print("CORE_LOG",scrub(x)[:900])
+              print("LOG_LINES",len(logs.splitlines()),"MATCHES",len(hits))
+          except Exception as e:print("LOG_ERROR",type(e).__name__)
+          ids=["fan.bestin_ventilation","sensor.jubang_jubanghudeu_power","cover.setagsilcangmun_window","sensor.zigbee_switch_power_2","automation.setagsil_onseubdo_yeondong_cangmun_jadong_gaepye","input_boolean.away_active","input_boolean.away_light_only","input_boolean.away_processing","input_boolean.bestin_hood_demand","light.bogdo_bogdojeondeung_switch","switch.bogdojeondeung_switch"]
+          for e in ids:
+              s=states.get(e,{})
+              print("LIVE",e,s.get("state"),{k:s.get("attributes",{}).get(k) for k in ("percentage","current_position","current","last_triggered") if k in s.get("attributes",{})},s.get("last_changed"))
+          start=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=3)).isoformat()
+          h=api("/api/history/period/"+quote(start,safe="")+"?"+urlencode({"filter_entity_id":",".join(ids[:4])}))
+          for g in h:
+              if not g:continue
+              e=g[0]["entity_id"]
+              if e in ids[1::2]:
+                  out=[]
+                  for s in g:
+                      v=s["state"]
+                      try:
+                          n=float(v); v=("low" if n<=3 else "high" if n>=30 else "mid") if e==ids[1] else ("low" if n<50 else "high" if n>=100 else "mid")
+                      except ValueError:pass
+                      if not out or out[-1][0]!=v:out.append((v,s.get("last_updated",s.get("last_changed")),s["state"]))
+              else:out=[(s["state"],s.get("last_updated",s.get("last_changed")),s.get("attributes",{}).get("percentage"),s.get("attributes",{}).get("current_position")) for s in g]
+              print("HISTORY",e,json.dumps(out[-45:],ensure_ascii=False))
+          print("AUDIT_COMPLETE",len(configs))
+          PY
