@@ -1,0 +1,84 @@
+name: Create one new full manual backup
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/create-one-manual-backup-20261209.yml']
+permissions: {}
+concurrency:
+  group: ha-manual-backup
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,datetime as dt,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=90,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"):raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d["result"]
+          def info():
+              d=ws("backup/info")
+              assert not d.get("agent_errors"),"Backup storage query failed"
+              return d
+          def summary(b):
+              return {k:b.get(k) for k in ("backup_id","name","date","with_automatic_settings","agents","database_included","homeassistant_included","folders","addons","failed_addons","failed_folders","failed_agent_ids")}
+          before=info()
+          assert before["state"]=="idle","Backup manager busy"
+          manual=[b for b in before["backups"] if b.get("with_automatic_settings") is False]
+          assert not manual,"A manual backup already exists; no duplicate generated"
+          agents=["hassio.local"]
+          assert set(agents)<={a["agent_id"] for a in ws("backup/agents/info")["agents"]}
+          cfg=ws("backup/config/info")["config"]
+          password=cfg.get("create_backup",{}).get("password")
+          assert isinstance(password,str) and password,"Configured encryption key missing"
+          assert "hassio" in ws("get_config").get("components",[])
+          folders=["share","addons/local","ssl","media"]
+          try:
+              inventory=ws("supervisor/api",endpoint="/addons",method="get")
+              current={a["slug"] for a in inventory.get("data",inventory)["addons"] if a.get("installed",True)}
+              print("CURRENT_ADDONS",sorted(current),flush=True)
+          except Exception:
+              current=None
+              print("Current add-on inventory unavailable; include_all_addons enabled",flush=True)
+          name="Manual Full Backup "+dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S")
+          ws("backup/generate",agent_ids=agents,include_all_addons=True,include_database=True,include_homeassistant=True,include_folders=folders,name=name,password=password)
+          print("BACKUP_STARTED",name,flush=True)
+          known={b["backup_id"] for b in before["backups"]}
+          for _ in range(120):
+              time.sleep(5);d=info()
+              candidates=[b for b in d["backups"] if b["backup_id"] not in known and b["name"]==name and b.get("with_automatic_settings") is False]
+              if d["state"]=="idle":
+                  assert len(candidates)==1,"New manual backup missing"
+                  new=candidates[0];break
+          else:raise RuntimeError("Backup still running")
+          print("NEW_MANUAL_CANDIDATE",json.dumps(summary(new),ensure_ascii=False),flush=True)
+          assert new["homeassistant_included"] and new["database_included"]
+          assert set(folders)<=set(new.get("folders",[]))
+          assert all(new["agents"][a]["size"]>0 and new["agents"][a]["protected"] for a in agents)
+          assert not any(new.get(k) for k in ("failed_addons","failed_folders","failed_agent_ids"))
+          if current is not None:
+              assert current<=set(a["slug"] for a in new.get("addons",[])),"Currently installed add-ons missing"
+          assert known<=set(b["backup_id"] for b in d["backups"])
+          assert {b["backup_id"] for b in d["backups"] if b.get("with_automatic_settings") is False}=={new["backup_id"]}
+          print("NEW_MANUAL_BACKUP_VERIFIED",new["backup_id"],"all prior automatic backups preserved",flush=True)
+          w.close()
+          PY
