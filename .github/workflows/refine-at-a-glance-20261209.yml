@@ -49,40 +49,19 @@ jobs:
           resources=ws("lovelace/resources")
           urls=[r.get("url","") for r in resources]
           print("CARD_RESOURCES",[x.split("?")[0] for x in urls if any(y in x.lower() for y in ("stack","card-mod","hui-element","weather","button-card"))])
-          if not any("stack-in-card" in x or "card-mod" in x or "hui-element" in x for x in urls):
-              repos=ws("hacs/repositories/list",categories=["plugin"])
-              target=[r for r in repos if r.get("full_name","").lower()=="custom-cards/stack-in-card"]
-              assert len(target)==1,"Stack In Card not found in HACS"
-              r=target[0]
-              print("HACS_CARD",r["full_name"],r["installed"],r["available_version"])
-              if not r["installed"]:
-                  assert r["can_download"] and r["available_version"]=="0.2.0"
-                  w.settimeout(120)
-                  ws("hacs/repository/download",repository=str(r["id"]),version="0.2.0")
-                  w.settimeout(30)
-              urls=[r.get("url","") for r in ws("lovelace/resources")]
-              if not any("stack-in-card" in x for x in urls):
-                  ws("lovelace/resources/create",res_type="module",url="/hacsfiles/stack-in-card/stack-in-card.js")
-                  urls=[r.get("url","") for r in ws("lovelace/resources")]
-              assert any("stack-in-card" in x for x in urls)
-              import urllib.request
-              req=urllib.request.Request("https://"+u.netloc+"/hacsfiles/stack-in-card/stack-in-card.js",headers={"Authorization":"Bearer "+token})
-              with urllib.request.urlopen(req,timeout=25) as response:
-                  assert b"stack-in-card" in response.read()
-              print("HACS_CARD_INSTALLED_AND_SERVED")
-          stack=any("stack-in-card" in x for x in urls)
-          mod=any("card-mod" in x for x in urls)
-          hui=any("hui-element" in x for x in urls)
+          import base64
+          js="/* at-a-glance-frame-v1: standalone, no remote code or additional polling */\nclass AtAGlanceFrame extends HTMLElement {\n  constructor(){super();this.attachShadow({mode:\"open\"});this._cards=[];this._version=0;}\n  setConfig(config){\n    if(!Array.isArray(config.cards)||!config.cards.length)throw Error(\"cards required\");\n    this._config=config;const v=++this._version;this._cards=[];\n    this.shadowRoot.innerHTML='<style>:host{display:block;min-width:0}ha-card{box-sizing:border-box;padding:10px;overflow:hidden}.title{font-size:var(--ha-font-size-l,18px);font-weight:600;padding:2px 5px 8px}.body{display:grid;gap:8px;align-items:stretch;min-width:0;--ha-card-background:transparent;--ha-card-box-shadow:none;--ha-card-border-width:0px}.body.horizontal{grid-template-columns:minmax(0,1fr) minmax(0,2fr)}.body>*{min-width:0}.body:not(.horizontal){grid-template-columns:minmax(0,1fr)}</style><ha-card><div class=\"title\"></div><div class=\"body\"></div></ha-card>';\n    const title=this.shadowRoot.querySelector(\".title\");title.textContent=config.title||\"\";title.hidden=!config.title;\n    const body=this.shadowRoot.querySelector(\".body\");if(config.mode===\"horizontal\")body.classList.add(\"horizontal\");\n    window.loadCardHelpers().then(h=>{if(v!==this._version)return;this._cards=config.cards.map(c=>h.createCardElement(c));for(const card of this._cards){if(this._hass)card.hass=this._hass;body.appendChild(card);}this.dispatchEvent(new Event(\"iron-resize\",{bubbles:true,composed:true}));}).catch(e=>{body.textContent=\"Card error: \"+e.message;});\n  }\n  set hass(value){this._hass=value;for(const card of this._cards)card.hass=value;}\n  getCardSize(){return Math.max(1,...this._cards.map(c=>Number(c.getCardSize?.())||1));}\n  getGridOptions(){return {columns:\"full\",rows:\"auto\",min_columns:3};}\n}\nif(!customElements.get(\"at-a-glance-frame\"))customElements.define(\"at-a-glance-frame\",AtAGlanceFrame);"
+          resource_url="data:text/javascript;base64,"+base64.b64encode(js.encode()).decode()
+          existing=[r for r in resources if r.get("url")==resource_url]
+          added=None
+          if not existing:
+              added=ws("lovelace/resources/create",res_type="module",url=resource_url)
+              assert any(r.get("url")==resource_url for r in ws("lovelace/resources"))
+          stack=False; mod=False; hui=False
           def full(c): return {**c,"grid_options":{"columns":"full","rows":"auto"}}
           def strip(c): return {k:v for k,v in c.items() if k!="grid_options"}
           def shell(cards,title=None,horizontal=False):
-              if stack:
-                  return {"type":"custom:stack-in-card","mode":"horizontal" if horizontal else "vertical",**({"title":title} if title else {}),"cards":cards}
-              if mod:
-                  return {"type":"custom:mod-card","card_mod":{"style":"ha-card { padding: 10px; overflow: hidden; }"},"card":{"type":"horizontal-stack" if horizontal else "vertical-stack","cards":([{"type":"heading","heading":title}] if title else [])+cards}}
-              if hui:
-                  return {"type":"entities",**({"title":title} if title else {}),"show_header_toggle":False,"entities":[{"type":"custom:hui-element","card_type":"horizontal-stack" if horizontal else "vertical-stack","cards":cards}]}
-              raise RuntimeError("No supported card wrapper installed")
+              return {"type":"custom:at-a-glance-frame","mode":"horizontal" if horizontal else "vertical",**({"title":title} if title else {}),"cards":cards}
           h=strip(header["cards"][0])
           assert h["type"]=="horizontal-stack"
           clock,forecast=h["cards"]
@@ -119,9 +98,14 @@ jobs:
           right["cards"][1]=full(lighting)
           assert right["cards"][3]==old["views"][0]["sections"][2]["cards"][3]
           assert ws("lovelace/config",url_path=path)==old
-          ws("lovelace/config/save",url_path=path,config=new)
-          assert ws("lovelace/config",url_path=path)==new
-          print("VERIFIED", "stack-in-card" if stack else "card-mod" if mod else "hui-element","header 1, heating 1 (4 thermostats), room frames",len(rooms),"duplicate removed",removed,"battery unchanged")
+          try:
+              ws("lovelace/config/save",url_path=path,config=new)
+              assert ws("lovelace/config",url_path=path)==new
+          except Exception:
+              if ws("lovelace/config",url_path=path)==new: ws("lovelace/config/save",url_path=path,config=old)
+              if added and added.get("id"): ws("lovelace/resources/delete",resource_id=added["id"])
+              raise
+          print("VERIFIED", "local self-contained frame","header 1, heating 1 (4 thermostats), room frames",len(rooms),"duplicate removed",removed,"battery unchanged")
           w.close()
           PY
       - uses: actions/upload-artifact@v4
