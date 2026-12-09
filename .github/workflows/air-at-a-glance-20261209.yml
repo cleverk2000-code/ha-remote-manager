@@ -1,0 +1,134 @@
+name: Add grouped fans AQI and laundry window and restore native lights grid
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/air-at-a-glance-20261209.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,base64,re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          new=copy.deepcopy(old); h,l,r=new["views"][0]["sections"]
+          assert len(l["cards"])==1 and len(r["cards"])==2
+          lights,battery=r["cards"]
+          assert lights["type"]=="custom:at-a-glance-responsive-rooms" and len(lights["cards"])==6
+          states={s["entity_id"]:s for s in ws("get_states")}
+          reg={e["entity_id"]:e for e in ws("config/entity_registry/list")}
+          dev={d["id"]:d for d in ws("config/device_registry/list")}
+          areas={a["area_id"]:a["name"] for a in ws("config/area_registry/list")}
+          def area(e):
+              row=reg.get(e,{})
+              return row.get("area_id") or dev.get(row.get("device_id"),{}).get("area_id")
+          def fname(e): return states[e]["attributes"].get("friendly_name") or e
+          def valid(e): return e in states and not reg.get(e,{}).get("disabled_by")
+          fans=[e for e in states if e.startswith("fan.") and valid(e)]
+          aqis=[e for e in states if e.startswith("sensor.") and valid(e) and ("aqi" in e.lower() or "aqi" in fname(e).lower() or states[e]["attributes"].get("device_class")=="aqi")]
+          print("FAN_CANDIDATES",[(e,fname(e),areas.get(area(e)),states[e]["state"]) for e in fans])
+          print("AQI_CANDIDATES",[(e,fname(e),areas.get(area(e)),states[e]["state"]) for e in aqis])
+          known=[("거실","fan.zhimi_v6_cdc5_air_purifier","sensor.geosil_aqi_2"),("해담이방","fan.zhimi_mp4_8606_air_purifier_2","sensor.haedamibang_aqi"),("하늘이방","fan.zhimi_m1_9401_air_purifier","sensor.haneulibang_aqi")]
+          assert all(valid(f) and valid(a) for _,f,a in known)
+          mainarea=next((a for a,n in areas.items() if n in ("메인 침실","안방")),None)
+          assert mainarea
+          used={f for _,f,a in known}
+          mainfans=[f for f in fans if area(f)==mainarea and f not in used and ("air_purifier" in f or "공기청정" in fname(f))]
+          mainaqis=[a for a in aqis if area(a)==mainarea]
+          assert len(mainfans)==1 and len(mainaqis)==1, "Main bedroom fan/AQI ambiguous: "+str((mainfans,mainaqis))
+          known.insert(1,("안방",mainfans[0],mainaqis[0]))
+          vent="fan.bestin_ventilation"; window="cover.setagsilcangmun_window"
+          assert valid(vent) and valid(window)
+          rows=[]
+          for room,fan,aqi in known:
+              rows.append({"type":"custom:multiple-entity-row","entity":fan,"name":room+" 공청기","icon":"mdi:air-purifier","toggle":True,"show_state_first":True,"state_color":True,"entities":[{"entity":aqi,"name":"AQI","tap_action":{"action":"more-info"}}],"tap_action":{"action":"more-info"}})
+              if room=="거실": rows.append({"entity":vent,"name":"거실 환기","icon":"mdi:fan"})
+          rows.append({"entity":window,"name":"세탁실 창문","icon":"mdi:window-open-variant"})
+          air={"type":"entities","title":"공기청정·환기","show_header_toggle":False,"state_color":True,"entities":rows,"grid_options":{"columns":"full","rows":"auto"}}
+          l["cards"].append(air)
+          # Restore native grid for compatibility with clients that still have the old resource cached.
+          r["cards"][0]={"type":"grid","columns":2,"square":False,"cards":lights["cards"],"grid_options":lights.get("grid_options",{"columns":"full","rows":"auto"})}
+          resources=ws("lovelace/resources"); matches=[]
+          for resource in resources:
+              url=resource.get("url","")
+              if url.startswith("data:text/javascript;base64,"):
+                  try: js=base64.b64decode(url.split(",",1)[1]).decode()
+                  except Exception: continue
+                  if js.startswith("/* at-a-glance-frame-v4:"): matches.append((resource,js))
+          assert len(matches)==1
+          resource,js=matches[0]
+          with open("previous-at-a-glance.json","w") as f: json.dump({"dashboard":old,"resource":resource},f,ensure_ascii=False,indent=2)
+          js=js.replace("at-a-glance-frame-v4:","at-a-glance-frame-v5:")
+          needle="  set hass(value){this._hass=value;for(const card of this._cards)card.hass=value;this._updateWeather();}"
+          assert js.count(needle)==1
+          js=js.replace(needle,'''  connectedCallback(){queueMicrotask(()=>this._nativePortrait());}
+            _nativePortrait(){
+              if(!this.isConnected||!this._config?.room)return;
+              let node=this;
+              while(node){
+                const root=node.getRootNode();
+                if(!(root instanceof ShadowRoot))break;
+                if(root.host.localName==="hui-grid-card"){
+                  if(!root.querySelector("#at-a-glance-room-portrait")){
+                    const style=document.createElement("style");style.id="at-a-glance-room-portrait";
+                    style.textContent="@media (orientation:portrait){#root{grid-template-columns:minmax(0,1fr)!important}#root>*{min-width:0}}";
+                    root.appendChild(style);
+                  }
+                  break;
+                }
+                node=root.host;
+              }
+            }
+            '''+needle)
+          needle="this._updateWeather();}this.dispatchEvent"
+          assert js.count(needle)==1
+          js=js.replace(needle,"this._updateWeather();}this._nativePortrait();this.dispatchEvent")
+          url="data:text/javascript;base64,"+base64.b64encode(js.encode()).decode()
+          assert h==old["views"][0]["sections"][0] and l["cards"][0]==old["views"][0]["sections"][1]["cards"][0] and r["cards"][1]==battery
+          assert ws("lovelace/config",url_path=path)==old
+          try:
+              ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=url)
+              assert any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources"))
+              ws("lovelace/config/save",url_path=path,config=new)
+              assert ws("lovelace/config",url_path=path)==new
+          except Exception:
+              if ws("lovelace/config",url_path=path)==new: ws("lovelace/config/save",url_path=path,config=old)
+              if any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources")): ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=resource["url"])
+              raise
+          print("VERIFIED air rows",[(room,f,a) for room,f,a in known],"vent",vent,"last",window,"native room grid restored, portrait CSS retained")
+          w.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: previous-at-a-glance
+          path: previous-at-a-glance.json
+          if-no-files-found: ignore
+          retention-days: 7
