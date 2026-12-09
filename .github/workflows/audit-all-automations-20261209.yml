@@ -32,13 +32,10 @@ jobs:
           services={x["domain"]:set(x["services"]) for x in api("/api/services")}
           print("INVENTORY",len(autos),collections.Counter(s["state"] for s in autos),"CORE",api("/api/config").get("version"))
           print("CONFIG_VALID",api("/api/config/core/check_config",{}))
-          ids=["fan.bestin_ventilation","sensor.jubang_jubanghudeu_power","cover.setagsilcangmun_window","sensor.zigbee_switch_power_2","input_boolean.away_active","input_boolean.away_light_only","input_boolean.away_processing","switch.bogdojeondeung_switch","binary_sensor.bogdomosyeonsenseo_presence","light.hwajangsil_jeondeung_switch","light.hwajangsil_jeondeung_switch_2","binary_sensor.hwajangsil_mosyeonsenseo_presence","notify.sm_s938n","switch.elbe_switch"]
+          ids=["light.bogdojeondeung_switch","switch.bogdojeondeung_switch","event.st_mqtt_zcl_controls_button","event.st_mqtt_zcl_controls_button_2","event.st_mqtt_zcl_controls_button_3","cover.setagsilcangmun_window","sensor.zigbee_switch_power_2","automation.setagsil_onseubdo_yeondong_cangmun_jadong_gaepye","input_boolean.away_active"]
           for e in ids:
               s=states.get(e,{})
-              print("LIVE",e,s.get("state"),{k:s.get("attributes",{}).get(k) for k in ("percentage","current_position","last_triggered","supported_features") if k in s.get("attributes",{})})
-          print("NOTIFY_SERVICE", "mobile_app_sm_s938n" in services.get("notify",set()), "send_message" in services.get("notify",set()))
-          for e,s in states.items():
-              if e.startswith(("climate.bestin_thermostats","fan.zhimi_")):print("DEVICE",e,s["state"],{k:s["attributes"].get(k) for k in ("temperature","preset_mode","preset_modes") if k in s["attributes"]})
+              print("LIVE",e,s.get("state"),s.get("attributes"),s.get("last_changed"))
           ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=15,redirect_limit=0)
           assert json.loads(ws.recv())["type"]=="auth_required"
           ws.send(json.dumps({"type":"auth","access_token":token}))
@@ -52,25 +49,16 @@ jobs:
                   if r.get("id")==n:
                       if not r.get("success"):print("WS_ERROR",typ,r.get("error",{}).get("code"));return None
                       return r.get("result")
-          log=call("supervisor/api",endpoint="/core/logs",method="get")
-          if log is not None:
-              if not isinstance(log,str):log=json.dumps(log,ensure_ascii=False)
-              lines=log.splitlines()
-              relevant=[x for x in lines if re.search(r"automation|script|template|bestin|error executing|mqtt",x,re.I) and re.search(r"error|warning|exception|failed|invalid|unavailable|timeout|already running",x,re.I)]
-              for x in relevant[-50:]:
-                  if not re.search(r"token|password|secret|api.key|https?://",x,re.I):print("CORE_LOG",x[:700])
-              print("LOG_SUM",len(lines),len(relevant))
-          for aid in ("1795184182435","1794131877514","1795875310765"):
-              ts=call("trace/list",domain="automation",item_id=aid)
-              if not isinstance(ts,list):continue
-              for tr in sorted(ts,key=lambda x:x.get("timestamp",{}).get("start",""),reverse=True)[:3]:
-                  d=call("trace/get",domain="automation",item_id=aid,run_id=tr["run_id"]) or {}
-                  print("TRACE",aid,tr.get("script_execution"),tr.get("last_step"),tr.get("timestamp"))
-                  for path,items in (d.get("trace") or {}).items():
-                      if not isinstance(items,list):continue
-                      for item in items:
-                          res=item.get("result") or {}
-                          if "params" in res or item.get("error") or path==tr.get("last_step"):print("STEP",aid,path,json.dumps(res,ensure_ascii=False)[:800])
+          reg=call("config/entity_registry/list") or []
+          for e in reg:
+              if e.get("entity_id") in ids:print("REG", {k:e.get(k) for k in ("entity_id","platform","device_id","config_entry_id","disabled_by","hidden_by","original_name","options")})
+          entries=call("config_entries/get",domain="switch_as_x") or []
+          for e in entries:print("SWITCH_AS_X",{k:e.get(k) for k in ("entry_id","domain","state","title")})
+          import urllib.parse
+          start=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=12)).isoformat()
+          h=api("/api/history/period/"+quote(start,safe="")+"?"+urlencode({"filter_entity_id":",".join(ids[:5])}))
+          for group in h:
+              if group:print("HISTORY",group[0]["entity_id"],[(x["state"],x.get("last_updated",x.get("last_changed")),x.get("attributes",{}).get("event_type")) for x in group[-18:]])
           ws.close()
           print("FOLLOWUP_COMPLETE")
           PY
