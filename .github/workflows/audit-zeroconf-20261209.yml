@@ -1,0 +1,54 @@
+name: Read-only Zeroconf browser audit 20261209
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-zeroconf-20261209.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time,websocket,collections,urllib.request,ipaddress
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=12,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          ws.send(json.dumps({"id":1,"type":"get_config"}))
+          while True:
+              r=json.loads(ws.recv())
+              if r.get("id")==1: break
+          c=r.get("result") or {}
+          print("ZEROCONF LOADED", "zeroconf" in c.get("components",[]))
+          ws.send(json.dumps({"id":2,"type":"zeroconf/subscribe_discovery"}))
+          services={}; count=0; end=time.monotonic()+10
+          while time.monotonic()<end:
+              ws.settimeout(max(.1,end-time.monotonic()))
+              try: r=json.loads(ws.recv())
+              except websocket.WebSocketTimeoutException: break
+              if r.get("id")!=2: continue
+              if r.get("type")=="result":
+                  print("SUBSCRIPTION",r.get("success"),(r.get("error") or {}).get("code"))
+                  if not r.get("success"): break
+              if r.get("type")=="event":
+                  e=r.get("event") or {}; count+=1
+                  for s in e.get("add",[]): services[s.get("name")]=s
+                  for s in e.get("remove",[]): services.pop(s.get("name"),None)
+          print("EVENTS",count,"SERVICES",len(services))
+          types=collections.Counter(s.get("type") for s in services.values())
+          print("TYPES",json.dumps(types))
+          for s in sorted(services.values(),key=lambda x:(x.get("type") or "",x.get("name") or "")):
+              ips=s.get("ip_addresses") or []
+              remote=[x for x in ips if x!="192.168.0.19" and not ipaddress.ip_address(x.split("%")[0]).is_loopback]
+              print("SERVICE",s.get("type"),"ipv4",sum(":" not in x for x in ips),"ipv6",sum(":" in x for x in ips),"other_ipv4",sum(":" not in x for x in remote))
+          ws.close()
+          PY
