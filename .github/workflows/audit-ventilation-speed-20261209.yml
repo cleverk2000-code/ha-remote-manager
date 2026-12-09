@@ -1,0 +1,76 @@
+name: Read-only ventilation speed diagnosis
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-ventilation-speed-20261209.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,websocket,datetime,concurrent.futures
+          from urllib.parse import urlsplit,urlencode,quote
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              with opener.open(urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token}),timeout=15) as f:return json.load(f)
+          fan="fan.bestin_ventilation"; power="sensor.jubang_jubanghudeu_power"
+          states=get("/api/states")
+          for s in states:
+              if s["entity_id"] in (fan,power): print("LIVE",s["entity_id"],s["state"],s["attributes"],s.get("last_changed"),s.get("context"))
+          autos=[s for s in states if s["entity_id"].startswith("automation.") and s["attributes"].get("id")]
+          def read(s):
+              try:return s,get("/api/config/automation/config/"+quote(str(s["attributes"]["id"]),safe=""))
+              except Exception:return s,{}
+          matched=[]
+          with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+              for s,c in ex.map(read,autos):
+                  if fan in json.dumps(c,ensure_ascii=False) or power in json.dumps(c,ensure_ascii=False) or "환기" in str(c.get("alias","")):
+                      print("AUTO",s["entity_id"],s["state"],s["attributes"].get("last_triggered"),json.dumps(c,ensure_ascii=False)[:26000]);matched.append((s,c))
+          start=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=8)).isoformat()
+          ids=[fan,power]+[s["entity_id"] for s,c in matched]
+          h=get("/api/history/period/"+quote(start,safe="")+"?"+urlencode({"filter_entity_id":",".join(ids)}))
+          for group in h:
+              if not group:continue
+              eid=group[0]["entity_id"]
+              if eid==power:
+                  group=[x for x in group if float(x["state"])>=30] if all(x["state"].replace(".","",1).isdigit() for x in group) else group
+              print("HISTORY",eid,json.dumps([{"s":x["state"],"t":x.get("last_updated",x.get("last_changed")),"pct":x.get("attributes",{}).get("percentage"),"last_triggered":x.get("attributes",{}).get("last_triggered")} for x in group[-80:]],ensure_ascii=False))
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=15,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1; ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:return r.get("result") if r.get("success") else None
+          for s,c in matched:
+              aid=str(s["attributes"]["id"])
+              traces=call("trace/list",domain="automation",item_id=aid)
+              if not isinstance(traces,list):continue
+              for t in traces[:4]:
+                  print("TRACE",s["entity_id"],json.dumps(t,ensure_ascii=False)[:2000])
+                  if t.get("run_id"):
+                      detail=call("trace/get",domain="automation",item_id=aid,run_id=t["run_id"]) or {}
+                      tr=detail.get("trace",detail)
+                      if isinstance(tr,dict):
+                          for path,items in (tr.get("trace") or {}).items():
+                              for item in items:
+                                  res=item.get("result") or {}
+                                  if "params" in res or path.startswith("trigger"):
+                                      print("TRACE ACTION",s["entity_id"],path,json.dumps(res,ensure_ascii=False)[:2500])
+          ws.close()
+          PY
