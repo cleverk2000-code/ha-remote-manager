@@ -1,0 +1,61 @@
+name: Read-only Matter server readiness 20261209
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-matter-readiness-20261209.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,websocket,ipaddress
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(p):
+              with opener.open(urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token}),timeout=15) as f:
+                  return json.load(f)
+          config=get("/api/config")
+          print("CORE",config.get("version"),config.get("state"),"matter loaded","matter" in config.get("components",[]))
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=15,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1; ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      if not r.get("success"):
+                          print("WS failed",typ,r.get("error",{}).get("code"))
+                          return None
+                      return r.get("result")
+          def sup(endpoint): return call("supervisor/api",endpoint=endpoint,method="get")
+          a=sup("/addons/core_matter_server/info") or {}
+          print("MATTER SERVER", {k:a.get(k) for k in ("state","version","version_latest","host_network","boot","watchdog","network")})
+          for k,v in (a.get("options") or {}).items():
+              if k in ("log_level","log_level_sdk","beta","enable_test_net_dcl","enable_ota","enable_server_interactions"): print("option",k,v)
+          net=sup("/network/info") or {}
+          for i in net.get("interfaces",[]):
+              v6=i.get("ipv6") or {}; v4=i.get("ipv4") or {}
+              print("INTERFACE",i.get("interface"),i.get("type"),"enabled",i.get("enabled"),"connected",i.get("connected"),"ipv4",v4.get("address"),"ipv6 method",v6.get("method"),"ipv6 addresses",[(str(ipaddress.ip_interface(x).ip.is_link_local)) for x in (v6.get("address") or [])])
+          print("HA network",call("network"))
+          entries=call("config_entries/get",domain="matter")
+          if isinstance(entries,list):
+              print("MATTER ENTRIES",[{k:e.get(k) for k in ("domain","state","disabled_by","reason")} for e in entries if e.get("domain")=="matter"])
+          states=get("/api/states")
+          print("MATTER UPDATE",[(s["entity_id"],s["state"],s["attributes"].get("installed_version"),s["attributes"].get("latest_version")) for s in states if s["entity_id"].startswith("update.") and "matter" in s["entity_id"]])
+          ws.close()
+          PY
