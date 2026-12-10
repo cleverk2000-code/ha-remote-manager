@@ -1,0 +1,164 @@
+name: Merge common and master bathroom dressing room motion lights
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/merge-bathroom-dressing-motion-20261211.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,re,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.path or u.query or u.fragment)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              req=urllib.request.Request(base+p,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with op.open(req,timeout=35) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          path="/api/config/automation/config/1795960755275"
+          entity="automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          old=api(path)
+          assert old["id"]=="1795960755275" and old["mode"]=="single"
+          assert api("/api/states/"+entity)["state"]=="on"
+          st={s["entity_id"]:s for s in api("/api/states")}
+          assert st["input_boolean.away_processing"]["state"]=="off"
+          p="binary_sensor.hwajangsilmosyeonsenseo_presence"
+          l1="light.bogdo_hwajangsiljeondeung_switch_2"
+          l2="light.bogdo_hwajangsiljeondeung_switch"
+          a=old["actions"]
+          assert len(a)==2 and "variables" in a[0] and "repeat" in a[1], "Unexpected current automation structure"
+          assert all(e in json.dumps(a) for e in (p,l1,l2)), "Current common bathroom entity mismatch"
+          assert all(e in st for e in (p,l1,l2))
+          assert all(k in a[0]["variables"] for k in ("auto1","auto2","request_on","observed","prev_motion","manual_until"))
+          seq=a[1]["repeat"]["sequence"]
+          assert "stop" in seq[-2]["then"][0] and "wait_template" in seq[-1], "Unexpected loop structure"
+          assert "15" in json.dumps(a) and "1200" in json.dumps(a), "Unexpected timings"
+          print("EXISTING_DESCRIPTION",old["description"])
+          def find_sensor(room):
+              candidates=[]
+              for e,s in st.items():
+                  if not e.startswith("binary_sensor."):continue
+                  n=s["attributes"].get("friendly_name","")
+                  v=(e+" "+n).lower().replace(" ","").replace("_","")
+                  if room=="bath":
+                      place=("anbang" in v or "안방" in v) and ("hwajangsil" in v or "화장실" in v or "욕실" in v)
+                  else:
+                      place=("deureseurum" in v or "dressroom" in v or "드레스룸" in v)
+                  motion=("presence" in v or "motion" in v or "mosyeon" in v or "모션" in v or "재실" in v or s["attributes"].get("device_class") in ("occupancy","motion","presence"))
+                  if place and motion:
+                      candidates.append((e,n,s["state"]))
+              print("SENSOR_CANDIDATES",room,candidates)
+              assert len(candidates)==1, "Ambiguous or missing "+room+" motion sensor"
+              return candidates[0][0]
+          bp=find_sensor("bath");dp=find_sensor("dress")
+          bl="light.anbanghwajangsiljeondeung_switch"
+          dl="light.hwajangdaedeureseurum_switch_2"
+          assert len({p,bp,dp})==3
+          for e in (bp,dp,bl,dl):
+              assert e in st, "Missing "+e
+              print("ENTITY",e,st[e]["attributes"].get("friendly_name"),st[e]["state"])
+          # Reject duplicate automatic motion handlers, but preserve unrelated all-off and manual automations.
+          for s in st.values():
+              i=s["attributes"].get("id")
+              if not s["entity_id"].startswith("automation.") or not i or str(i)==old["id"] or s["state"]!="on":continue
+              other=api("/api/config/automation/config/"+str(i))
+              for t in other.get("triggers",other.get("trigger",[])):
+                  es=t.get("entity_id",[])
+                  if isinstance(es,str):es=[es]
+                  assert not set(es)&{bp,dp},"Conflicting motion automation "+s["entity_id"]
+          # Keep the existing state machine, including automatic ownership timestamps, 15s/20m
+          # rules, unavailable-state guards and away inhibit. Each parallel branch uses unique
+          # variable names so Home Assistant parallel script scopes cannot overwrite each other.
+          def branch(prefix,sensor,lights,motion_id):
+              b=copy.deepcopy(a)
+              mapping={p:sensor,l1:lights[0],l2:lights[-1]}
+              names=set(b[0]["variables"])
+              # Include every variable assigned later, even if not initialized at the start.
+              def collect(v):
+                  if isinstance(v,dict):
+                      if "variables" in v:names.update(v["variables"])
+                      for x in v.values():collect(x)
+                  elif isinstance(v,list):
+                      for x in v:collect(x)
+              collect(b)
+              name_re=re.compile(r"\b(?:"+"|".join(sorted(map(re.escape,names),key=len,reverse=True))+r")\b")
+              entity_re=re.compile(r"(?<![A-Za-z0-9_])(?:"+"|".join(sorted(map(re.escape,mapping),key=len,reverse=True))+r")(?![A-Za-z0-9_])")
+              def transform(v):
+                  if isinstance(v,str):
+                      v=entity_re.sub(lambda m:mapping[m.group()],v)
+                      v=v.replace("trigger.id == 'motion'","trigger.id == '"+motion_id+"'")
+                      if len(lights)==1:
+                          for q in ("'",'"'):
+                              v=v.replace("["+q+lights[0]+q+","+q+lights[0]+q+"]","["+q+lights[0]+q+"]")
+                              v=v.replace("["+q+lights[0]+q+", "+q+lights[0]+q+"]","["+q+lights[0]+q+"]")
+                      if "{{" in v or "{%" in v:v=name_re.sub(lambda m:prefix+m.group(),v)
+                      return v
+                  if isinstance(v,list):return [transform(x) for x in v]
+                  if isinstance(v,dict):
+                      return {k:({prefix+n:transform(x) for n,x in val.items()} if k=="variables" else transform(val)) for k,val in v.items()}
+                  return v
+              b=transform(b)
+              loop=b[1]["repeat"]["sequence"]
+              # Idle instead of stopping the whole automation. Wake only on that room's
+              # state changes; when active, retain the original deadline-based wait.
+              idle=loop[-2]
+              wait=loop[-1]
+              idle["then"]=[{"wait_template":wait["wait_template"]}]
+              idle["else"]=[wait]
+              loop.pop()
+              # Ensure every room owns its own variables and no foreign sensor or light remains.
+              assert all(n.startswith(prefix) for n in b[0]["variables"])
+              raw=json.dumps(b)
+              assert sensor in raw and all(e in raw for e in lights)
+              for foreign in {p,bp,dp,l1,l2,bl,dl}-{sensor,*lights}:
+                  assert not re.search(r"(?<![A-Za-z0-9_])"+re.escape(foreign)+r"(?![A-Za-z0-9_])",raw),foreign
+              # Render actual initial templates and idle observation against HA.
+              def render(x):return api("/api/template",{"template":x})
+              for k,v in b[0]["variables"].items():
+                  if isinstance(v,str) and "{{" in v:
+                      render("{% set trigger = {'id': '"+motion_id+"'} %}"+v)
+              render("{% set "+prefix+"observed = [] %}"+wait["wait_template"])
+              print("BRANCH_VERIFIED",prefix,sensor,lights,motion_id)
+              return {"sequence":b}
+          branches=[branch("common_",p,[l1,l2],"motion"),branch("bath_",bp,[bl],"bath_motion"),branch("dress_",dp,[dl],"dress_motion")]
+          cfg=copy.deepcopy(old)
+          cfg["alias"]="화장실·안방 드레스룸 재실 조명 통합 자동화"
+          cfg["description"]=old["description"]+" 공용화장실 기존 주야간 조명 설정 유지. 안방 화장실 및 드레스룸은 각각 지정 단일 조명으로 동일 재실/미재실/수동점등 조건 적용. 세 공간의 독립 병렬 상태 처리, 유휴 시 상태변화 대기."
+          cfg["conditions"]=[]
+          cfg["actions"]=[{"parallel":branches}]
+          for pref,sensor,light in (("bath",bp,bl),("dress",dp,dl)):
+              cfg["triggers"] += [
+                 {"trigger":"state","entity_id":sensor,"from":"off","to":"on","id":pref+"_motion"},
+                 {"trigger":"state","entity_id":sensor,"from":"on","to":"off","id":pref+"_vacancy"},
+                 {"trigger":"state","entity_id":light,"from":"off","to":"on","id":pref+"_light_on"},
+                 {"trigger":"state","entity_id":light,"from":["unknown","unavailable"],"to":"on","id":pref+"_recover"}]
+          assert api(path)==old
+          assert api("/api/states/input_boolean.away_processing")["state"]=="off"
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          try:
+              api(path,cfg)
+              assert api(path)==cfg,"Readback mismatch"
+              assert api("/api/states/"+entity)["state"]=="on"
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          except Exception:
+              api(path,old)
+              print("ROLLED_BACK")
+              raise
+          print("MERGED_CONFIG_VERIFIED",entity,cfg["alias"],"three independent branches; no direct light command")
+          PY
