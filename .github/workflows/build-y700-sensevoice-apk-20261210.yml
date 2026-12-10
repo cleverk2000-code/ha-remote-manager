@@ -1,0 +1,42 @@
+name: Build Y700 SenseVoice APK
+on:
+  push:
+    branches: [main]
+    paths: ['y700-sensevoice-apk/**','.github/workflows/build-y700-sensevoice-apk-20261210.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: y700-sensevoice-apk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: |
+          mkdir -p app/libs
+          curl -fL --retry 3 --connect-timeout 15 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-static-link-onnxruntime-1.13.8.aar' -o app/libs/sherpa.aar
+          echo 'b22c3fc1b6a45666d28892bb2f7694beeb77a8362d7ebd77c1a5431ec9435471  app/libs/sherpa.aar' | sha256sum -c -
+          unzip -l app/libs/sherpa.aar | grep 'arm64-v8a'
+      - run: gradle --no-daemon :app:assembleDebug
+      - run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/app-debug.apk out/Y700-SenseVoice-1.0.apk
+          cd out
+          sha256sum Y700-SenseVoice-1.0.apk > SHA256SUMS
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose Y700-SenseVoice-1.0.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Y700-SenseVoice-APK
+          path: y700-sensevoice-apk/out/*
+          retention-days: 30
