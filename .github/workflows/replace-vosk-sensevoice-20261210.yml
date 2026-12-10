@@ -1,0 +1,132 @@
+name: Replace Vosk with Korean SenseVoice
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/replace-vosk-sensevoice-20261210.yml']
+permissions: {}
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          oldslug="47701997_vosk";slug="core_whisper"
+          before={a["slug"] for a in sup("/addons")["addons"]}
+          listing=ws("assist_pipeline/pipeline/list");pid=listing["preferred_pipeline"]
+          p=next(x for x in listing["pipelines"] if x["id"]==pid)
+          assert p["stt_engine"] in ("stt.vosk",None,"stt.faster_whisper","stt.whisper","stt.sensevoice")
+          assert p["conversation_language"]=="ko"
+          out("PIPELINE_BEFORE",p)
+          store=sup("/store")
+          a=next(x for x in store["addons"] if x["slug"]==slug)
+          out("OFFICIAL_STT_STORE", {k:a.get(k) for k in ("slug","name","version","version_latest","arch")})
+          assert a.get("available",True)
+          if slug not in before:
+              try:sup("/store/addons/"+slug+"/install","post",{"background":True},timeout=30)
+              except RuntimeError:sup("/addons/"+slug+"/install","post",timeout=240)
+              for _ in range(120):
+                  if slug in {a["slug"] for a in sup("/addons")["addons"]}:break
+                  time.sleep(4)
+              else:raise RuntimeError("Official STT install not confirmed")
+          info=sup("/addons/"+slug+"/info")
+          opts=info["options"]
+          assert "stt_library" in opts and "model" in opts,"Installed app does not support SenseVoice"
+          opts.update(language="ko",model="auto",stt_library="funasr")
+          sup("/addons/"+slug+"/options","post",{"options":opts,"boot":"auto"},timeout=40)
+          info=sup("/addons/"+slug+"/info")
+          assert all(info["options"][k]==v for k,v in {"language":"ko","model":"auto","stt_library":"funasr"}.items())
+          out("SENSEVOICE_CONFIGURED",{"version":info["version"],"options":{k:info["options"][k] for k in ("language","model","stt_library")},"boot":info["boot"]})
+          # Stop Vosk to free memory, but retain it until replacement is verified.
+          if oldslug in before and sup("/addons/"+oldslug+"/info")["state"]=="started":
+              sup("/addons/"+oldslug+"/stop","post",timeout=90)
+              print("VOSK_STOPPED_RETAINED",flush=True)
+          try:
+              if info["state"]=="started":sup("/addons/"+slug+"/restart","post",timeout=90)
+              else:sup("/addons/"+slug+"/start","post",timeout=90)
+              old_engines={x["entity_id"] for x in rest("/api/states") if x["entity_id"].startswith("stt.") and "vosk" in x["entity_id"]}
+              chosen=None
+              for i in range(85):
+                  stt=ws("stt/engine/list",language="ko",country="KR")["providers"]
+                  found=[x for x in stt if x["engine_id"] not in old_engines and "vosk" not in x["engine_id"] and x["engine_id"].startswith("stt.") and any(l.lower().startswith("ko") for l in x["supported_languages"])]
+                  if len(found)==1:
+                      chosen=found[0];break
+                  if i in (8,25):
+                      try:
+                          flow=rest("/api/config/config_entries/flow",{"handler":"wyoming"})
+                          if flow.get("type")=="form" and flow.get("step_id")=="user":
+                              result=rest("/api/config/config_entries/flow/"+flow["flow_id"],{"host":info.get("hostname") or "core-whisper","port":10300})
+                              out("WYOMING_FLOW",{"type":result.get("type"),"reason":result.get("reason"),"errors":result.get("errors")})
+                      except Exception as exc:out("WYOMING_FLOW_ERROR",type(exc).__name__)
+                  time.sleep(5)
+              assert chosen,"SenseVoice Korean STT not registered"
+              engine=chosen["engine_id"];lang=next(l for l in chosen["supported_languages"] if l.lower().startswith("ko"))
+              out("SENSEVOICE_STT",chosen)
+              # Pipeline update expects complete fields.
+              fields={k:v for k,v in p.items() if k!="id"}
+              fields.update(stt_engine=engine,stt_language=lang)
+              ws("assist_pipeline/pipeline/update",pipeline_id=pid,**fields)
+              after=ws("assist_pipeline/pipeline/list")
+              q=next(x for x in after["pipelines"] if x["id"]==pid)
+              assert q["stt_engine"]==engine and q["stt_language"]==lang and after["preferred_pipeline"]==pid
+              assert all(q.get(k)==v for k,v in p.items() if k not in ("stt_engine","stt_language"))
+              assert sup("/addons/"+slug+"/info")["state"]=="started"
+              out("SENSEVOICE_PIPELINE_VERIFIED",q)
+          except Exception:
+              if oldslug in before:
+                  try:sup("/addons/"+oldslug+"/start","post",timeout=90)
+                  except Exception:pass
+              raise
+          # Remove only the Vosk Wyoming entry, if its exact identity is confirmed.
+          entries=rest("/api/config/config_entries/entry")
+          if isinstance(entries,dict):entries=entries.get("entries",[])
+          for e in entries:
+              if e.get("domain")=="wyoming" and "vosk" in e.get("title","").lower():
+                  out("REMOVE_VOSK_ENTRY",{"title":e["title"],"entry_id":e["entry_id"]})
+                  rest("/api/config/config_entries/entry/"+e["entry_id"],method="DELETE")
+          if oldslug in before:
+              sup("/addons/"+oldslug+"/uninstall","post",timeout=120)
+          final={a["slug"] for a in sup("/addons")["addons"]}
+          assert oldslug not in final and slug in final and before-{oldslug}<=final
+          assert not any(s["entity_id"]=="stt.vosk" for s in rest("/api/states"))
+          out("FINAL_CORE",rest("/api/config").get("state"))
+          print("SENSEVOICE_REPLACEMENT_VERIFIED_VOSK_REMOVED",flush=True)
+          w.close()
+          PY
