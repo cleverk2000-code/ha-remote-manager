@@ -1,0 +1,67 @@
+name: Swap bathroom automation lights
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bathroom-lights-swap-20261210.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,re,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              req=urllib.request.Request(base+p,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=30) as r:return json.load(r)
+          path="/api/config/automation/config/1795960755275"
+          entity="automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          mapping={"light.hwajangsil_jeondeung_switch":"light.bogdo_hwajangsiljeondeung_switch_2","light.hwajangsil_jeondeung_switch_2":"light.bogdo_hwajangsiljeondeung_switch"}
+          for x in mapping.values():
+              s=api("/api/states/"+x)
+              assert s["entity_id"]==x and s["state"] in ("on","off"),"New light unavailable: "+x
+              print("LIGHT",x,s["state"])
+          old=api(path)
+          assert str(old["id"])=="1795960755275" and "화장실" in old["alias"]
+          enabled=api("/api/states/"+entity)["state"]
+          print("BEFORE",json.dumps(old,ensure_ascii=False))
+          pattern=re.compile(r"(?<![A-Za-z0-9_])(?:"+ "|".join(re.escape(x) for x in mapping)+r")(?![A-Za-z0-9_])")
+          counts={x:0 for x in mapping}
+          def sub(m):
+              counts[m.group()]+=1
+              return mapping[m.group()]
+          def swap(v):
+              if isinstance(v,str):return pattern.sub(sub,v)
+              if isinstance(v,list):return [swap(x) for x in v]
+              if isinstance(v,dict):return {k:swap(x) for k,x in v.items()}
+              return v
+          new=swap(old)
+          assert all(counts.values()),"Expected both old light IDs; not changed"
+          assert api(path)==old,"Concurrent modification"
+          print("AFTER",json.dumps(new,ensure_ascii=False))
+          try:
+              api(path,new)
+              assert api(path)==new,"Readback mismatch"
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+              assert api("/api/states/"+entity)["state"]==enabled
+          except Exception:
+              if api(path)==new:
+                  api(path,old)
+                  print("ROLLED_BACK")
+              raise
+          print("VERIFIED",counts,"automation state",enabled)
+          PY
