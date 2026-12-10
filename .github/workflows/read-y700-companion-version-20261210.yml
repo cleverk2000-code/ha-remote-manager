@@ -1,0 +1,60 @@
+name: Read Y700 Companion app version
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-y700-companion-version-20261210.yml']
+permissions: {}
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re,subprocess, tempfile
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          devices=ws("config/device_registry/list")
+          hits=[d for d in devices if any(x in str(d.get(k,"")).lower() for k in ("name","name_by_user","model","manufacturer") for x in ("y700","tb320fc"))]
+          for d in hits:
+              out("Y700_DEVICE",{k:d.get(k) for k in ("name","name_by_user","model","manufacturer","sw_version","hw_version")})
+          ids={d["id"] for d in hits}
+          entries=ws("config/entity_registry/list")
+          states={x["entity_id"]:x for x in ws("get_states")}
+          out("Y700_APP_VERSION_SENSORS",[{ "entity_id":e["entity_id"],"state":states.get(e["entity_id"],{}).get("state")} for e in entries if e.get("device_id") in ids and "app_version" in e["entity_id"]])
+          w.close()
+          PY
