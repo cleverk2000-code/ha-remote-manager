@@ -1,0 +1,114 @@
+name: Merge living and kitchen wireless light switches
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/merge-living-kitchen-buttons-20261210.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kw): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=35) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          aid="1795875310765"
+          path="/api/config/automation/config/"+aid
+          old=api(path)
+          assert old["alias"]=="주방 4구 무선 스위치 조명 토글"
+          assert old["mode"]=="queued"
+          st={s["entity_id"]:s for s in api("/api/states")}
+          assert st["input_boolean.away_processing"]["state"]=="off"
+          matches=[s for s in st.values() if s["entity_id"].startswith("automation.") and str(s["attributes"].get("id"))==aid]
+          assert len(matches)==1 and matches[0]["state"]=="on"
+          entity=matches[0]["entity_id"]
+          bad=["unknown","unavailable"]
+          cfg=copy.deepcopy(old)
+          tr=cfg["triggers"]
+          assert {t["id"] for t in tr}=={"0","1","2","all"}
+          k3="event.jubangjomyeongseuwici_button_3"
+          assert next(t for t in tr if t["id"]=="all")["entity_id"] in (k3,[k3])
+          assert len(cfg["conditions"])==1 and "event_type" in cfg["conditions"][0]["value_template"] and "after > before" in cfg["conditions"][0]["value_template"]
+          living="light.geosil_geosiljeondeung_switch"
+          mood="light.geosilmudeudeung_switch"
+          kitchen=["light.bestin_light_1_"+str(i) for i in range(3)]
+          old_lights=old["actions"][0]["variables"]["all_lights"]
+          assert set(old_lights)==set([living,mood]+kitchen),old_lights
+          new_events={"living_main":"event.geosil_geosiljeondeungseuwici_button_2","living_mood":"event.geosil_geosiljeondeungseuwici_button","living_all":"event.geosil_geosiljeondeungseuwici_button_3"}
+          for id,e in new_events.items():
+              assert e in st, e+" missing"
+              print("EVENT",e,st[e]["state"],st[e]["attributes"].get("event_types"))
+              assert "pushed" in (st[e]["attributes"].get("event_types") or ["pushed"]),e+" does not support pushed"
+              tr.append({"trigger":"state","entity_id":e,"id":id,"not_from":bad,"not_to":bad})
+          for t in tr:
+              t["not_from"]=bad
+              t["not_to"]=bad
+          for e in [living,mood]+kitchen:
+              assert e in st,e+" missing"
+              print("LIGHT",e,st[e]["attributes"].get("friendly_name"),st[e]["state"])
+          # Prevent silent duplicate handling by another automation.
+          for s in st.values():
+              a=s["attributes"].get("id")
+              if not s["entity_id"].startswith("automation.") or not a or str(a)==aid or s["state"]!="on":continue
+              other=api("/api/config/automation/config/"+str(a))
+              for t in other.get("triggers",other.get("trigger",[])):
+                  es=t.get("entity_id",[])
+                  if isinstance(es,str): es=[es]
+                  assert not set(es)&set(new_events.values()),"Conflicting enabled automation: "+s["entity_id"]
+          mapping={str(i):[e] for i,e in enumerate(kitchen)}
+          mapping.update({"all":kitchen,"living_main":[living],"living_mood":[mood],"living_all":[living,mood]})
+          target_expr="{{ "+json.dumps(mapping,ensure_ascii=False)+"[trigger.id] }}"
+          known="{{ expand(target_lights) | list | count == target_lights | count and expand(target_lights) | selectattr('state','in',['on','off']) | list | count == target_lights | count }}"
+          observed="{{ expand(target_lights) | selectattr('state','eq','on') | list | count > 0 }}"
+          action="{{ 'light.turn_off' if any_on else 'light.turn_on' }}"
+          cfg["alias"]="거실·주방 무선 스위치 조명 통합 토글"
+          cfg["description"]="주방 1/2/4 기존 개별 조명 유지, 주방 3은 베스틴 주방 조명 3개 전체, 거실 2는 전등, 1은 무드등, 3은 두 조명 전체. 그룹 중 하나라도 켜져 있으면 전체 OFF, 전부 꺼져 있으면 전체 ON. 연결 복구·이전 이벤트 및 상태 불명 조명 차단."
+          cfg["actions"]=[
+              {"variables":{"target_lights":target_expr}},
+              {"condition":"template","value_template":known},
+              {"variables":{"any_on":observed}},
+              {"condition":"template","value_template":known},
+              {"action":action,"target":{"entity_id":"{{ target_lights }}"}}
+          ]
+          # Verify actual HA template rendering for every button, without calling light services.
+          for id,targets in mapping.items():
+              prefix="{% set trigger = {'id': '"+id+"'} %}"
+              got=api("/api/template",{"template":prefix+target_expr}).strip()
+              import ast
+              assert ast.literal_eval(got)==targets,(id,got,targets)
+              print("VERIFIED_MAPPING",id,targets)
+          for val,expected in [(True,"light.turn_off"),(False,"light.turn_on")]:
+              assert api("/api/template",{"template":"{% set any_on = "+str(val).lower()+" %}"+action}).strip()==expected
+          assert api(path)==old
+          assert api("/api/states/input_boolean.away_processing")["state"]=="off"
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          try:
+              api(path,cfg)
+              saved=api(path)
+              assert all(saved.get(k)==v for k,v in cfg.items()),"Save mismatch"
+              assert api("/api/states/"+entity)["state"]=="on"
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          except Exception:
+              api(path,old)
+              raise
+          print("MERGE_VERIFIED",entity,cfg["alias"],"7 triggers; no light services called")
+          PY
