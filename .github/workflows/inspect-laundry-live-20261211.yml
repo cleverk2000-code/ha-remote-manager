@@ -1,0 +1,41 @@
+name: Inspect current laundry window automation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/inspect-laundry-live-20261211.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              req=urllib.request.Request(base+p,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with op.open(req,timeout=30) as r:return json.loads(r.read())
+          states={s["entity_id"]:s for s in api("/api/states")}
+          for e,s in states.items():
+              a=s["attributes"]
+              k=(e+" "+a.get("friendly_name","")).lower()
+              if e.startswith("automation.") and any(w in k for w in ("setagsil","setaksil","laundry","세탁실","창문","cangmun")):
+                  print("AUTOMATION_STATE",json.dumps({"entity_id":e,"state":s["state"],"attributes":a},ensure_ascii=False))
+                  if a.get("id"):
+                      print("AUTOMATION_CONFIG",json.dumps(api("/api/config/automation/config/"+str(a["id"])),ensure_ascii=False))
+          for e in ("sensor.zigbee_switch_power_2","cover.setagsilcangmun_window","sensor.setagsilmosyeonsenseo_humidity"):
+              s=states.get(e)
+              print("DEVICE_STATE",json.dumps({"entity_id":e,"data":s},ensure_ascii=False))
+          print("CORE_CHECK",api("/api/config/core/check_config",{}))
+          PY
