@@ -1,0 +1,45 @@
+name: Compare Korean SenseVoice models with identical speech
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/compare-y700-korean-models-20261210.yml']
+permissions: {}
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet sherpa-onnx==1.13.8 gTTS==2.5.4 imageio-ffmpeg==0.6.0
+      - run: |
+          python -u - <<'PY'
+          import sherpa_onnx, numpy as np, gtts, imageio_ffmpeg, subprocess, pathlib, hashlib, tarfile, urllib.request, time, wave, re, json
+          root=pathlib.Path("/tmp/ko-bench");root.mkdir()
+          phrases=["거실 불 켜 줘","안방 온도를 이십삼 점 오 도로 설정해 줘","해담이 방 전등 꺼 줘","환기 강으로 켜 줘"]
+          def read(p):
+              with wave.open(str(p)) as f:
+                  assert f.getsampwidth()==2
+                  return np.frombuffer(f.readframes(f.getnframes()),dtype="<i2").astype(np.float32)/32768.0, f.getframerate()
+          for i,p in enumerate(phrases):
+              gtts.gTTS(p,lang="ko",timeout=15).save(str(root/f"{i}.mp3"))
+              subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-loglevel","error","-y","-i",str(root/f"{i}.mp3"),"-ar","16000","-ac","1","-c:a","pcm_s16le",str(root/f"{i}.wav")],check=True)
+          prefix="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-"
+          expected={"2024-07-17":"7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e","2025-09-09":"7305f7905bfcf77fa0b39388a313f3da35c68d971661a65475b56fb2162c8e63"}
+          for v,digest in expected.items():
+              name=prefix+v; archive=root/(name+".tar.bz2")
+              subprocess.run(["curl","-fL","--retry","2","--max-time","120","-o",str(archive),"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"+archive.name],check=True)
+              with archive.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==digest
+              with tarfile.open(archive) as t:t.extractall(root,filter="data")
+              model=root/name
+              for lang in ("ko","auto"):
+                  r=sherpa_onnx.OfflineRecognizer.from_sense_voice(model=str(model/"model.int8.onnx"),tokens=str(model/"tokens.txt"),language=lang,use_itn=True,num_threads=3,debug=False)
+                  fixtures=[(p,root/f"{i}.wav") for i,p in enumerate(phrases)]
+                  if (model/"test_wavs/ko.wav").is_file():fixtures.append(("official_ko_sample",model/"test_wavs/ko.wav"))
+                  for phrase,f in fixtures:
+                      audio,sr=read(f)
+                      st=r.create_stream();st.accept_waveform(sr,audio);start=time.monotonic();r.decode_stream(st)
+                      print("KOREAN_BENCH",json.dumps(dict(model=v,language=lang,input=phrase,recognized=st.result.text,seconds=round(time.monotonic()-start,3),duration=round(len(audio)/sr,2)),ensure_ascii=False),flush=True)
+          print("KOREAN_BENCH_COMPLETE",flush=True)
+          PY
