@@ -1,0 +1,66 @@
+name: Inspect SenseVoice and Vosk runtime
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-sensevoice-start-20261210.yml']
+permissions: {}
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          for slug in ("core_whisper","47701997_vosk"):
+              try:
+                  a=sup("/addons/"+slug+"/info")
+                  out("ADDON_STATE",{k:a.get(k) for k in ("slug","state","version","boot","hostname")})
+                  out("OPTIONS",{k:v for k,v in a.get("options",{}).items() if k in ("language","model","stt_library","preload_language")})
+                  try:
+                      log=sup("/addons/"+slug+"/logs")
+                      out("ADDON_LOG_TAIL",str(log)[-5000:])
+                  except Exception as e:out("LOG_QUERY_ERROR",str(e)[:200])
+              except Exception as e:out("ADDON_QUERY_ERROR",str(e)[:200])
+          out("PIPELINES",ws("assist_pipeline/pipeline/list"))
+          out("KOREAN_STT",ws("stt/engine/list",language="ko",country="KR"))
+          out("STT_STATES",[{k:s.get(k) for k in ("entity_id","state")} for s in rest("/api/states") if s["entity_id"].startswith("stt.")])
+          out("CORE_STATE",rest("/api/config").get("state"))
+          w.close()
+          PY
