@@ -94,7 +94,7 @@ jobs:
           assert len(inner)==1
           outer[0]["if"].append(copy.deepcopy(condition))
           inner[0]["if"].append(copy.deepcopy(condition))
-          assert json.dumps(new).count(lux)==2,"Lux guard unexpectedly used outside turn-on"
+          assert sum(x.get("value_template")==gate for x in walk(new))==2 and json.dumps(new).count(lux)==4,"Lux guard unexpectedly used outside turn-on"
           # Verify actual HA Jinja numeric handling for the boundary and unavailable inputs.
           for v,expected in [("0",True),("499.9",True),("500",False),("501",False),("unknown",False),("unavailable",False),("none",False)]:
               expr=gate.replace("states('"+lux+"')",repr(v))
