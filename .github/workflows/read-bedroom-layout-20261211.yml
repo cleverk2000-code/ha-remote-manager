@@ -1,0 +1,47 @@
+name: Inspect current main bedroom cards before grouping
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-bedroom-layout-20261211.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          req=urllib.request.Request("https://"+u.netloc+"/api/dwain_addon/layout",headers={"Authorization":"Bearer "+token})
+          with urllib.request.build_opener(NoRedirect()).open(req,timeout=30) as r: snap=json.load(r)
+          reg=snap["registry"]
+          print("AREAS",json.dumps(reg["areas"],ensure_ascii=False))
+          ids=[a for a,v in reg["areas"].items() if any(x in v["name"] for x in ("메인 침실","안방","메인침실"))]
+          assert len(ids)==1
+          area=ids[0]
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          def ws(i,t):
+              w.send(json.dumps({"id":i,"type":t}))
+              d=json.loads(w.recv()); assert d.get("success"); return d["result"]
+          c=ws(1,"dwains_dashboard/configuration/get")
+          states={s["entity_id"]:s for s in ws(2,"get_states")}
+          print("CARDS",json.dumps(c["area_cards"].get(area,{}),ensure_ascii=False))
+          for eid,e in reg["entities"].items():
+              if e["area_id"]==area and not e["disabled"]:
+                  print("ENTITY",json.dumps([eid,states.get(eid,{}).get("attributes",{}).get("friendly_name"),states.get(eid,{}).get("state") if eid.startswith(("switch.","fan.","sensor.","select.","binary_sensor.","number.")) else None,snap["configuration"]["entities"].get(eid,{})],ensure_ascii=False))
+          w.close()
+          PY
