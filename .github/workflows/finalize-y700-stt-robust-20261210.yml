@@ -1,0 +1,133 @@
+name: Verify Y700 Korean STT and remove redundant NAS recognition engine
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/finalize-y700-stt-robust-20261210.yml']
+permissions: {}
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0 imageio-ffmpeg==0.6.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re,subprocess, tempfile, imageio_ffmpeg
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              for attempt in range(4):
+                  try:
+                      with opener.open(req,timeout=25) as r:return json.load(r)
+                  except (urllib.error.URLError,TimeoutError) as exc:
+                      if isinstance(exc,urllib.error.HTTPError) or attempt==3 or method=="DELETE" or data is not None:raise
+                      print("HA_GET_RETRY",attempt+1,flush=True);time.sleep(3)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          entries=rest("/api/config/config_entries/entry")
+          if isinstance(entries,dict):entries=entries.get("entries",[])
+          relay=[e for e in entries if e.get("domain")=="y700_stt_relay" and e.get("state")=="loaded"]
+          assert len(relay)==1,"Relay not loaded"
+          out("RELAY_LOADED",True)
+          listing=ws("assist_pipeline/pipeline/list");pid=listing["preferred_pipeline"]
+          p=next(x for x in listing["pipelines"] if x["id"]==pid)
+          def candidates():
+              return [x for x in ws("stt/engine/list",language="ko",country="KR")["providers"] if "y700" in x["engine_id"] and "ko" in x["supported_languages"]]
+          if not candidates():
+              flow=rest("/api/config/config_entries/flow",{"handler":"wyoming"})
+              assert flow.get("type")=="form" and flow.get("step_id")=="user"
+              result=rest("/api/config/config_entries/flow/"+flow["flow_id"],{"host":"127.0.0.1","port":10301})
+              out("WYOMING_REGISTRATION",{"type":result.get("type"),"reason":result.get("reason"),"errors":result.get("errors")})
+              assert result.get("type")=="create_entry","Wyoming tunnel discovery failed"
+          for i in range(12):
+              found=candidates()
+              if len(found)==1:break
+              time.sleep(2)
+          else:raise RuntimeError("Unique Y700 STT engine not available")
+          engine=found[0]["engine_id"]
+          out("Y700_ENGINE",found[0])
+          # Synthetic Korean audio only. Never execute a home-control command.
+          def raw(path,payload=None,headers=None,timeout=60):
+              req=urllib.request.Request("https://"+u.netloc+path,data=payload,headers={"Authorization":"Bearer "+token,**(headers or {})})
+              with opener.open(req,timeout=timeout) as r:return r.read()
+          meta=rest("/api/stt/"+engine)
+          out("STT_METADATA",meta)
+          def test_phrase(phrase,required):
+              tts=rest("/api/tts_get_url",{"platform":"google_translate","message":phrase,"language":"ko","cache":False})
+              media=urlsplit(tts["url"]).path
+              assert media.startswith("/api/tts_proxy/") and ".." not in media
+              audio=raw(media)
+              with tempfile.TemporaryDirectory() as d:
+                  source=d+"/source";target=d+"/test.wav"
+                  with open(source,"wb") as f:f.write(audio)
+                  subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-hide_banner","-loglevel","error","-y","-i",source,"-ar","16000","-ac","1","-c:a","pcm_s16le",target],check=True,capture_output=True)
+                  with open(target,"rb") as f:wav=f.read()
+              start=time.monotonic()
+              result=json.loads(raw("/api/stt/"+engine,wav,{"Content-Type":"audio/wav","X-Speech-Content":"format=wav; codec=pcm; sample_rate=16000; bit_rate=16; channel=1; language=ko"},timeout=80))
+              value=result.get("text") or ""
+              out("Y700_REAL_AUDIO_TEST",{"input":phrase,"recognized":value,"result":result.get("result"),"roundtrip_seconds":round(time.monotonic()-start,2)})
+              norm=re.sub(r"[^가-힣a-z0-9]","",value.lower())
+              assert result.get("result")=="success" and all(x in norm for x in required),"Y700 transcription failed; NAS retained"
+          test_phrase("거실 불 켜 줘",["거실","불","켜"])
+          test_phrase("안방 온도를 이십삼 점 오 도로 설정해 줘",["안방","온도"])
+          fields={k:v for k,v in p.items() if k!="id"}
+          fields.update(stt_engine=engine,stt_language="ko")
+          ws("assist_pipeline/pipeline/update",pipeline_id=pid,**fields)
+          after=ws("assist_pipeline/pipeline/list")
+          q=next(x for x in after["pipelines"] if x["id"]==pid)
+          assert q["stt_engine"]==engine and q["stt_language"]=="ko" and after["preferred_pipeline"]==pid
+          assert all(q.get(k)==v for k,v in p.items() if k not in ("stt_engine","stt_language"))
+          out("DEFAULT_Y700_PIPELINE",q)
+          # Do not remove NAS STT if any other configured pipeline depends on it.
+          assert not any(x.get("stt_engine") in ("stt.faster_whisper","stt.whisper","stt.vosk") for x in after["pipelines"])
+          apps_before={a["slug"] for a in sup("/addons")["addons"]}
+          entries=rest("/api/config/config_entries/entry")
+          if isinstance(entries,dict):entries=entries.get("entries",[])
+          for e in entries:
+              if e.get("domain")=="wyoming" and e.get("title","").lower() in ("faster-whisper","whisper","vosk"):
+                  rest("/api/config/config_entries/entry/"+e["entry_id"],method="DELETE")
+                  out("REMOVED_REDUNDANT_WYOMING",e["title"])
+          for slug in ("core_whisper","47701997_vosk"):
+              if slug in apps_before:
+                  sup("/addons/"+slug+"/uninstall","post",timeout=120)
+                  out("REMOVED_REDUNDANT_ADDON",slug)
+          # Retain other apps and configurations.
+          apps_after={a["slug"] for a in sup("/addons")["addons"]}
+          assert apps_after==apps_before-{"core_whisper","47701997_vosk"}
+          final=rest("/api/states")
+          assert any(x["entity_id"]==engine for x in final)
+          assert not any(x["entity_id"] in ("stt.faster_whisper","stt.vosk") for x in final)
+          test_phrase("거실 불 켜 줘",["거실","불","켜"])
+          out("CORE_STATE",rest("/api/config").get("state"))
+          print("Y700_EXTERNAL_STT_VERIFIED_AND_NAS_CLEANED",flush=True)
+          w.close()
+          PY
