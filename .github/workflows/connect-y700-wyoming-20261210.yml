@@ -1,0 +1,85 @@
+name: Connect Y700 Wyoming and verify Korean STT
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/connect-y700-wyoming-20261210.yml']
+permissions: {}
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          host="10.10.10.240"
+          listing=ws("assist_pipeline/pipeline/list");pid=listing["preferred_pipeline"]
+          p=next(x for x in listing["pipelines"] if x["id"]==pid)
+          out("PIPELINE_BEFORE",p)
+          try:
+              net=sup("/network/info")
+              out("HA_INTERFACES",[{ "interface":a.get("interface"),"ipv4":a.get("ipv4",{}).get("address")} for a in net.get("interfaces",[]) if a.get("enabled")])
+          except Exception as e:out("NETWORK_INFO_ERROR",str(e)[:120])
+          flow=rest("/api/config/config_entries/flow",{"handler":"wyoming"})
+          out("FLOW_START",{"type":flow.get("type"),"step_id":flow.get("step_id"),"reason":flow.get("reason")})
+          if flow.get("type")=="form" and flow.get("step_id")=="user":
+              result=rest("/api/config/config_entries/flow/"+flow["flow_id"],{"host":host,"port":10300})
+              out("FLOW_RESULT",{"type":result.get("type"),"reason":result.get("reason"),"errors":result.get("errors")})
+              if result.get("type")!="create_entry":
+                  print("Y700_CONNECTION_NOT_VERIFIED_NAS_RETAINED",flush=True)
+                  w.close()
+                  raise SystemExit(0)
+          for i in range(8):
+              engines=ws("stt/engine/list",language="ko",country="KR")["providers"]
+              out("KOREAN_STT",engines)
+              found=[x for x in engines if "y700" in x["engine_id"] and "ko" in x["supported_languages"]]
+              if len(found)==1:break
+              time.sleep(2)
+          else:raise RuntimeError("Y700 engine unavailable; NAS retained")
+          engine=found[0]["engine_id"]
+          fields={k:v for k,v in p.items() if k!="id"}
+          fields.update(stt_engine=engine,stt_language="ko")
+          ws("assist_pipeline/pipeline/update",pipeline_id=pid,**fields)
+          after=ws("assist_pipeline/pipeline/list")
+          q=next(x for x in after["pipelines"] if x["id"]==pid)
+          assert q["stt_engine"]==engine and q["stt_language"]=="ko" and after["preferred_pipeline"]==pid
+          out("Y700_PIPELINE_VERIFIED",q)
+          print("NAS_STT_RETAINED_FOR_REAL_VOICE_TEST",flush=True)
+          w.close()
+          PY
