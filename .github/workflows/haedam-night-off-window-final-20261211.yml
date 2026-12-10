@@ -1,0 +1,72 @@
+name: Apply verified Haedam 21-22 daily window
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/haedam-night-off-window-final-20261211.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              req=urllib.request.Request(base+p,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with op.open(req,timeout=35) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          entity="automation.haedamibang_beseutin_jomyeong_yagan_jadong_sodeung"
+          path="/api/config/automation/config/1794228171683"
+          old=api(path)
+          st=api("/api/states/"+entity)
+          print("INITIAL_STATE",st["state"],st["attributes"].get("id"))
+          assert str(st["attributes"]["id"])==str(old["id"])=="1794228171683"
+          assert st["state"] in ("on","off") and old["alias"]=="해담이방 베스틴 조명 야간 자동 소등"
+          assert old["mode"]=="restart"
+          assert old["triggers"]==[{"trigger":"state","entity_id":["light.bestin_light_3_0","light.bestin_light_3_1"],"to":"on"},{"trigger":"time","at":"21:00:00"},{"trigger":"homeassistant","event":"start","id":"boot"}]
+          old_expr="{{ now().hour >= 21 }}"
+          new_expr="{{ 21 <= now().hour < 22 }}"
+          cfg=copy.deepcopy(old)
+          assert cfg["conditions"]==[{"condition":"template","value_template":old_expr}]
+          assert cfg["actions"][0]["then"]==[{"delay":"00:00:15"},{"condition":"template","value_template":old_expr}]
+          cfg["conditions"][0]["value_template"]=new_expr
+          cfg["actions"][0]["then"][1]["value_template"]=new_expr
+          cfg["description"]="매일 21:00~22:00 해담이방 베스틴 전등 2개 반복 자동 소등. 시간 조건으로 항상 활성 유지, HA 재시작 시 15초 후 시간 재판단. 그 외 시간 미작동. 별도 시간 관리 자동화 없음."
+          for h in (0,7,20,21,22,23):
+              result=api("/api/template",{"template":new_expr.replace("now().hour",str(h))}).strip().lower()
+              assert result==str(h==21).lower(),(h,result)
+              print("HOUR_TEST",h,result)
+          assert api(path)==old
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          try:
+              print("SAVE_RESPONSE",api(path,cfg))
+              read=api(path)
+              assert read==cfg,"Readback mismatch"
+              if api("/api/states/"+entity)["state"]!="on":
+                  api("/api/services/automation/turn_on",{"entity_id":entity})
+              assert api("/api/states/"+entity)["state"]=="on"
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          except Exception:
+              api(path,old)
+              if st["state"]=="off":
+                  api("/api/services/automation/turn_off",{"entity_id":entity})
+              print("ROLLED_BACK")
+              raise
+          print("HAEDAM_WINDOW_VERIFIED",entity,read["id"],json.dumps(read["conditions"]),json.dumps(read["actions"][0]),"ON; daily triggers unchanged; both sequential off actions unchanged")
+          PY
