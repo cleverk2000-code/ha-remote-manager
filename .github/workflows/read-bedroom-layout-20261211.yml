@@ -36,8 +36,13 @@ jobs:
           assert json.loads(w.recv())["type"]=="auth_ok"
           def ws(i,t):
               w.send(json.dumps({"id":i,"type":t}))
-              d=json.loads(w.recv()); assert d.get("success"); return d["result"]
-          c=ws(1,"dwains_dashboard/configuration/get")
+              
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      assert d.get("success"),d.get("error")
+                      return d["result"]
+          c=ws(1,"dwains_more/configuration/get")
           states={s["entity_id"]:s for s in ws(2,"get_states")}
           print("CARDS",json.dumps(c["area_cards"].get(area,{}),ensure_ascii=False))
           for eid,e in reg["entities"].items():
