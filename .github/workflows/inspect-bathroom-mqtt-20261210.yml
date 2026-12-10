@@ -1,0 +1,61 @@
+name: Inspect bathroom MQTT presence state and recent traces
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/inspect-bathroom-mqtt-20261210.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,websocket,urllib.request,datetime
+          from urllib.parse import urlsplit,urlencode
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(typ,**kw):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=typ,**kw)))
+              while True:
+                  x=json.loads(w.recv())
+                  if x.get("id")==seq:return x.get("result") if x.get("success") else {"error":x.get("error",{}).get("code")}
+          def out(k,v):print(k,json.dumps(v,ensure_ascii=False,default=str),flush=True)
+          p="binary_sensor.hwajangsilmosyeonsenseo_presence"
+          entities=ws("config/entity_registry/list")
+          e=next(x for x in entities if x["entity_id"]==p)
+          out("REGISTRY",{k:e.get(k) for k in ("entity_id","platform","unique_id","device_id","disabled_by")})
+          states={s["entity_id"]:s for s in ws("get_states")}
+          for x in entities:
+              if x.get("device_id")==e.get("device_id") and x["entity_id"] in states:
+                  s=states[x["entity_id"]]
+                  out("DEVICE_STATE",{k:s[k] for k in ("entity_id","state","last_changed","last_updated")}|{"attrs":{k:v for k,v in s["attributes"].items() if k in ("friendly_name","device_class")}})
+          d=ws("mqtt/device/debug_info",device_id=e["device_id"])
+          if isinstance(d,dict):
+              for x in d.get("entities",[]):
+                  if x.get("entity_id")==p:
+                      out("MQTT_ENTITY_DEBUG",x)
+              if "error" in d:out("MQTT_ERROR",d)
+          traces=ws("trace/list",domain="automation",item_id="1795960755275") or []
+          if isinstance(traces,dict):traces=list(traces.values())
+          traces=sorted(traces,key=lambda t:t.get("timestamp",{}).get("start",""),reverse=True)
+          out("LATEST_TRACES",traces[:8])
+          for t in traces[:3]:
+              z=ws("trace/get",domain="automation",item_id="1795960755275",run_id=t["run_id"]) or {}
+              if isinstance(z.get("trace"),dict) and "trace" in z["trace"]:z=z["trace"]
+              for k,v in z.get("trace",{}).items():
+                  if isinstance(v,list):
+                      for item in v[-1:]:
+                          r=item.get("result") or {}
+                          if "condition" in k or item.get("error") or "params" in r:out("STEP",{"path":k,"result":r,"error":item.get("error")})
+          w.close()
+          PY
