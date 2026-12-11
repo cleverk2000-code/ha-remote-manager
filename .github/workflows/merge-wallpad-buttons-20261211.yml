@@ -1,0 +1,120 @@
+name: Merge wallpad buttons into existing lighting automation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/merge-wallpad-buttons-20261211.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,ast,urllib.request,re
+          from urllib.parse import urlsplit
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.path or u.query or u.fragment)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=35) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+          st={s["entity_id"]:s for s in api("/api/states")}
+          main="automation.jubang_3gu_museon_seuwici_jomyeong_togeul"
+          alloff="automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe"
+          def path(e): return "/api/config/automation/config/"+str(st[e]["attributes"]["id"])
+          assert all(st[e]["state"]=="on" and not st[e]["attributes"].get("current",0) for e in (main,alloff))
+          assert st["input_boolean.away_processing"]["state"]=="off"
+          p,q=path(main),path(alloff)
+          old,oldoff=api(p),api(q)
+          cfg,off=copy.deepcopy(old),copy.deepcopy(oldoff)
+          assert len(cfg["triggers"])==7 and cfg["mode"]=="queued"
+          assert len(cfg["conditions"])==1 and "event_type" in cfg["conditions"][0]["value_template"]
+          assert len(cfg["actions"])==5 and "target_lights" in cfg["actions"][0]["variables"]
+          print("PREVIOUS",old["alias"],"TRIGGERS",len(cfg["triggers"]))
+          def norm(s): return re.sub(r"[\s·_()\-]","",s or "")
+          lights=[(e,s["attributes"].get("friendly_name","")) for e,s in st.items() if e.startswith("light.")]
+          for e,n in lights:
+              if "거실" in n or "복도" in n or "geosil" in e or "bogdo" in e: print("CANDIDATE",e,n)
+          def resolve(names,preferred=None):
+              hits=[e for e,n in lights if norm(n) in names]
+              if preferred in hits: return preferred
+              assert len(hits)==1,(names,hits)
+              return hits[0]
+          living=resolve({"거실등","거실전등","거실조명"},"light.geosil_geosiljeondeung_switch")
+          corridor=resolve({"복도등","복도전등","복도조명"},"light.bogdo_bogdojeondeung_switch")
+          hits=[e for e,n in lights if norm(n) in {"거실간접등","거실간접조명","거실간접전등"}]
+          if not hits:
+              # Existing wired living-room mood-light switch (not the separately scheduled ambient lamp).
+              fallback="light.geosilmudeudeung_switch"
+              assert fallback in st and norm(st[fallback]["attributes"].get("friendly_name"))=="거실무드등"
+              hits=[fallback]
+          assert len(hits)==1,hits
+          indirect=hits[0]
+          assert len({living,corridor,indirect})==3
+          prefix="event.geosil_geosilweolpaedeuseuwici_button"
+          events={"wallpad_main":prefix+"_4","wallpad_indirect":prefix+"_3","wallpad_corridor":prefix+"_2","wallpad_all_off":prefix}
+          for id,e in events.items():
+              assert e in st,e
+              types=st[e]["attributes"].get("event_types")
+              assert not types or "pushed" in types,(e,types)
+              cfg["triggers"].append({"trigger":"state","entity_id":e,"id":id,"not_from":["unknown","unavailable"],"not_to":["unknown","unavailable"]})
+          for e,s in st.items():
+              if not e.startswith("automation.") or e==main or s["state"]!="on" or not s["attributes"].get("id"): continue
+              other=api(path(e))
+              for t in other.get("triggers",other.get("trigger",[])):
+                  ids=t.get("entity_id",[])
+                  if isinstance(ids,str): ids=[ids]
+                  assert not set(ids)&set(events.values()),("duplicate",e,ids)
+          event="wallpad_lighting_all_off_request"
+          assert not any(t.get("event_type")==event for t in off["triggers"])
+          off["triggers"].append({"trigger":"event","event_type":event,"id":"wallpad_all_off"})
+          assert len(off["conditions"])==2
+          c=off["conditions"][1]["value_template"]
+          assert c.startswith("{{") and c.endswith("}}") and "this.attributes.current" in c and "bedroom_hold" in c
+          off["conditions"][1]["value_template"]="{{ ("+c[2:-2].strip()+") or (trigger.id == 'wallpad_all_off' and this.attributes.current | int(0) == 0) }}"
+          assert off["actions"]==oldoff["actions"]
+          off["description"]=(off.get("description") or "")+" 거실 월패드 전체소등 요청은 일반 소등만 실행(외출 표시 및 엘리베이터 호출 없음)."
+          orig=cfg["actions"][0]["variables"]["target_lights"]
+          assert orig.startswith("{{ ") and orig.endswith("[trigger.id] }}"),orig
+          mapping=json.loads(orig[3:-len("[trigger.id] }}")])
+          assert set(mapping)=={t["id"] for t in old["triggers"]}
+          mapping.update({"wallpad_main":[living],"wallpad_indirect":[indirect],"wallpad_corridor":[corridor]})
+          expr="{{ "+json.dumps(mapping,ensure_ascii=False)+"[trigger.id] }}"
+          actions=copy.deepcopy(cfg["actions"])
+          actions[0]["variables"]["target_lights"]=expr
+          cfg["actions"]=[{"choose":[{"conditions":[{"condition":"trigger","id":"wallpad_all_off"}],"sequence":[{"event":event}]}],"default":actions}]
+          cfg["alias"]="주방·거실 무선 스위치 및 월패드 조명 통합 제어"
+          cfg["description"]=(cfg.get("description") or "")+" 월패드 4 거실등, 3 거실 간접등, 2 복도등 토글, 1 전체소등(기존 소등 루틴 호출)."
+          for k,v in mapping.items():
+              out=api("/api/template",{"template":"{% set trigger = {'id': '"+k+"'} %}"+expr}).strip()
+              assert ast.literal_eval(out)==v,(k,out,v)
+              print("VERIFIED_MAPPING",k,v, [st[e]["attributes"].get("friendly_name") for e in v])
+          assert api(p)==old and api(q)==oldoff
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          changed=[]
+          try:
+              for endpoint,new,previous in [(q,off,oldoff),(p,cfg,old)]:
+                  changed.append((endpoint,previous))
+                  api(endpoint,new)
+                  saved=api(endpoint)
+                  assert all(saved.get(k)==v for k,v in new.items()),"save mismatch"
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+              assert all(api("/api/states/"+e)["state"]=="on" for e in (main,alloff))
+          except Exception:
+              for endpoint,previous in reversed(changed): api(endpoint,previous)
+              raise
+          print("APPLIED_VERIFIED",main,cfg["alias"],len(cfg["triggers"]),"alloff event linked; no physical light services called")
+          PY
