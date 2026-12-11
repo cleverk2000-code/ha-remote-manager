@@ -54,7 +54,7 @@ jobs:
               assert len(hits)==1,(names,hits)
               return hits[0]
           living=resolve({"거실등","거실전등","거실조명"},"light.geosil_geosiljeondeung_switch")
-          corridor=resolve({"복도등","복도전등","복도조명"},"light.bogdo_bogdojeondeung_switch")
+          corridor=resolve({"복도등","복도전등","복도조명","복도전등Switch"},"light.bogdo_bogdojeondeung_switch")
           hits=[e for e,n in lights if norm(n) in {"거실간접등","거실간접조명","거실간접전등"}]
           if not hits:
               # Existing wired living-room mood-light switch (not the separately scheduled ambient lamp).
