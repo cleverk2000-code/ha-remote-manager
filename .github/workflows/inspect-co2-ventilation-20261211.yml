@@ -1,0 +1,52 @@
+name: Inspect live ventilation and CO2 sensor
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/inspect-co2-ventilation-20261211.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,concurrent.futures
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p):
+              req=urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token})
+              with op.open(req,timeout=30) as r:return json.load(r)
+          st={s["entity_id"]:s for s in api("/api/states")}
+          fan="fan.bestin_ventilation"; hood="sensor.jubang_jubanghudeu_power"
+          for e,s in st.items():
+              a=s["attributes"]
+              if e in (fan,hood,"input_boolean.away_active","input_boolean.away_processing") or (e.startswith("sensor.") and (a.get("device_class")=="carbon_dioxide" or ("co2" in e.lower() and a.get("unit_of_measurement")=="ppm"))):
+                  print("STATE",json.dumps(s,ensure_ascii=False))
+          autos=[s for e,s in st.items() if e.startswith("automation.") and s["attributes"].get("id")]
+          def read(s):
+              i=str(s["attributes"]["id"])
+              return s,api("/api/config/automation/config/"+i)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              for s,c in ex.map(read,autos):
+                  raw=json.dumps(c,ensure_ascii=False)
+                  if fan in raw or hood in raw or "beseutin_hwangi_5hoe" in raw or "bestin_ventilation_reconcile" in raw:
+                      print("MATCH",s["entity_id"],s["state"],c["id"],c.get("alias"))
+                      if str(c["id"])=="1794020223508":print("CONTROLLER",raw)
+                      else:
+                          def walk(x,p=()):
+                              if isinstance(x,dict):
+                                  for k,v in x.items():
+                                      if isinstance(v,str) and any(q in v for q in (fan,hood,"beseutin_hwangi_5hoe","bestin_ventilation_reconcile")):print("REFERENCE",p+(k,),v)
+                                      else:walk(v,p+(k,))
+                              elif isinstance(x,list):
+                                  for i,v in enumerate(x):walk(v,p+(i,))
+                          walk(c)
+          PY
