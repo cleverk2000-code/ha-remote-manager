@@ -1,0 +1,43 @@
+name: Read live away and motion lighting rules
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-away-new-motion-lights-20261211.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,concurrent.futures
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None):
+              req=urllib.request.Request("https://"+u.netloc+p,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=30) as r:
+                  raw=r.read().decode()
+                  return raw if p=="/api/template" else json.loads(raw)
+          st={s["entity_id"]:s for s in api("/api/states")}
+          for e,s in st.items():
+              if e.startswith("light.") or e.startswith("input_boolean.away"):
+                  print("ENTITY",e,s["state"])
+          autos=[s for e,s in st.items() if e.startswith("automation.") and s["attributes"].get("id")]
+          def read(s):
+              i=str(s["attributes"]["id"])
+              return s,api("/api/config/automation/config/"+i)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              for s,c in ex.map(read,autos):
+                  raw=json.dumps(c,ensure_ascii=False)
+                  print("AUTO_INDEX",s["entity_id"],s["state"],c["id"],c.get("alias"))
+                  if str(c["id"])=="1794581479489" or ("light." in raw and ("presence" in raw or "motion" in raw or "모션" in raw or "away_" in raw)):
+                      print("AUTO_CONFIG",s["entity_id"],raw)
+          PY
