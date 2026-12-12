@@ -1,0 +1,120 @@
+name: Compare exact track and general search intents on Y700
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/probe-y700-music-theme-intents-20261212.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          info=sup("/addons/e22a62a5_adb_server/info")
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:
+              session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              session=sup("/ingress/session","post",{})["session"]
+          assert isinstance(session,str) and len(session)>10
+          with open("/tmp/y700-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          print("INGRESS_SESSION_CREATED",flush=True)
+          w.close()
+          PY
+          cat > /tmp/y700-theme.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:800}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="";
+              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-500000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2500){
+                data="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+              }
+              const serial="192.168.0.34:40065";
+              await cmd("adb connect "+serial,4500);
+              const d=await cmd("adb -s "+serial+" shell getprop ro.serialno");
+              assert(d.includes("HA1XEY3J"),"Y700 not verified");
+              const shell=(line,ms)=>cmd("adb -s "+serial+" "+line,ms);
+              async function state(label){
+                const raw=await shell("shell dumpsys media_session",2500);
+                const lines=raw.split("\n"),idx=lines.findIndex(l=>/package=com\.iloen\.melon/.test(l));
+                const block=idx<0?"":lines.slice(idx,idx+55).join("\n").split(/\n\s*(?:package=(?!com\.iloen\.melon)|Session #)/)[0];
+                const foreground=await shell("shell dumpsys activity activities",2500);
+                const focus=foreground.split("\n").find(l=>/topResumedActivity|mResumedActivity/.test(l))||"";
+                console.log("THEME_STATE",label,JSON.stringify({metadata:block.split("\n").filter(l=>/metadata:|state=PlaybackState|queueTitle|queue=|queueSize|description=/.test(l)).slice(0,15),foreground:focus.slice(0,250)}));
+              }
+              await state("initial");
+              const probe=async(artist,title)=>{
+                const out=await shell("shell am broadcast --include-stopped-packages -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method search --es title '"+title+"' --es artist '"+artist+"'",8500);
+                console.log("BROADCAST_RESULT",JSON.stringify(out.slice(-1200)));
+                await state(artist+" "+title);
+              };
+              await probe("아이유","밤편지");
+              await probe("분위기 좋은","음악");
+              await probe("재즈","음악");
+              const logs=await shell("logcat -d -s Y700Melon:I",2500);
+              console.log("THEME_DIAGNOSTIC",JSON.stringify(logs.split("\n").filter(l=>/PROBE|background method=/.test(l)).slice(-24)));
+              // Activity-based intent is a diagnostic only, not an accepted background method.
+              for(const [action,query] of [["android.media.action.MEDIA_PLAY_FROM_SEARCH","분위기 좋은 음악"],["android.intent.action.SEARCH","카페 음악"]]){
+                const out=await shell("shell am start -a "+action+" -p com.iloen.melon --es query '"+query+"'",6500);
+                console.log("ACTIVITY_INTENT_RESULT",action,JSON.stringify(out.slice(-800)));
+                await state(action);
+              }
+              await shell("shell input keyevent KEYCODE_HOME",1500);
+              await state("restored_home");
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("TEST_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-theme.cjs
