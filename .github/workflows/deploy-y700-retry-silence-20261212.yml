@@ -1,0 +1,202 @@
+name: Install signed Slideshow 2.5.3 and verify service health
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/deploy-y700-retry-silence-20261212.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          info=sup("/addons/e22a62a5_adb_server/info")
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:
+              session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              session=sup("/ingress/session","post",{})["session"]
+          assert isinstance(session,str) and len(session)>10
+          with open("/tmp/y700-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          print("INGRESS_SESSION_CREATED",flush=True)
+          for attempt in range(3):
+              try:
+                  status=rest("/api/services/y700adb/status?return_response",{})
+                  break
+              except Exception:
+                  if attempt==2:raise
+                  time.sleep(3)
+          ident=status["service_response"]
+          assert ident["model"]=="TB320FC" and ident["hardware_serial"]=="HA1XEY3J"
+          assert ident["serial"].startswith("192.168.0.34:")
+          import re
+          assert re.fullmatch(r"192\.168\.0\.34:[0-9]{1,5}",ident["serial"])
+          with open("/tmp/y700-serial.txt","w") as f:f.write(ident["serial"])
+          ssh=sup("/addons/core_ssh/info")
+          assert ssh["state"]=="started" and ssh["ingress"]
+          try: ssh_session=ws("hassio/ingress/session",slug="core_ssh")["session"]
+          except RuntimeError: ssh_session=sup("/ingress/session","post",{})["session"]
+          with open("/tmp/y700-ssh-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":ssh["ingress_entry"]+"/","cookie":ssh_session},f)
+          os.chmod("/tmp/y700-ssh-ingress.json",0o600)
+          w.close()
+          with open("/tmp/y700-songid.txt","w") as f:f.write("")
+          PY
+          cat > /tmp/y700-release-preflight.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ssh-ingress.json"));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:800}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="";
+              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-200000)}));
+              const resp=await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000});
+              assert.equal(resp.status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1000);await input.focus();
+              // The read-only token stays on HA. Only a release HTTP status is returned.
+              for(let i=0;i<24;i++){
+                data="";
+                const line="(set +x; t=$(grep -E '^y700_github_read_token[[:space:]]*:' /config/secrets.yaml | grep -oE 'github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+' | head -n 1); if [ -z \"$t\" ]; then c=000; else c=$(printf 'header = \"Authorization: Bearer %s\"\\n' \"$t\" | curl --config - -sS --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' 'https://api.github.com/repos/cleverk2000-code/y700-sensevoice-wyoming/releases/tags/google-v2.5.3'); fi; printf '\\nY700_RELEASE_%s_END\\n' \"$c\")";
+                await page.keyboard.insertText(line);await page.keyboard.press("Enter");
+                let match;
+                for(let k=0;k<80;k++){match=data.match(/Y700_RELEASE_(\d{3})_END/);if(match)break;await page.waitForTimeout(250)}
+                if(!match)throw Error("Release preflight output unavailable");
+                const code=match[1];
+                console.log("RELEASE_HTTP",code);
+                if(code==="200")return;
+                if(code==="401"||code==="403"||code==="000")throw Error("GitHub read token or connection failed");
+                await page.waitForTimeout(10000);
+              }
+              throw Error("Version 2.5.3 release not available");
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ssh-ingress.json",{force:true});}
+          })().catch(e=>{console.error("PREFLIGHT_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-release-preflight.cjs
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,urllib.parse,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=220,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("message",""))[:300])
+                      return r.get("result")
+          def call(service,data):
+              result=ws("call_service",domain="y700adb",service=service,service_data=data,return_response=True)
+              return result.get("response",result.get("service_response",result))
+          before=call("status",{})
+          assert before["model"]=="TB320FC" and before["hardware_serial"]=="HA1XEY3J"
+          version=before.get("slideshow","")
+          print("BEFORE_VERSION",version,flush=True)
+          assert version in ("versionName=2.5.2","versionName=2.5.3"),"Unexpected installed version; not updating"
+          if version!="versionName=2.5.3":
+              result=call("install_apk",{"version":"2.5.3","confirm":True})
+              assert result.get("installed") is True
+          after=call("status",{})
+          assert after.get("slideshow")=="versionName=2.5.3"
+          print("APK_INSTALLED_VERIFIED",flush=True)
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=30)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          try: session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          assert re.fullmatch(r"192\.168\.0\.34:\d{1,5}",after["serial"])
+          with open("/tmp/y700-serial.txt","w") as f:f.write(after["serial"])
+          w.close()
+          PY
+          cat > /tmp/y700-background-probe.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+           const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+           const serial=fs.readFileSync("/tmp/y700-serial.txt","utf8");
+           assert(/^192\.168\.0\.34:\d+$/.test(serial));
+           const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+           try{
+            const context=await browser.newContext({viewport:{width:1280,height:800}});
+            await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+            const page=await context.newPage();let data="";
+            page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-500000)}));
+            const resp=await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000});assert.equal(resp.status(),200);
+            const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+            await page.waitForTimeout(1200);await input.focus();
+            async function cmd(line,ms=2500){
+              data="";await page.keyboard.insertText("adb -s "+serial+" "+line);await page.keyboard.press("Enter");
+              await page.waitForTimeout(ms);
+              return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+            }
+            const raw=await cmd("shell dumpsys activity services local.y700.googlevoice",3500);
+            const health={wake:/ServiceRecord[^\n]*WakeService\b/.test(raw),frame:/ServiceRecord[^\n]*FrameService\b/.test(raw),motion:/ServiceRecord[^\n]*MotionService\b/.test(raw)};
+            console.log("SERVICE_HEALTH",JSON.stringify(health));
+            const assistant=await cmd("shell settings get secure voice_interaction_service",2000);
+            console.log("DEFAULT_ASSISTANT_IS_SLIDESHOW",assistant.includes("local.y700.googlevoice/"));
+            const logs=await cmd("logcat -d -s Y700VoiceRetry:I Y700Lyrics:I",2500);
+            console.log("RETRY_LYRIC_LOG",JSON.stringify(logs.split("\n").filter(l=>/Y700VoiceRetry|Y700Lyrics/.test(l)&&/retry silence timeout|enabled=|track changed|lookup|overlay attached/.test(l)).slice(-16).map(l=>l.slice(0,300))));
+            assert(health.wake&&health.frame,"Wake or frame service not active after update");
+           }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true})}
+          })().catch(e=>{console.error("TEST_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-background-probe.cjs
