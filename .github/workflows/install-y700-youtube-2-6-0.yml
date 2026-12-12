@@ -1,0 +1,167 @@
+name: Install signed Y700 2.6.0 and verify installed version
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/install-y700-youtube-2-6-0.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=220) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          target="versionName=2.6.0"
+          allowed={"versionName=2.5.9",target}
+          def status():
+              s=call("status",{})
+              assert s["model"]=="TB320FC" and s["hardware_serial"]=="HA1XEY3J","Wrong tablet; refusing installation"
+              assert s.get("slideshow") in allowed,"Unexpected installed version; refusing installation"
+              return s
+          deadline=time.monotonic()+27*60
+          while time.monotonic()<deadline:
+              try:
+                  before=status()
+              except (urllib.error.URLError,TimeoutError) as e:
+                  print("STATUS_RETRY",type(e).__name__,flush=True)
+                  time.sleep(30)
+                  continue
+              print("BEFORE_VERSION",before["slideshow"],flush=True)
+              if before["slideshow"]==target:break
+              try:
+                  result=call("install_apk",{"version":"2.6.0","confirm":True})
+                  assert result.get("installed") is True,"Installation not confirmed"
+              except (urllib.error.URLError,TimeoutError) as e:
+                  # The bridge refuses missing, unsigned or invalid releases.
+                  # Recheck tablet identity and installed version before retrying.
+                  print("RELEASE_OR_INSTALL_NOT_READY",type(e).__name__,flush=True)
+                  time.sleep(45)
+                  continue
+              if status()["slideshow"]==target:break
+              time.sleep(15)
+          else:raise RuntimeError("Installation not verified before deadline")
+          after=status()
+          assert after["slideshow"]==target
+          print("APK_INSTALLED_VERIFIED 2.6.0",flush=True)
+          call("launch_app",{"app":"fotoo"})
+          print("FOTOO_LAUNCH_REQUESTED",flush=True)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1
+              w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=30)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              session=r.get("data",r)["session"]
+          assert re.fullmatch(r"192\.168\.0\.34:\d{1,5}",after["serial"])
+          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":after["serial"]},f)
+          os.chmod("/tmp/y700-youtube-ingress.json",0o600)
+          w.close()
+          PY
+          cat > /tmp/y700-youtube-test.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const path="/tmp/y700-youtube-ingress.json",conf=JSON.parse(fs.readFileSync(path));
+            assert(/^192\.168\.0\.34:\d+$/.test(conf.serial));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            let cmd=null;
+            try{
+              const context=await browser.newContext({viewport:{width:1400,height:900}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="",seq=0;
+              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-1000000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1200);await input.focus();
+              cmd=async(line,ms=20000)=>{
+                data="";const tag="ZCMD"+(++seq)+"END";
+                await page.keyboard.insertText("adb -s "+conf.serial+" "+line+"; printf '\\n%s%s\\n' '"+tag.slice(0,5)+"' '"+tag.slice(5)+"'");
+                await page.keyboard.press("Enter");
+                const end=Date.now()+ms;
+                while(Date.now()<end){
+                  await page.waitForTimeout(250);
+                  const c=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+                  const pos=c.lastIndexOf(tag);
+                  if(pos>=0)return c.slice(0,pos);
+                }
+                throw Error("ADB output timeout");
+              };
+              assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
+              const packages=await cmd("shell pm list packages");
+              const pkg=packages.includes("package:app.morphe.android.youtube")?"app.morphe.android.youtube":packages.includes("package:com.google.android.youtube")?"com.google.android.youtube":null;
+              console.log("YOUTUBE_PACKAGE",pkg);
+              assert(pkg,"No supported YouTube app installed");
+              for(const [name,args] of [["SEARCH","-a android.intent.action.SEARCH -p "+pkg],["WATCH","-a android.intent.action.VIEW -d https://www.youtube.com/watch?v=dQw4w9WgXcQ -p "+pkg]]){
+                const resolved=await cmd("shell cmd package resolve-activity --brief "+args);
+                console.log("INTENT_RESOLUTION",name,resolved.split("\n").filter(x=>x.includes(pkg+"/")).slice(-2));
+              }
+              await cmd("shell input keyevent KEYCODE_WAKEUP");
+              const probe=async(phrase)=>{
+                const before=await cmd("logcat -d -s Y700YouTube:I");
+                const seen=new Set(before.split("\n").filter(x=>/Y700YouTube.*(?:PROBE action=|INTENT_ACCEPTED|SEARCH_INTENT)/.test(x)));
+                const r=await cmd("shell am broadcast --include-stopped-packages -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method youtube --es phrase '"+phrase+"'");
+                assert(!/Permission Denial|SecurityException/.test(r));
+                await page.waitForTimeout(11000);
+                const log=await cmd("logcat -d -s Y700YouTube:I");
+                const fresh=log.split("\n").filter(x=>/Y700YouTube.*(?:PROBE action=|INTENT_ACCEPTED|SEARCH_INTENT)/.test(x)&&!seen.has(x));
+                const front=await cmd("shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'");
+                console.log("YOUTUBE_PROBE",JSON.stringify({phrase,logs:fresh,foreground:front.split("\n").filter(x=>/topResumedActivity|mResumedActivity/.test(x)&&!x.includes("grep")).slice(-3)}));
+                return {fresh,front};
+              };
+              const search=await probe("유튜브에서 캐치캐치 검색해줘");
+              const searchOK=search.fresh.some(x=>/PROBE action=SEARCH ok=true/.test(x))&&search.front.includes(pkg+"/");
+              const play=await probe("유튜브에서 캐치캐치 틀어줘");
+              const media=await cmd("shell dumpsys media_session");
+              const lines=media.split("\n"),idx=lines.findIndex(l=>l.includes("package="+pkg));
+              const block=idx<0?"":lines.slice(idx,idx+45).join("\n").split(/\n\s*(?:package=(?!app\\.morphe\\.android\\.youtube|com\\.google\\.android\\.youtube)|Session #)/)[0];
+              const direct=play.fresh.some(x=>/DIRECT_INTENT_ACCEPTED/.test(x))&&play.front.includes(pkg+"/");
+              const playing=/state=PlaybackState\s*\{state=PLAYING\(3\)/.test(block);
+              console.log("YOUTUBE_VERIFICATION",JSON.stringify({searchOK,direct,playing,metadata:block.split("\n").find(x=>/metadata:/.test(x))?.trim()||""}));
+              const stop=await probe("유튜브 꺼줘");
+              const stopped=stop.fresh.some(x=>/PROBE action=STOP ok=true/.test(x));
+              console.log("YOUTUBE_STOP_VERIFIED",stopped);
+              assert(searchOK,"Morphe search was not verified");
+              assert(direct&&playing,"Direct playback was not verified (search fallback may have opened)");
+              assert(stopped,"Video stop was not verified");
+            }finally{
+              if(cmd){try{await cmd("shell monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1")}catch(e){}}
+              await browser.close();fs.rmSync(path,{force:true});
+            }
+          })().catch(e=>{console.error("YOUTUBE_DEVICE_TEST_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-youtube-test.cjs
