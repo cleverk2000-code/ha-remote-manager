@@ -1,0 +1,44 @@
+name: Diagnose Y700 Melon search (read only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diagnose-y700-melon-search-20261212.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          base="https://"+u.netloc
+          def call(path,data=None):
+              req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=60) as res:return json.load(res)
+          import re
+          status=call("/api/services/y700adb/status?return_response",{}).get("service_response",{})
+          print("SLIDESHOW",status.get("slideshow"),flush=True)
+          try:
+              result=call("/api/services/y700adb/logcat?return_response",{"lines":1000}).get("service_response",{})
+              log=result.get("log","")
+              lines=[line for line in log.splitlines() if re.search(r"melon|UnknownHostException|SSLHandshakeException|SocketTimeoutException|FATAL EXCEPTION|HTTP [45][0-9][0-9]",line,re.I)]
+              print("RELEVANT_LOG_COUNT",len(lines),flush=True)
+              for line in lines[-25:]:
+                  line=re.sub(r"https?://[^\s]+","[url]",line)
+                  line=re.sub(r"(?i)(bearer|token|authorization|cookie|password|secret|api.key)\s*[:= ]\s*[^\s]+",r"\1 [redacted]",line)
+                  print(line[:400],flush=True)
+          except urllib.error.HTTPError as e:
+              print("LOGCAT_HTTP",e.code,flush=True)
+          PY
