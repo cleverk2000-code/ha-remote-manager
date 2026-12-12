@@ -1,0 +1,147 @@
+name: Diagnose lyrics metadata and Fotoo system bars
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diagnose-y700-lyrics-bars-20261212.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          info=sup("/addons/e22a62a5_adb_server/info")
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:
+              session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              session=sup("/ingress/session","post",{})["session"]
+          assert isinstance(session,str) and len(session)>10
+          with open("/tmp/y700-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          print("INGRESS_SESSION_CREATED",flush=True)
+          for attempt in range(3):
+              try:
+                  status=rest("/api/services/y700adb/status?return_response",{})
+                  break
+              except Exception:
+                  if attempt==2:raise
+                  time.sleep(3)
+          ident=status["service_response"]
+          assert ident["model"]=="TB320FC" and ident["hardware_serial"]=="HA1XEY3J"
+          assert ident["serial"].startswith("192.168.0.34:")
+          import re
+          assert re.fullmatch(r"192\.168\.0\.34:[0-9]{1,5}",ident["serial"])
+          with open("/tmp/y700-serial.txt","w") as f:f.write(ident["serial"])
+          w.close()
+          with open("/tmp/y700-songid.txt","w") as f:f.write("")
+          PY
+          cat > /tmp/y700-melon-test.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+           const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+           const serial=fs.readFileSync("/tmp/y700-serial.txt","utf8");
+           const songid=fs.readFileSync("/tmp/y700-songid.txt","utf8");
+           assert(/^192\.168\.0\.34:\d+$/.test(serial));
+           const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+           try{
+            const context=await browser.newContext({viewport:{width:1280,height:800}});
+            await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+            const page=await context.newPage();let data="";
+            page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-500000)}));
+            const resp=await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000});assert.equal(resp.status(),200);
+            const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+            await page.waitForTimeout(1500);await input.focus();
+            async function cmd(line,ms=2500){
+              data="";await page.keyboard.insertText("adb -s "+serial+" "+line);await page.keyboard.press("Enter");
+              await page.waitForTimeout(ms);
+              return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+            }
+            async function state(label){
+              const s=await cmd("shell dumpsys media_session",3500);
+              const lines=s.split("\n");
+              const idx=lines.findIndex(l=>/package=com\.iloen\.melon/.test(l));
+              const block=idx>=0?lines.slice(Math.max(0,idx-3),idx+45).join("\n"):"";
+              const playing=/state=PlaybackState\s*\{\s*state=3\b/.test(block)||/state=3,\s*position=/.test(block);
+              const song=/좋은\s*날/.test(block);
+              const artist=/아이유/.test(block);
+              console.log(label,JSON.stringify({session:idx>=0,playing,song,artist}));
+              return playing&&song&&artist;
+            }
+            async function dialog(){
+              await cmd("shell uiautomator dump /sdcard/y700adb-test-window.xml",4000);
+              const xml=await cmd("shell cat /sdcard/y700adb-test-window.xml",3000);
+              await cmd("shell rm -f /sdcard/y700adb-test-window.xml",800);
+              const prompt=/곡을\s*재생하시겠습니까/.test(xml);
+              console.log("CONFIRMATION_PROMPT",prompt,"UI_XML_RECEIVED",xml.includes("hierarchy"));
+              return prompt;
+            }
+            const raw=await cmd("shell dumpsys media_session",3500);
+            const lines=raw.split("\n"),idx=lines.findIndex(l=>/package=com\.iloen\.melon/.test(l));
+            console.log("MELON_METADATA",JSON.stringify(lines.slice(Math.max(0,idx),idx+22).filter(l=>/state=PlaybackState|metadata:|duration/.test(l)).map(l=>l.slice(0,350))));
+            const w=await cmd("shell dumpsys window windows",4000);
+            console.log("WINDOW_FIELDS",JSON.stringify(w.split("\n").filter(l=>/mCurrentFocus=|mFocusedApp=|Window #.*(?:StatusBar|NavigationBar|com.bo.fotoo|local.y700.googlevoice)|requestedVisibleTypes|mRequestedVisibleTypes/.test(l)).slice(0,32).map(l=>l.slice(0,250))));
+            const p=await cmd("shell dumpsys power",2500);
+            console.log("SCREEN_AWAKE",/mWakefulness=Awake/.test(p));
+            const pref=await cmd("shell run-as local.y700.googlevoice cat shared_prefs/voice.xml",2500);
+            const opts=pref.match(/<(?:boolean|string|int) name="melon_(?:lyrics_show|lyrics_mode|lyrics_offset|enabled)"[^>]*(?:\/>|>[^<]*<\/string>)/g)||[];
+            console.log("LYRIC_PREFS",JSON.stringify(opts),"PREF_READABLE",pref.includes("<map>"));
+           }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("TEST_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-melon-test.cjs
+          python3 -u - <<'PY'
+          import json,urllib.parse,urllib.request
+          for q in ("캐치 캐치","Catch Catch YENA","캐치 캐치 최예나","Catch Catch"):
+              try:
+                  url="https://lrclib.net/api/search?"+urllib.parse.urlencode({"q":q})
+                  req=urllib.request.Request(url,headers={"User-Agent":"Y700 Slideshow/2.5.1 (personal lyrics display)","Accept":"application/json"})
+                  with urllib.request.urlopen(req,timeout=12) as r:
+                      rows=json.load(r);print("PUBLIC_LYRICS_SEARCH",q,r.status,"count",len(rows),flush=True)
+                      for x in rows[:12]:
+                          print("MATCH",json.dumps({k:x.get(k) for k in ("id","trackName","artistName","duration","instrumental")},ensure_ascii=False),"synced",bool(x.get("syncedLyrics")),"plain",bool(x.get("plainLyrics")),flush=True)
+              except Exception as e:print("PUBLIC_LYRICS_ERROR",q,type(e).__name__,str(e)[:120],flush=True)
+          PY
