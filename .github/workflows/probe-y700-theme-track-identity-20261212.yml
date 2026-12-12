@@ -1,0 +1,125 @@
+name: Diagnose actual Melon DJ tracks and background search
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/probe-y700-theme-track-identity-20261212.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright cheerio@1.0.0 && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          info=sup("/addons/e22a62a5_adb_server/info")
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:
+              session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              session=sup("/ingress/session","post",{})["session"]
+          assert isinstance(session,str) and len(session)>10
+          with open("/tmp/y700-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          print("INGRESS_SESSION_CREATED",flush=True)
+          ssh=sup("/addons/core_ssh/info")
+          assert ssh["state"]=="started" and ssh["ingress"]
+          try: ssh_session=ws("hassio/ingress/session",slug="core_ssh")["session"]
+          except RuntimeError: ssh_session=sup("/ingress/session","post",{})["session"]
+          with open("/tmp/y700-ssh-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":ssh["ingress_entry"]+"/","cookie":ssh_session},f)
+          os.chmod("/tmp/y700-ssh-ingress.json",0o600)
+          w.close()
+          with open("/tmp/y700-songid.txt","w") as f:f.write("")
+          PY
+          cat > /tmp/y700-identity.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const cheerio=require(process.cwd()+"/node_modules/cheerio");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              async function terminal(path){
+                const conf=JSON.parse(fs.readFileSync(path));
+                const context=await browser.newContext({viewport:{width:1280,height:800}});
+                await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+                const page=await context.newPage();let data="";
+                page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-1000000)}));
+                assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+                const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1000);await input.focus();
+                return {cmd:async(line,ms=2500)=>{data="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");},page};
+              }
+              const ssh=await terminal("/tmp/y700-ssh-ingress.json");
+              const id="415381013";
+              const url="https://www.melon.com/mymusic/dj/mymusicdjplaylistview_inform.htm?plylstSeq="+id;
+              const line="(f=$(mktemp); curl -fsS --max-time 12 -A 'Mozilla/5.0' -e 'https://www.melon.com/' '"+url+"' -o \"$f\"; printf '\\nROW_START\\n'; sed -n '/<tr /,/<\\/tr>/p' \"$f\" | grep -E 'name=\"input_check\"|goSongDetail|goArtistDetail|rank01|rank02|checkEllipsis|artistName' | head -45; printf '\\nROW_FINISH\\n'; rm -f \"$f\")";
+              let raw=await ssh.cmd(line,6000);
+              console.log("ACTUAL_ROW",JSON.stringify(raw.slice(-20000)));
+              const rows=raw.split("\n").filter(l=>/name="input_check"|goSongDetail|goArtistDetail/.test(l)&&!l.includes("mktemp"));
+              const tracks=[];let track=null;
+              for(const l of rows){
+                const input=l.match(/title="([^"]+?)\s*곡 선택"[^>]*value="(\d+)"/);
+                if(input){track={id:input[2],title:input[1],artist:""};tracks.push(track);continue}
+                const artist=l.match(/goArtistDetail\([^)]*\)[^>]*>([^<]+)<\/a>/);
+                if(track&&artist&&!track.artist)track.artist=artist[1].trim();
+              }
+              console.log("TRACKS",JSON.stringify(tracks.slice(0,5)));
+              const adb=await terminal("/tmp/y700-ingress.json"),serial="192.168.0.34:40065";
+              await adb.cmd("adb connect "+serial,2500);
+              const cmd=(line,ms)=>adb.cmd("adb -s "+serial+" "+line,ms);
+              assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"),"Y700 identity mismatch");
+              async function state(label){const raw=await cmd("shell dumpsys media_session",2200);const lines=raw.split("\n"),idx=lines.findIndex(l=>/package=com\.iloen\.melon/.test(l));console.log("TRACK_STATE",label,JSON.stringify(lines.slice(idx,idx+45).filter(l=>/metadata:|state=PlaybackState|queueTitle/.test(l))));}
+              async function probe(title,artist){
+                if(/['\r\n]/.test(title+artist))return;
+                const out=await cmd("shell am broadcast --include-stopped-packages -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method search --es title '"+title+"' --es artist '"+artist+"'",7500);
+                console.log("TRACK_BROADCAST",title,artist,JSON.stringify(out.slice(-400)));
+                await state(title);
+              }
+              await probe("밤편지","아이유");
+              for(const t of tracks.filter(x=>x.title&&x.artist).slice(0,3))await probe(t.title,t.artist);
+              const logs=await cmd("logcat -d -s Y700Melon:I",3000);
+              console.log("TRACK_DIAGNOSTIC",JSON.stringify(logs.split("\n").filter(l=>/PROBE method=search|background method=/.test(l)).slice(-25)));
+            }finally{await browser.close()}
+          })().catch(e=>{console.error("IDENTITY_TEST_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-identity.cjs
