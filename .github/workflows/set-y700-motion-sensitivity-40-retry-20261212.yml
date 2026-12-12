@@ -1,0 +1,172 @@
+name: Retry existing Y700 sensitivity setting with robust UI capture
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/set-y700-motion-sensitivity-40-retry-20261212.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          info=sup("/addons/e22a62a5_adb_server/info")
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:
+              session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              session=sup("/ingress/session","post",{})["session"]
+          assert isinstance(session,str) and len(session)>10
+          with open("/tmp/y700-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          print("INGRESS_SESSION_CREATED",flush=True)
+          w.close()
+          PY
+          cat > /tmp/y700-motion.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:800}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="";
+              page.on("websocket",s=>s.on("framereceived",f=>{let p=String(f.payload);if(p.startsWith("0"))p=p.slice(1);data=(data+p).slice(-500000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2200){
+                data="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+              }
+              const devices=await cmd("adb devices -l",2500);
+              const serial=devices.match(/(?:^|\n)(192\.168\.0\.34:\d+)\s+device\b/)?.[1]||"192.168.0.34:40065";
+              await cmd("adb connect "+serial,3500);
+              const sh=(line,ms)=>cmd("adb -s "+serial+" shell "+line,ms);
+              assert((await sh("getprop ro.serialno")).includes("HA1XEY3J"),"Authorized Y700 not reachable");
+              async function front(){const raw=await sh("dumpsys activity activities",2400);const line=raw.split("\n").find(l=>/topResumedActivity|mResumedActivity/.test(l))||"";return line.match(/([a-zA-Z][\w]*(?:\.[\w]+)+)\//)?.[1]||"unknown";}
+              const prior=await front();
+              await sh("input keyevent KEYCODE_WAKEUP",1000);
+              console.log("ORIGINAL_FOREGROUND",prior);
+              await sh("am start -n local.y700.googlevoice/local.y700.sensevoice.DirectVoiceActivity",3000);
+              assert.equal(await front(),"local.y700.googlevoice","Settings not foreground");
+              function bounds(node){const m=node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);return m?m.slice(1).map(Number):null;}
+              async function ui(){
+                const dump=await sh("uiautomator dump /sdcard/y700-motion-settings.xml",4500);
+                console.log("UI_DUMP_STATUS",/dumped to/i.test(dump),/ERROR|exception/i.test(dump));
+                // Encode on device to avoid XML truncation and terminal escape sequences.
+                const raw=await cmd("adb -s "+serial+" shell 'echo UIBEGIN; base64 /sdcard/y700-motion-settings.xml; echo UIEND'",3200);
+                const match=raw.match(/(?:^|\n)UIBEGIN\s*\n([\s\S]*?)\nUIEND(?:\s|$)/);
+                let xml=match?Buffer.from(match[1].replace(/\s/g,""),"base64").toString("utf8"):"";
+                if(!xml.includes("<hierarchy")){
+                  const plain=await sh("cat /sdcard/y700-motion-settings.xml",3500);
+                  const m=plain.match(/<hierarchy\b[\s\S]*?<\/hierarchy>/);
+                  xml=m?.[0]||"";
+                }
+                const nodes=xml.match(/<node\b[^>]*>/g)||[];
+                const app=nodes.filter(n=>n.includes('package="local.y700.googlevoice"'));
+                const label=app.find(n=>/text="감도\s*·\s*\d+%"/.test(n));
+                const lb=label?bounds(label):null;
+                const sliders=app.filter(n=>/class="android.widget.SeekBar"/.test(n)).map(bounds).filter(Boolean);
+                const slider=lb?sliders.find(b=>b[1]>=lb[3]-4&&b[1]-lb[3]<200):null;
+                const scroll=app.find(n=>n.includes('scrollable="true"')||n.includes('class="android.widget.ScrollView"'));
+                const value=label?Number(label.match(/감도\s*·\s*(\d+)%/)[1]):null;
+                console.log("UI_STRUCTURE",JSON.stringify({nodes:nodes.length,app:app.length,scroll:!!scroll,sliders:sliders.length,value,classes:[...new Set(app.map(n=>n.match(/class="([^"]+)"/)?.[1]))].slice(0,15)}));
+                return {value,slider:slider||null,scroll:scroll?bounds(scroll):null,app:app.length};
+              }
+              async function locate(){
+                for(let k=0;k<12;k++){
+                  const u=await ui();
+                  if(u.slider&&u.value!==null&&u.slider[3]-u.slider[1]>=12)return u;
+                  assert(u.app>0,"UI dump did not contain Slideshow settings");
+                  let area=u.scroll;
+                  if(!area){
+                    const size=await sh("wm size",1200);
+                    const m=[...size.matchAll(/(?:Physical|Override) size:\s*(\d+)x(\d+)/g)].pop();
+                    assert(m,"No settings scroll area or display dimensions");
+                    let w=+m[1],h=+m[2];
+                    const disp=await sh("dumpsys input",2000);
+                    const rot=disp.match(/SurfaceOrientation:\s*([13])\b/);
+                    if(rot)[w,h]=[h,w];
+                    area=[0,0,w,h];
+                  }
+                  const [x1,y1,x2,y2]=area,x=Math.round((x1+x2)/2);
+                  await sh("input swipe "+x+" "+Math.round(y1+(y2-y1)*.76)+" "+x+" "+Math.round(y1+(y2-y1)*.34)+" 420",800);
+                }
+                throw Error("Motion sensitivity slider not found");
+              }
+              const initial=await locate();console.log("MOTION_BEFORE",initial.value);
+              let u=initial;
+              if(u.value!==40){
+                let [lo,y1,hi,y2]=u.slider;
+                lo+=2;hi-=2;const y=Math.round((y1+y2)/2);
+                let x=Math.round(lo+(hi-lo)*39/99);
+                for(let k=0;k<12;k++){
+                  await sh("input tap "+x+" "+y,500);
+                  u=await ui();
+                  assert(u.value!==null&&u.slider,"Slider no longer visible");
+                  console.log("MOTION_ADJUST",u.value);
+                  if(u.value===40)break;
+                  if(u.value<40)lo=x+1;else hi=x-1;
+                  if(lo>hi)break;
+                  x=Math.round((lo+hi)/2);
+                }
+              }
+              assert.equal(u.value,40,"Exact 40 percent was not reached");
+              await sh("input keyevent KEYCODE_BACK",900);
+              await sh("am start -n local.y700.googlevoice/local.y700.sensevoice.DirectVoiceActivity",2200);
+              const verified=await locate();
+              assert.equal(verified.value,40,"Saved value was not confirmed on reopen");
+              console.log("MOTION_SENSITIVITY_PERSISTED",verified.value);
+              await sh("rm -f /sdcard/y700-motion-settings.xml",500);
+              if(prior!=="local.y700.googlevoice"||prior==="local.y700.googlevoice"){
+                await sh("input keyevent KEYCODE_BACK",1300);
+                if(await front()!=="com.bo.fotoo")await sh("monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1",1800);
+              }
+              console.log("FINAL_FOREGROUND",await front());
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true})}
+          })().catch(e=>{console.error("MOTION_SETTING_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-motion.cjs
