@@ -1,0 +1,148 @@
+name: Verify installed Morphe and direct search intents on Y700
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/test-y700-morphe-search-direct.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=220) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          after=call("status",{})
+          assert after["model"]=="TB320FC" and after["hardware_serial"]=="HA1XEY3J"
+          assert after["slideshow"]=="versionName=2.6.1"
+          print("APK_INSTALLED_VERIFIED 2.6.1",flush=True)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1
+              w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=30)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              session=r.get("data",r)["session"]
+          assert re.fullmatch(r"192\.168\.0\.34:\d{1,5}",after["serial"])
+          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":after["serial"]},f)
+          os.chmod("/tmp/y700-youtube-ingress.json",0o600)
+          w.close()
+          PY
+          cat > /tmp/y700-camera-diag.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const path="/tmp/y700-youtube-ingress.json",conf=JSON.parse(fs.readFileSync(path));
+            assert(/^192\.168\.0\.34:\d+$/.test(conf.serial));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              const context=await browser.newContext({viewport:{width:1400,height:900}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="",seq=0;
+              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-1000000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=7000){
+                data="";const tag="ZCMD"+(++seq)+"END";
+                await page.keyboard.insertText("adb -s "+conf.serial+" "+line+"; printf '\\n%s%s\\n' '"+tag.slice(0,5)+"' '"+tag.slice(5)+"'");
+                await page.keyboard.press("Enter");
+                const end=Date.now()+ms;
+                while(Date.now()<end){
+                  await page.waitForTimeout(250);
+                  const c=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+                  const pos=c.lastIndexOf(tag);
+                  if(pos>=0)return c.slice(0,pos);
+                }
+                return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+              }
+              assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
+              const quote=s=>"'"+s.replace(/'/g,"'\\''")+"'";
+              const sh=(s,ms=12000)=>cmd("shell "+s,ms);
+              const candidates=["app.morphe.android.youtube","kids.youtube.morphe","com.google.android.youtube"];
+              const installed=[];
+              for(const p of candidates){
+                const r=await cmd("shell pm path "+p,10000);
+                const match=/package:\/[^\n]*\/base\.apk/.test(r);
+                console.log("YT_PACKAGE_PATH",p,match);
+                if(match)installed.push(p);
+              }
+              const pkg=installed[0]||"app.morphe.android.youtube";
+              console.log("YT_PACKAGE_TARGET",pkg,"path_verified",installed.includes(pkg));
+              const q="캐치캐치",enc=encodeURIComponent(q);
+              const tests=[
+                ["WEB_VIEW","-a android.intent.action.VIEW -d "+quote("https://www.youtube.com/results?search_query="+enc)],
+                ["ANDROID_SEARCH","-a android.intent.action.SEARCH --es query "+quote(q)],
+                ["YOUTUBE_SEARCH","-a com.google.android.youtube.action.SEARCH --es query "+quote(q)],
+                ["VND_VIEW","-a android.intent.action.VIEW -d "+quote("vnd.youtube://results?search_query="+enc)],
+                ["MOBILE_WEB_VIEW","-a android.intent.action.VIEW -d "+quote("https://m.youtube.com/results?search_query="+enc)]
+              ];
+              const visible=async()=>{
+                const info=await sh("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'");
+                return info.split("\n").filter(l=>/topResumedActivity|mResumedActivity/.test(l)&&!l.includes("grep")).some(l=>l.includes(pkg+"/"));
+              };
+              await sh("input keyevent KEYCODE_WAKEUP");
+              // Only record whether the requested query and search results are shown; don't export UI text.
+              let verified=false;
+              for(const [name,args] of tests){
+                try{
+                  const resolved=await sh("cmd package resolve-activity --brief "+args+" -p "+pkg);
+                  const supported=resolved.split("\n").some(l=>l.includes(pkg+"/")&&!l.includes("resolve-activity"));
+                  console.log("YT_RESOLVE",name,supported);
+                  // Do not skip launch solely because a terminal resolve response was incomplete.
+                  const launch=await sh("am start -W "+args+" -p "+pkg,18000);
+                  const accepted=/Status:\s*ok|Activity:|Warning: Activity not started/.test(launch)&&!/Error:|Exception/.test(launch);
+                  await page.waitForTimeout(2400);
+                  const front=await visible();
+                  let query=false,results=false;
+                  if(front){
+                    const p="/data/local/tmp/y700-yt-search-probe.xml";
+                    await sh("uiautomator dump "+p+" >/dev/null",18000);
+                    const flags=await cmd("shell "+quote("if grep -q "+quote(q)+" "+p+"; then echo QUERY_PRESENT; fi; if grep -Eiq "+quote('resource-id="[^"]*(search_results|results_list|search_result|search_container|results_container)[^"]*"|content-desc="검색 결과')+" "+p+"; then echo RESULTS_PRESENT; fi; rm -f "+p),12000);
+                    query=flags.split("\n").some(l=>l.trim()==="QUERY_PRESENT");
+                    results=flags.split("\n").some(l=>l.trim()==="RESULTS_PRESENT");
+                  }
+                  console.log("YT_SEARCH_TEST",JSON.stringify({name,accepted,front,query,results}));
+                  if(accepted&&front&&query&&results){console.log("YT_SEARCH_VERIFIED",name);verified=true;break}
+                }catch(e){console.log("YT_SEARCH_PROBE_ERROR",name,e.message)}
+              }
+              await sh("monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1");
+              assert(verified,"No search route verified on device");
+            }finally{await browser.close();fs.rmSync(path,{force:true})}
+          })().catch(e=>{console.error("CAMERA_INSTALL_VERIFICATION_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-camera-diag.cjs
