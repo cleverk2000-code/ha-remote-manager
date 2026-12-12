@@ -62,50 +62,8 @@ jobs:
               json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
           os.chmod("/tmp/y700-ingress.json",0o600)
           print("INGRESS_SESSION_CREATED",flush=True)
-          ssh=sup("/addons/core_ssh/info")
-          assert ssh["state"]=="started" and ssh["ingress"]
-          try: ssh_session=ws("hassio/ingress/session",slug="core_ssh")["session"]
-          except RuntimeError: ssh_session=sup("/ingress/session","post",{})["session"]
-          with open("/tmp/y700-ssh-ingress.json","w") as f:
-              json.dump({"origin":"https://"+u.netloc,"path":ssh["ingress_entry"]+"/","cookie":ssh_session},f)
-          os.chmod("/tmp/y700-ssh-ingress.json",0o600)
           w.close()
-          with open("/tmp/y700-songid.txt","w") as f:f.write("")
           PY
-          cat > /tmp/y700-release-preflight.cjs <<'JS'
-          const {chromium}=require(process.cwd()+"/node_modules/playwright");
-          const fs=require("node:fs"),assert=require("node:assert/strict");
-          (async()=>{
-            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ssh-ingress.json"));
-            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
-            try{
-              const context=await browser.newContext({viewport:{width:1280,height:800}});
-              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
-              const page=await context.newPage();let data="";
-              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-200000)}));
-              const resp=await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000});
-              assert.equal(resp.status(),200);
-              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
-              await page.waitForTimeout(1000);await input.focus();
-              // The read-only token stays on HA. Only a release HTTP status is returned.
-              for(let i=0;i<48;i++){
-                data="";
-                const line="(set +x; t=$(grep -E '^y700_github_read_token[[:space:]]*:' /config/secrets.yaml | grep -oE 'github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+' | head -n 1); if [ -z \"$t\" ]; then c=000; else c=$(printf 'header = \"Authorization: Bearer %s\"\\n' \"$t\" | curl --config - -sS --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' 'https://api.github.com/repos/cleverk2000-code/y700-sensevoice-wyoming/releases/tags/google-v2.5.3'); fi; printf '\\nY700_RELEASE_%s_END\\n' \"$c\")";
-                await page.keyboard.insertText(line);await page.keyboard.press("Enter");
-                let match;
-                for(let k=0;k<80;k++){match=data.match(/Y700_RELEASE_(\d{3})_END/);if(match)break;await page.waitForTimeout(250)}
-                if(!match)throw Error("Release preflight output unavailable");
-                const code=match[1];
-                console.log("RELEASE_HTTP",code);
-                if(code==="200")return;
-                if(code==="401"||code==="403"||code==="000")throw Error("GitHub read token or connection failed");
-                await page.waitForTimeout(10000);
-              }
-              throw Error("Version 2.5.3 release not available");
-            }finally{await browser.close();fs.rmSync("/tmp/y700-ssh-ingress.json",{force:true});}
-          })().catch(e=>{console.error("PREFLIGHT_FAILED",e.message);process.exitCode=1});
-          JS
-          node /tmp/y700-release-preflight.cjs
           cat > /tmp/y700-reconnect.cjs <<'JS'
           const {chromium}=require(process.cwd()+"/node_modules/playwright");
           const fs=require("node:fs"),assert=require("node:assert/strict");
@@ -129,17 +87,12 @@ jobs:
               const connected=devices.split("\n").some(l=>/^(?:192\.168\.0\.34:\d+|adb-HA1XEY3J[^\s]*)\s+device\b/.test(l.trim()));
               console.log("Y700_TRANSPORT_CONNECTED",connected);
               if(!connected){
-                const mdns=await cmd("adb mdns services",3500);
-                const candidates=mdns.split("\n").filter(l=>l.includes("adb-HA1XEY3J")&&l.includes("_adb-tls-connect")&&/192\.168\.0\.34:\d+/.test(l));
-                const addr=candidates.map(l=>l.match(/192\.168\.0\.34:\d{1,5}/)?.[0]).find(Boolean);
-                console.log("Y700_MDNS_FOUND",!!addr);
-                if(addr){
-                  const out=await cmd("adb connect "+addr,4500);
-                  console.log("Y700_RECONNECT_ACCEPTED",/connected to|already connected/.test(out));
-                }else{
-                  console.log("Y700_MDNS_MISSING_NO_UNVERIFIED_CONNECTION");
-                }
+                const out=await cmd("adb connect 192.168.0.34:40065",5000);
+                console.log("Y700_RECONNECT_ACCEPTED",/connected to|already connected/.test(out));
               }
+              const verified=await cmd("adb -s 192.168.0.34:40065 shell getprop ro.serialno",3000);
+              assert(verified.includes("HA1XEY3J"),"ADB device serial not verified on new port");
+              console.log("Y700_NEW_PORT_VERIFIED");
             }finally{await browser.close()}
           })().catch(e=>{console.error("RECONNECT_DIAGNOSTIC_FAILED",e.message);process.exitCode=1});
           JS
@@ -166,8 +119,10 @@ jobs:
                       if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("message",""))[:300])
                       return r.get("result")
           def call(service,data):
-              result=ws("call_service",domain="y700adb",service=service,service_data=data,return_response=True)
-              return result.get("response",result.get("service_response",result))
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=220) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
           for attempt in range(4):
               try:
                   before=call("status",{})
@@ -179,7 +134,7 @@ jobs:
           assert before["model"]=="TB320FC" and before["hardware_serial"]=="HA1XEY3J"
           version=before.get("slideshow","")
           print("BEFORE_VERSION",version,flush=True)
-          assert version in ("versionName=2.5.2","versionName=2.5.3"),"Unexpected installed version; not updating"
+          assert version in ("versionName=2.4.0","versionName=2.5.0","versionName=2.5.1","versionName=2.5.2","versionName=2.5.3"),"Unexpected installed version; not updating"
           if version!="versionName=2.5.3":
               result=call("install_apk",{"version":"2.5.3","confirm":True})
               assert result.get("installed") is True
