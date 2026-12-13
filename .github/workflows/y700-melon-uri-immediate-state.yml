@@ -101,7 +101,7 @@ jobs:
               const screen=await shell("dumpsys power");
               console.log("URI_BEFORE",JSON.stringify({display:screen.match(/mWakefulness=(\w+)/)?.[1]||null,...snap(await shell("dumpsys media_session"))}));
               const file="/data/local/tmp/y700-melon-uri-timing.sh";
-              const body="#!/system/bin/sh\nu='melonapp://play?cid=30536155&ctype=1&menuid=2079'\nam start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d \"$u\" -p com.iloen.melon\nprintf 'URI_CODE=%s\\n' \"$?\"\n";
+              const body="#!/system/bin/sh\nu='melonapp://play?cid=30536155&ctype=1&menuid=1000000932'\nam start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d \"$u\" -p com.iloen.melon\nprintf 'URI_CODE=%s\\n' \"$?\"\n";
               const hash=crypto.createHash("sha256").update(body).digest("hex");
               try{
                 await shell("echo "+Buffer.from(body,"utf8").toString("base64")+" > "+file+".b64");
