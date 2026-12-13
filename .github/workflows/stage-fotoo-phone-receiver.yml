@@ -1,0 +1,134 @@
+name: Stage the private Phone Geopense receiver without restart
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage-fotoo-phone-receiver.yml']
+permissions: {}
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && (test -x /usr/bin/google-chrome || npx playwright install chromium)
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          info=sup("/addons/core_ssh/info")
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:
+              session=ws("hassio/ingress/session",slug="core_ssh")["session"]
+          except RuntimeError:
+              session=sup("/ingress/session","post",{})["session"]
+          assert isinstance(session,str) and len(session)>10
+          with open("/tmp/y700-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          print("INGRESS_SESSION_CREATED",flush=True)
+          w.close()
+          PY
+          cat > /tmp/fotoo-receiver.json <<'FILES'
+          {"inbox.py":"\"\"\"Small private inbox for Phone Geopense metadata. No image data or outbound network.\"\"\"\nimport math\nimport re\nimport sqlite3\nimport time\nfrom pathlib import Path\n\nMAX_BODY = 12000\nMAX_ROWS = 100000\nHEX = re.compile(r\"[0-9a-f]{64}\\Z\")\nSTART = 946684800\n\nclass Conflict(ValueError):\n    pass\n\ndef validate(body, now=None):\n    now = int(time.time()) if now is None else now\n    if not isinstance(body, dict) or set(body) != {\"photos\"}:\n        raise ValueError(\"invalid request\")\n    photos = body[\"photos\"]\n    if not isinstance(photos, list) or not 1 <= len(photos) <= 50:\n        raise ValueError(\"invalid batch\")\n    values = []\n    for row in photos:\n        if not isinstance(row, dict) or set(row) != {\"id\",\"taken_utc\",\"latitude\",\"longitude\"}:\n            raise ValueError(\"invalid item\")\n        key, t, a, b = (row[k] for k in (\"id\",\"taken_utc\",\"latitude\",\"longitude\"))\n        if not isinstance(key, str) or not HEX.fullmatch(key) or type(t) is not int or not START <= t <= now + 86400:\n            raise ValueError(\"invalid item\")\n        if type(a) not in (int, float) or type(b) not in (int, float):\n            raise ValueError(\"invalid coordinates\")\n        if not -90 <= a <= 90 or not -180 <= b <= 180 or not math.isfinite(a) or not math.isfinite(b) or (a == 0 and b == 0):\n            raise ValueError(\"invalid coordinates\")\n        values.append((key, t, round(a,5), round(b,5)))\n    return values\n\ndef open_db(path: Path):\n    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\n    db = sqlite3.connect(path, timeout=10)\n    try:\n        path.chmod(0o600)\n        db.execute(\"CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, taken_utc INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL) WITHOUT ROWID\")\n        db.execute(\"CREATE INDEX IF NOT EXISTS pending_by_time ON pending(taken_utc)\")\n    except BaseException:\n        db.close()\n        raise\n    return db\n\ndef ingest(path, values):\n    db = open_db(path)\n    try:\n        db.execute(\"BEGIN IMMEDIATE\")\n        total = db.execute(\"SELECT count(*) FROM pending\").fetchone()[0]\n        added = 0\n        for key,t,a,b in values:\n            existing = db.execute(\"SELECT taken_utc,lat,lon FROM pending WHERE id=?\",(key,)).fetchone()\n            if existing:\n                if existing != (t,a,b):\n                    raise Conflict(\"identifier conflict\")\n                continue\n            if total + added >= MAX_ROWS:\n                raise OverflowError(\"inbox full\")\n            db.execute(\"INSERT INTO pending VALUES(?,?,?,?)\",(key,t,a,b))\n            added += 1\n        db.commit()\n        return {\"accepted\":len(values),\"new\":added}\n    finally:\n        db.close()\n\ndef count(path):\n    db = open_db(path)\n    try:\n        return db.execute(\"SELECT count(*) FROM pending\").fetchone()[0]\n    finally:\n        db.close()\n","__init__.py":"\"\"\"Authenticated camera-metadata receiver for the private HA instance.\"\"\"\nimport asyncio\nimport hmac\nimport json\nimport secrets\nfrom pathlib import Path\nimport sqlite3\n\nfrom aiohttp import web\nimport voluptuous as vol\nfrom homeassistant.components.http import HomeAssistantView\nfrom homeassistant.core import SupportsResponse\nfrom homeassistant.exceptions import HomeAssistantError\nfrom homeassistant.helpers.storage import Store\nfrom .inbox import MAX_BODY, Conflict, count, ingest, validate\n\nDOMAIN = \"fotoo_phone\"\nCONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({})}, extra=vol.ALLOW_EXTRA)\n\nclass PhotoIngest(HomeAssistantView):\n    requires_auth = False\n    url = \"/api/fotoo_phone/v1/ingest\"\n    name = \"api:fotoo_phone:ingest\"\n\n    def __init__(self, hass, data, db, lock):\n        self.hass, self.data, self.db, self.lock = hass, data, db, lock\n\n    async def post(self, request):\n        key = request.headers.get(\"X-Fotoo-Key\", \"\")\n        if len(key) != 64 or not hmac.compare_digest(key, self.data[\"key\"]):\n            return web.json_response({\"error\":\"unauthorized\"}, status=401)\n        if request.content_type != \"application/json\" or not request.content_length or request.content_length > MAX_BODY:\n            return web.json_response({\"error\":\"invalid size\"}, status=413)\n        try:\n            payload = await request.content.readexactly(request.content_length)\n            values = validate(json.loads(payload))\n        except (ValueError, UnicodeError, asyncio.IncompleteReadError, RecursionError, OverflowError):\n            return web.json_response({\"error\":\"invalid metadata\"}, status=400)\n        try:\n            async with self.lock:\n                if not hmac.compare_digest(key, self.data[\"key\"]):\n                    return web.json_response({\"error\":\"unauthorized\"}, status=401)\n                result = await self.hass.async_add_executor_job(ingest, self.db, values)\n        except Conflict:\n            return web.json_response({\"error\":\"identifier conflict\"}, status=409)\n        except OverflowError:\n            return web.json_response({\"error\":\"inbox full\"}, status=507)\n        except (OSError, sqlite3.Error):\n            return web.json_response({\"error\":\"storage unavailable\"}, status=503)\n        return web.json_response(result)\n\nasync def async_setup(hass, config):\n    if DOMAIN not in config:\n        return True\n    state = Store(hass, 1, DOMAIN + \"_pairing\", private=True)\n    data = await state.async_load()\n    if not isinstance(data, dict) or not isinstance(data.get(\"key\"), str) or len(data[\"key\"]) != 64:\n        data = {\"key\": secrets.token_hex(32)}\n        await state.async_save(data)\n    db = Path(hass.config.path(\".storage\", \"fotoo_phone\", \"metadata.sqlite\"))\n    lock = asyncio.Lock()\n    hass.http.register_view(PhotoIngest(hass,data,db,lock))\n\n    async def admin(call):\n        user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None\n        if not user or not user.is_admin:\n            raise HomeAssistantError(\"관리자만 사용할 수 있습니다.\")\n\n    async def pair(call):\n        await admin(call)\n        base = (hass.config.external_url or hass.config.internal_url or \"\").rstrip(\"/\")\n        if not base.startswith(\"https://\"):\n            raise HomeAssistantError(\"HA의 HTTPS 외부 URL을 먼저 설정하세요.\")\n        return {\"pairing\":base + PhotoIngest.url + \"|\" + data[\"key\"]}\n\n    async def counts(call):\n        await admin(call)\n        return {\"photos\":await hass.async_add_executor_job(count,db)}\n\n    hass.services.async_register(DOMAIN,\"pair\",pair,supports_response=SupportsResponse.ONLY)\n    hass.services.async_register(DOMAIN,\"status\",counts,supports_response=SupportsResponse.ONLY)\n    return True\n","manifest.json":"{\n  \"domain\": \"fotoo_phone\",\n  \"name\": \"Phone Geopense receiver\",\n  \"version\": \"0.1.0\",\n  \"documentation\": \"https://github.com/cleverk2000-code/Phone-geopense\",\n  \"dependencies\": [\n    \"http\"\n  ],\n  \"requirements\": [],\n  \"codeowners\": [],\n  \"iot_class\": \"local_push\",\n  \"integration_type\": \"service\"\n}"}
+          FILES
+          python3 - <<'PY'
+          import importlib.util, json, os, pathlib, py_compile, tempfile
+          src=json.load(open('/tmp/fotoo-receiver.json'))
+          with tempfile.TemporaryDirectory() as d:
+              p=pathlib.Path(d)
+              for f,s in src.items():
+                  (p/f).write_text(s)
+                  if f.endswith('.py'):py_compile.compile(str(p/f),doraise=True)
+              spec=importlib.util.spec_from_file_location('inbox',p/'inbox.py')
+              m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+              db=p/'private'/'data.sqlite'
+              t=1700000000
+              row={'id':'a'*64,'taken_utc':t,'latitude':12.6789,'longitude':34.789}
+              good=m.validate({'photos':[row]},now=t)
+              assert m.ingest(db,good)=={'accepted':1,'new':1}
+              assert m.ingest(db,good)=={'accepted':1,'new':0}
+              assert m.count(db)==1 and db.stat().st_mode&0o777==0o600
+              try:m.ingest(db,m.validate({'photos':[dict(row,latitude=2)]},now=t))
+              except m.Conflict:pass
+              else:raise AssertionError('different payload for same ID was not rejected')
+              for bad in [dict(row,latitude=91),dict(row,latitude='12'),dict(row,foo='metadata'),dict(row,taken_utc=True),dict(row,latitude=0,longitude=0)]:
+                  try:m.validate({'photos':[bad]},now=t)
+                  except ValueError:continue
+                  raise AssertionError('invalid data accepted')
+              print('RECEIVER_STORAGE_VALIDATED',flush=True)
+          PY
+          cat > /tmp/fotoo-stage.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),crypto=require("node:crypto"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const files=JSON.parse(fs.readFileSync("/tmp/fotoo-receiver.json"));
+            const target="/config/custom_components/fotoo_phone", stage=target+".stage-"+Date.now();
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
+            try{
+              const context=await browser.newContext();
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="";
+              page.on("websocket",sock=>sock.on("framereceived",f=>{data=(data+String(f.payload)).slice(-300000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              let n=0;
+              async function command(cmd,loops=32){
+                const tail=(++n)+"_"+crypto.randomBytes(5).toString("hex");
+                const marker="FOTOO_STAGE_OK_"+tail;
+                await page.keyboard.insertText(cmd+" && printf '\\nFOTOO_STAGE_OK_%s\\n' '"+tail+"'");
+                await page.keyboard.press("Enter");
+                for(let i=0;i<loops&&!data.includes(marker);i++)await page.waitForTimeout(250);
+                assert(data.includes(marker),"Terminal step "+n+" not verified");
+              }
+              await command("test -d /config/custom_components && test ! -e "+target+" && mkdir -m 755 "+stage);
+              for (const [path,content] of Object.entries(files)){
+                assert(/^(manifest\.json|__init__\.py|inbox\.py)$/.test(path));
+                const b64=Buffer.from(content).toString("base64"), tmp=stage+"/"+path+".b64",dest=stage+"/"+path;
+                for(let i=0;i<b64.length;i+=2400) await command("printf '%s' '"+b64.slice(i,i+2400)+"' "+(i?">>":">")+" "+tmp);
+                const digest=crypto.createHash("sha256").update(content).digest("hex");
+                await command("base64 -d "+tmp+" > "+dest+" && printf '%s  %s\\n' '"+digest+"' '"+dest+"' | sha256sum -c - && rm "+tmp);
+              }
+              await command("test ! -e "+target+" && mv "+stage+" "+target);
+              console.log("FOTOO_RECEIVER_STAGED_NO_CONFIG_NO_RESTART");
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("FOTOO_STAGE_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/fotoo-stage.cjs
