@@ -108,15 +108,32 @@ jobs:
               if(before.includes("/base.apk"))throw Error("A preexisting instrumentation package was found");
               let installRequested=false;
               try{
-                await cmd(sh("rm -f "+filename+".b64 "+filename+".apk"),8000);
-                for(let i=0;i<binary.length;i+=768){
-                  const s=binary.slice(i,i+768);
-                  assert(/^[A-Za-z0-9+/=]+$/.test(s));
-                  const pushed=await cmd(sh("printf %s "+s+" >> "+filename+".b64"),8000);
-                  if(/Permission denied|cannot|No such file/.test(pushed))throw Error("Unable to stage temporary benchmark");
+                await cmd("shell rm -f "+filename+".b64 "+filename+".apk",8000);
+                const payload=binary.match(/.{1,1000}/g);
+                async function size(path){
+                  const result=await cmd("shell wc -c "+path,8000);
+                  const line=result.split("\n").map(l=>l.trim().match(/^(\d+)\s+\/data\/local\/tmp\/y700-kakao-eleven-probe\.(b64|apk)$/)).find(Boolean);
+                  return {n:line?Number(line[1]):null,denied:/permission denied/i.test(result)};
                 }
-                const h=await cmd(sh("base64 -d "+filename+".b64 > "+filename+".apk; sha256sum "+filename+".apk"),10000);
-                assert(h.includes(expected),"Hash mismatch staging helper");
+                await cmd("shell touch "+filename+".b64",8000);
+                const touched=await size(filename+".b64");
+                if(touched.denied||touched.n!==0)throw Error("Unable to create temporary staging file");
+                await cmd("shell echo "+payload[0]+" > "+filename+".b64",8000);
+                const first=await size(filename+".b64");
+                console.log("BENCH_TRANSFER_FIRST_CHUNK",first.n,first.denied);
+                if(first.denied||first.n!==payload[0].length+1)throw Error("Temporary file write did not arrive");
+                for(let i=1;i<payload.length;i++)await cmd("shell echo "+payload[i]+" >> "+filename+".b64",8000);
+                const complete=await size(filename+".b64");
+                console.log("BENCH_TRANSFER_STAGED_BYTES",complete.n);
+                assert.equal(complete.n,binary.length+payload.length);
+                await cmd("shell base64 -d "+filename+".b64 > "+filename+".apk",12000);
+                const decoded=await size(filename+".apk");
+                console.log("BENCH_TRANSFER_APK_BYTES",decoded.n);
+                assert.equal(decoded.n,Buffer.from(binary,"base64").length);
+                const h=await cmd("shell sha256sum "+filename+".apk",10000);
+                const actual=h.split("\n").map(x=>x.trim().match(/^([0-9a-f]{64})\s+\/data\/local\/tmp\/y700-kakao-eleven-probe\.apk$/)).find(Boolean)?.[1];
+                console.log("BENCH_TRANSFER_SHA_MATCH",actual===expected);
+                assert.equal(actual,expected,"Digest mismatch staging helper");
                 installRequested=true;
                 const installed=await cmd("shell pm install -t "+filename+".apk",25000);
                 console.log("TEMP_BENCH_HELPER_INSTALLED",/\bSuccess\b/.test(installed));
@@ -157,9 +174,9 @@ jobs:
                   const check=await cmd("shell pm path "+probe,8000);
                   console.log("TEMP_BENCH_HELPER_REMOVED",/\bSuccess\b/.test(remove)&&!check.includes("/base.apk"));
                 }
-                await cmd(sh("rm -f "+filename+".b64 "+filename+".apk"),8000);
+                await cmd("shell rm -f "+filename+".b64 "+filename+".apk",8000);
               }
             }finally{await browser.close();fs.rmSync(path,{force:true})}
-          })().catch(e=>{console.error("MELON_LOG_READ_FAILED",e.name);process.exitCode=1});
+          })().catch(e=>{console.error("BENCH_RUN_FAILED",e.name,e.message.slice(0,180));process.exitCode=1});
           JS
           node /tmp/y700-camera-diag.cjs
