@@ -1,0 +1,120 @@
+name: Y700 inspect native Melon video route
+on:
+  push:
+    branches: [y700-read-media-session-20261214]
+    paths: ['.github/workflows/y700-native-mv-state.yml']
+permissions: {}
+jobs:
+  readonly:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright@1.57.0 && (test -x /usr/bin/google-chrome || npx playwright install chromium)
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=220) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          after=call("status",{})
+          assert after["model"]=="TB320FC" and after["hardware_serial"]=="HA1XEY3J"
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1
+              w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=30)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              session=r.get("data",r)["session"]
+          assert re.fullmatch(r"192\.168\.0\.34:\d{1,5}",after["serial"])
+          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":after["serial"]},f)
+          os.chmod("/tmp/y700-youtube-ingress.json",0o600)
+          w.close()
+          PY
+          cat > /tmp/y700-camera-diag.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const path="/tmp/y700-youtube-ingress.json",conf=JSON.parse(fs.readFileSync(path));
+            assert(/^192\.168\.0\.34:\d+$/.test(conf.serial));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
+            try{
+              const context=await browser.newContext({viewport:{width:1400,height:900}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="",seq=0;
+              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-1000000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=7000){
+                data="";const tag="ZCMD"+(++seq)+"END";
+                await page.keyboard.insertText("adb -s "+conf.serial+" "+line+"; printf '\\n%s%s\\n' '"+tag.slice(0,5)+"' '"+tag.slice(5)+"'");
+                await page.keyboard.press("Enter");
+                const end=Date.now()+ms;
+                while(Date.now()<end){
+                  await page.waitForTimeout(250);
+                  const c=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+                  const pos=c.lastIndexOf(tag);
+                  if(pos>=0)return c.slice(0,pos);
+                }
+                return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+              }
+              assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
+              assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
+              const shell=async(s,ms=10000)=>await cmd("shell "+s,ms);
+              const power=await shell("dumpsys power");
+              console.log("MV_SCREEN",JSON.stringify({wake:power.match(/mWakefulness=(\w+)/)?.[1]||null,display:power.match(/Display Power:[^\n]*state=(\w+)/)?.[1]||null}));
+              const wake=await shell("input keyevent KEYCODE_WAKEUP");
+              const p=await shell("dumpsys package com.iloen.melon",12000);
+              const intents=p.split("\n").map(x=>x.trim().replace(/^[0-9]+/,"")).filter(x=>/^(?:Scheme|Authority|Path|Action):/.test(x)&&/melon|video|http|VIEW|MAIN/i.test(x));
+              console.log("MV_DECLARED_ROUTES",JSON.stringify([...new Set(intents)].slice(0,50)));
+              const rr=await shell("cmd package resolve-activity --brief com.iloen.melon");
+              const cls=rr.match(/com\.iloen\.melon\/[A-Za-z0-9._$]+/)?.[0];
+              if(cls){
+                const x=(await shell("am start -W -n "+cls,16000)).split("\n").filter(l=>/Status:|Activity:|Error|Permission Denial|Warning|Exception/.test(l)).map(l=>l.slice(0,180));
+                console.log("MV_OPEN_STATUS",JSON.stringify(x.slice(-6)));
+              }
+              await page.waitForTimeout(1300);
+              const x="/data/local/tmp/y700-melon-mv-ui.xml";
+              try {
+                const d=await shell("uiautomator dump "+x,12000);
+                const out=await shell("cat "+x,12000);
+                const labels=[];
+                for(const n of out.matchAll(/<node\b[^>]*>/g)){
+                  const attr=k=>n[0].match(new RegExp(k+'="([^"]*)"'))?.[1]||"";
+                  if(attr("package")!=="com.iloen.melon")continue;
+                  const l=attr("text")||attr("content-desc"),id=attr("resource-id").split("/").pop();
+                  if(/dinosaur|검색|뮤직비디오|뮤비|동영상|곡 정보|앨범|플레이어|더보기|영상|닫기|video|search|mini|player|more|song/i.test(l+" "+id))labels.push({label:/dinosaur|검색|뮤직비디오|뮤비|곡 정보|앨범|닫기|영상/i.test(l)?l:"",id,b:attr("bounds")});
+                }
+                console.log("MV_NATIVE_UI",JSON.stringify({ok:d.includes("dumped to"),error:d.match(/ERROR:[^\n]{0,100}/)?.[0]||null,xml:out.includes("<hierarchy"),labels:labels.slice(0,24)}));
+              }finally{await shell("rm -f "+x);}
+            } finally{await browser.close();}
+          })().catch(e=>{console.error("READ_FAILED",e.name);process.exitCode=1;});
+          JS
+          node /tmp/y700-camera-diag.cjs
