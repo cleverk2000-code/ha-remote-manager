@@ -1,0 +1,82 @@
+name: Read live Geopense HA app and ingress health
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-geopense-app-and-ingress.yml']
+permissions: {}
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def status():
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/fotoo_phone/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=18) as r:
+                  n=json.load(r).get("service_response",{}).get("photos")
+              assert type(n) is int and n>=0
+              return n
+          start=status()
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=650,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def sup(endpoint,method="get",timeout=25,data=None,allow_fail=False):
+              global seq
+              seq+=1
+              cmd={"id":seq,"type":"supervisor/api","endpoint":endpoint,"method":method,"timeout":timeout}
+              if data is not None:cmd["data"]=data
+              w.send(json.dumps(cmd))
+              while True:
+                  msg=json.loads(w.recv())
+                  if msg.get("id")!=seq:continue
+                  if not msg.get("success"):
+                      if allow_fail:return None
+                      e=msg.get("error") or {}
+                      print("GEOPENSE_SUPERVISOR_ERROR",endpoint,str(e.get("code"))[:50],str(e.get("message",""))[:230],flush=True)
+                      raise RuntimeError(endpoint)
+                  r=msg.get("result") or {}
+                  return r.get("data",r)
+          slug="local_fotoo_geopense"
+          state=sup("/addons/"+slug+"/info")
+          print("GEOPENSE_LIVE_APP",state.get("state"),state.get("version"),state.get("ingress"),flush=True)
+          assert state.get("state")=="started" and state.get("ingress")
+          print("GEOPENSE_EXISTING_INBOX_OK",status(),flush=True)
+          entry=state["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/") and "?" not in entry and "#" not in entry
+          seq+=1
+          w.send(json.dumps(dict(id=seq,type="hassio/ingress/session",slug=slug)))
+          while True:
+              rr=json.loads(w.recv())
+              if rr.get("id")==seq:break
+          session=(rr.get("result") or {}).get("session")
+          if not session:session=sup("/ingress/session","post",25,{}).get("session")
+          assert session and len(session)>10
+          w.close()
+          req=urllib.request.Request("https://"+u.netloc+entry+"/",headers={"Cookie":"ingress_session="+session})
+          with op.open(req,timeout=25) as r:
+              page=r.read(150000).decode("utf-8",errors="replace")
+          assert "Geopense" in page
+          print("GEOPENSE_INGRESS_OPENED",flush=True)
+          if "수신기 정상" in page:
+              print("GEOPENSE_INGRESS_COUNT_CONFIRMED",flush=True)
+          else:
+              print("GEOPENSE_INGRESS_RECEIVER_NOT_CONFIRMED",flush=True)
+          PY
