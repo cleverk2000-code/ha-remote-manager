@@ -104,14 +104,6 @@ jobs:
               const exists=/package:.*\/base\.apk/.test(after)||/package:local\.y700\.googlevoice\.benchmark\b/.test(list);
               console.log("HELPER_REMOVAL_VERIFIED",!exists);
               if(exists)process.exitCode=2;
-            }finally{
-                if(installRequested){
-                  const remove=await cmd("shell pm uninstall "+probe,12000);
-                  const check=await cmd("shell pm path "+probe,8000);
-                  console.log("TEMP_BENCH_HELPER_REMOVED",/\bSuccess\b/.test(remove)&&!check.includes("/base.apk"));
-                }
-                await cmd("shell rm -f "+filename+".b64 "+filename+".apk",8000);
-              }
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("BENCH_RUN_FAILED",e.name,e.message.slice(0,180));process.exitCode=1});
           JS
