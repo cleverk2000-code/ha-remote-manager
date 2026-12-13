@@ -1,0 +1,71 @@
+name: Activate user-approved Y700 location API and verify Core recovery
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/activate-y700-location-api.yml']
+permissions:
+  actions: read
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require successful source staging and config check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49111949121" --jq .conclusion)" = success
+      - name: Restart Home Assistant Core only and verify recovery
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,time,urllib.error,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ['HA_URL'].strip());token=os.environ['HA_TOKEN'].strip()
+          assert u.scheme=='https' and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ('','/') and token
+          base='https://'+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def request(path, method='GET', auth=True, data=None, headers=None, timeout=14):
+              h={'Content-Type':'application/json'} if data else {}
+              if auth:h['Authorization']='Bearer '+token
+              if headers:h.update(headers)
+              req=urllib.request.Request(base+path,data=data,headers=h,method=method)
+              with op.open(req,timeout=timeout) as res:return res.status,res.read(16000000)
+          def read(path):
+              return json.loads(request(path)[1])
+          def status():
+              return json.loads(request('/api/services/fotoo_phone/status?return_response','POST',data=b'{}')[1])['service_response']['photos']
+          def svc_ready():
+              return any(s.get('domain')=='fotoo_phone' and {'status','pair','y700_pair'} <= set(s.get('services',{})) for s in read('/api/services'))
+          baseline=status()
+          automation_count=sum(x['entity_id'].startswith('automation.') for x in read('/api/states'))
+          if not svc_ready():
+              print('APPROVED_CORE_RESTART_REQUESTED',flush=True)
+              try:request('/api/services/homeassistant/restart','POST',data=b'{}',timeout=25)
+              except (urllib.error.URLError,TimeoutError,ConnectionError):pass
+              time.sleep(20)
+          for i in range(55):
+              try:
+                  if read('/api/config').get('state')=='RUNNING' and svc_ready():break
+              except (OSError,ValueError):pass
+              time.sleep(7)
+          else:raise RuntimeError('Core or Y700 integration did not recover')
+          assert status()>=baseline
+          restored=sum(x['entity_id'].startswith('automation.') for x in read('/api/states'))
+          assert restored>=automation_count
+          print('HA_CORE_RUNNING_AUTOMATIONS_RESTORED',restored,'PHONE_INBOX_PRESERVED',status(),flush=True)
+          api='/api/fotoo_phone/v1'
+          for path,method in ((api+'/y700/delta','GET'),(api+'/y700/snapshot','PUT')):
+              try:request(path,method,False,data=b'{}' if method=='PUT' else None)
+              except urllib.error.HTTPError as e:assert e.code==401
+              else:raise AssertionError('Missing key accepted')
+          assert isinstance(read(api+'/admin/snapshots')['backups'],list)
+          print('Y700_SCOPED_API_AND_ADMIN_VAULT_READY',flush=True)
+          PY
