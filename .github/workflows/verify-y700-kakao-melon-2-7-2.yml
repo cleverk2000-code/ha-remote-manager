@@ -1,4 +1,4 @@
-name: Verify Kakao-only music search on the upgraded Y700
+name: Verify Melon playback with restored dictionaries
 on:
   push:
     branches: [main]
@@ -35,7 +35,7 @@ jobs:
               return result.get("service_response",result)
           after=call("status",{})
           assert after["model"]=="TB320FC" and after["hardware_serial"]=="HA1XEY3J","Wrong tablet"
-          assert after.get("slideshow")=="versionName=2.7.2"
+          assert after.get("slideshow")=="versionName=2.7.3"
           print("DEVICE_APP_VERSION",after.get("slideshow","unknown"),flush=True)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
           assert json.loads(w.recv())["type"]=="auth_required"
@@ -108,10 +108,9 @@ jobs:
                 console.log("LOG_TRANSPORT",fetched.includes("Y700Melon"),fetched.split("\n").length);
                 return [...recorded(fetched)].filter(([l])=>!old.has(l)).map(([l,m])=>m);
               }
-              const diagnosis=await test("retirement_diagnostic",3500);
               const playback=await test("command",18000);
-              for(const m of [...new Set(diagnosis.concat(playback))])console.log("DEVICE_PROOF",m);
-              console.log("TARGET_LOOKUP",playback.some(m=>m.startsWith("RESOLVE_FOUND"))||diagnosis.includes("RECOVERY_RESOLVER ok=true"));
+              for(const m of [...new Set(playback)])console.log("DEVICE_PROOF",m);
+              console.log("TARGET_LOOKUP",playback.some(m=>m.startsWith("RESOLVE_FOUND")));
               console.log("TARGET_PLAYBACK",playback.some(m=>m.startsWith("TRACK_VERIFIED"))&&playback.some(m=>m.startsWith("PROBE command ok=true")));
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("MELON_LOG_READ_FAILED",e.name);process.exitCode=1});
