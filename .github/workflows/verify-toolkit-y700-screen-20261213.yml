@@ -98,12 +98,27 @@ jobs:
                 const r=await cmd(prefix+"shell dumpsys activity services "+slideshow,2300);
                 if(/ServiceRecord[^\n]*local\.y700\.googlevoice\//.test(r)){await cmd(prefix+"shell am force-stop "+slideshow,1300);paused=true;}
                 await open(source);
-                const d=await cmd(prefix+"shell uiautomator dump "+xml,6200);
-                assert(/dumped to:/.test(d),"Cannot identify current Firefox screen");
-                const u=await cmd(prefix+"shell cat "+xml,3300);
-                const confirm=detect(u);
+                let confirm=false,safe=false;
+                const get=(row,k)=>(row.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
+                for(let j=0;j<3;j++){
+                  await wake();
+                  const d=await cmd(prefix+"shell uiautomator dump "+xml,6200);
+                  if(!/dumped to:/.test(d))continue;
+                  const ui=await cmd(prefix+"shell cat "+xml,3300);
+                  const nodes=[...ui.matchAll(/<node\b[^>]*>/g)].map(m=>m[0]).filter(n=>get(n,"package")===pkg);
+                  confirm=detect(ui);
+                  const bar=nodes.find(n=>get(n,"resource-id")==="ADDRESSBAR_URL_BOX");
+                  safe=confirm||!!bar&&/github\.com\/xob0t\/Google-Photos-Toolkit/.test(get(bar,"text")+" "+get(bar,"content-desc"));
+                  console.log("INSTALL_SCREEN_CONTEXT",JSON.stringify({confirm,safe,ids:[...new Set(nodes.map(n=>get(n,"resource-id")).filter(Boolean))].slice(0,25)}));
+                  if(confirm)break;
+                  const cfr=nodes.find(n=>get(n,"resource-id")==="cfr.dismiss");
+                  if(cfr){
+                    const b=get(cfr,"bounds").match(/\d+/g)?.map(Number);
+                    if(b?.length===4){await wake();await cmd(prefix+"shell input tap "+((b[0]+b[2])>>1)+" "+((b[1]+b[3])>>1),1300);}
+                  }else if(j===0){await open(source+"?install=1");}
+                }
                 console.log("EXPECTED_INSTALL_PAGE",confirm);
-                assert(confirm,"Firefox is not showing the Tampermonkey confirmation page");
+                assert(safe,"Cannot verify the current Firefox page before screenshot");
                 assert(await focus(),"Firefox not foreground");
                 await cmd(prefix+"shell screencap -p "+file,2700);
                 const bytes=await cmd(prefix+"shell wc -c "+file,2000);
@@ -137,7 +152,7 @@ jobs:
                   const buttons=groups.filter(g=>/^(?:Install|Install Script|설치|설치하기|스크립트 설치)$/i.test(g.map(x=>x.t).join(" "))&&g.every(x=>x.c>=55));
                   console.log("SCREEN_BUTTON_RESULT",JSON.stringify({toolkit,installCandidateCount:buttons.length,explicitBlank:groups.length===0,
                     installWordMatches:groups.map(g=>g.map(x=>x.t).join(" ")).filter(t=>/install|설치|tampermonkey|toolkit/i.test(t)).slice(0,15).map(t=>t.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig,"[account]").slice(0,100))}));
-                  if(toolkit&&buttons.length===1&&await focus()){
+                  if(confirm&&toolkit&&buttons.length===1&&await focus()){
                     const b=buttons[0], x=Math.floor((Math.min(...b.map(q=>q.x))+Math.max(...b.map(q=>q.x+q.w)))/2),
                       y=Math.floor((Math.min(...b.map(q=>q.y))+Math.max(...b.map(q=>q.y+q.h)))/2);
                     await wake();await cmd(prefix+"shell input tap "+x+" "+y,2500);
