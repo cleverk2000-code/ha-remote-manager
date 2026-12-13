@@ -102,40 +102,17 @@ jobs:
                 private_db:"/data/user/"+user+"/com.bo.fotoo/databases",
                 private_de_cache:"/data/user_de/"+user+"/com.bo.fotoo/cache"
               };
-              const accessible=[];
-              for(const [k,p] of Object.entries(paths)){
-                const x=await run(prefix+"shell ls -A "+p);
-                const lines=x.split("\n").map(l=>l.trim()).filter(l=>l&&!l.includes("adb -s")&&!/^[^ ]*[:~][^ ]*[#$]$/.test(l));
-                const error=lines.find(l=>/^ls:/.test(l));
-                const state=error?(/Permission denied|Operation not permitted/i.test(error)?"denied":/No such file|not found/i.test(error)?"not_present":"error"):"listable";
-                console.log("CACHE_PATH_STATUS",k,state);
-                if(state==="listable"&&k!=="ext_root")accessible.push([k,p,false]);
-                if(k.startsWith("private_")&&as&&state==="denied"&&!k.includes("_de_"))accessible.push([k,p,true]);
-              }
-              if(accessible.length){
-                let results={files:0,jpeg:0,sqlite:0,captureDateMarkers:0};
-                const seen=new Set();
-                for(const [k,p,appUser] of accessible){
-                  const x=await run(prefix+"shell "+(appUser?"run-as com.bo.fotoo ":"")+"find "+p+" -maxdepth 3 -type f");
-                  const candidates=x.split("\n").map(l=>l.trim()).filter(l=>l.startsWith(p+"/")&&/^[A-Za-z0-9_./ +()-]+$/.test(l));
-                  const files=[...new Set(candidates)].filter(f=>!seen.has(f)).slice(0,6);
-                  console.log("READABLE_CANDIDATES",k,candidates.length,"sampled",files.length);
-                  for(const f of files){
-                    seen.add(f);results.files++;
-                    const prefixCat=appUser?"run-as com.bo.fotoo ":"";
-                    const sig=await shell(prefixCat+"head -c 16 "+qt(f)+" | od -An -tx1");
-                    const bytes=sig.split("\n").map(z=>z.trim()).find(z=>/^(?:[a-f0-9]{2}\s+){3,}[a-f0-9]{2}$/i.test(z));
-                    if(!bytes)continue;
-                    if(/^ff\s+d8\s+ff/i.test(bytes)){
-                      results.jpeg++;
-                      const meta=await shell(prefixCat+"head -c 65536 "+qt(f)+" | grep -aoE '[0-9]{4}:[0-9]{2}:[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' | wc -l");
-                      if(meta.split("\n").some(z=>/^\s*[1-9][0-9]*\s*$/.test(z)))results.captureDateMarkers++;
-                    }
-                    if(/^53\s+51\s+4c\s+69\s+74\s+65/i.test(bytes))results.sqlite++;
-                  }
-                }
-                console.log("CACHE_SAMPLE_SUMMARY",JSON.stringify(results));
-              }else console.log("CACHE_SAMPLE_SUMMARY",JSON.stringify({files:0,reason:"no_listable_cache_paths"}));
+              const root="/storage/emulated/"+user+"/Android/data/com.bo.fotoo";
+              const list=await run(prefix+"shell ls -A "+root);
+              assert(/\bfiles\b/.test(list)&&!/Permission denied|No such file/.test(list),"Shared Fotoo folder not available");
+              const worker=String.raw`for f; do h=$(od -An -N12 -tx1 "$f" 2>/dev/null | tr -d ' \n'); case "$h" in ffd8ff*) k=jpeg;; 89504e47*) k=png;; 52494646????????57454250) k=webp;; 47494638*) k=gif;; 53514c697465*) k=sqlite;; *66747970*) k=iso_bmff;; 7b*|5b*) k=json_like;; '') k=empty_or_unreadable;; *) k=other;; esac; d=0;m=0; if head -c 65536 "$f" 2>/dev/null | grep -aqE '[12][0-9]{3}[-:][01][0-9][:-][0-3][0-9][ T][0-2][0-9]:[0-5][0-9]'; then d=1; fi; if head -c 65536 "$f" 2>/dev/null | grep -aiqE 'DateTimeOriginal|photoTakenTime|timeTaken|dateTaken|captureTime|creationTime'; then m=1; fi; case "$f" in *.jpg|*.jpeg|*.JPG) e=jpeg;; *.webp) e=webp;; *.png) e=png;; *.json) e=json;; *.db|*.sqlite*) e=db;; *.xml) e=xml;; *.nomedia) e=nomedia;; *) e=other;; esac; printf 'CACHEFILE %s %s %s %s\n' "$k" "$e" "$d" "$m"; done`;
+              const remote="find "+root+" -maxdepth 6 -type f -exec sh -c "+qt(worker)+" sh {} +";
+              const stats=await cmd(prefix+"shell "+qt(remote),35000);
+              const rows=[...stats.matchAll(/^[ \t]*CACHEFILE ([a-z0-9_]+) ([a-z0-9_]+) ([01]) ([01])[ \t]*$/gm)];
+              const o={files:rows.length,signature:{},extension:{},dateLike:{},metadataKeys:{}};
+              for(const [,k,e,d,m] of rows){o.signature[k]=(o.signature[k]||0)+1;o.extension[e]=(o.extension[e]||0)+1;if(d==="1")o.dateLike[k]=(o.dateLike[k]||0)+1;if(m==="1")o.metadataKeys[k]=(o.metadataKeys[k]||0)+1;}
+              console.log("CACHE_FULL_SCAN",JSON.stringify(o));
+              assert(rows.length>0,"No file scan records; scan not verified");
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
           })().catch(e=>{console.error("CACHE_CHECK_FAILED",e.message);process.exitCode=1});
           JS
