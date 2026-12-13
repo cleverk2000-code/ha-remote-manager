@@ -81,39 +81,89 @@ jobs:
               const model=await run(prefix+"shell getprop ro.product.model");
               assert(serial.includes("HA1XEY3J")&&model.includes("TB320FC"),"Tablet identity not verified");
               console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
-              const tmp="/sdcard/photos_takeout_check.xml";
-              const url="https://takeout.google.com/settings/takeout/custom/photos";
+              const tmp="/sdcard/photos_takeout_check.xml", url="https://takeout.google.com/settings/takeout/custom/photos";
               const wake=async()=>{await cmd(prefix+"shell input keyevent KEYCODE_WAKEUP",850);await cmd(prefix+"shell wm dismiss-keyguard",850);};
+              const launch=async(pkg)=>await cmd(prefix+"shell monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1",2900);
               const get=(n,k)=>(n.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
-              let opened=false;
-              try{
+              const val=n=>(get(n.raw,"text")||get(n.raw,"content-desc")).replace(/&amp;/g,"&").trim();
+              const rid=n=>get(n.raw,"resource-id");
+              function parse(xml){const f=[],stack=[];for(const m of xml.matchAll(/<node\b[^>]*>|<\/node>/g)){const raw=m[0];if(raw==="</node>"){stack.pop();continue;}const n={raw,p:stack.at(-1),kids:[]};n.p?.kids.push(n);f.push(n);if(!raw.endsWith("/>"))stack.push(n);}return f;}
+              const bounds=n=>get(n.raw,"bounds").match(/\d+/g)?.map(Number);
+              let lastChrome=0, paused=false, created=false;
+              const original=await cmd(prefix+"shell dumpsys activity services local.y700.googlevoice",3000);
+              const svc=/ServiceRecord[^\n]*local\.y700\.googlevoice\//.test(original);
+              const getFocus=async()=>/mCurrentFocus=[^\n]*com\.android\.chrome\//.test(await cmd(prefix+"shell dumpsys window | grep mCurrentFocus",2000));
+              async function inspect(tag){
                 await wake();
-                const o=await cmd(prefix+"shell am start -a android.intent.action.VIEW -d "+url+" -p com.android.chrome",5500);
-                opened=/Starting: Intent/.test(o)&&!/unable to resolve|Error:/i.test(o);
-                console.log("TAKEOUT_LAUNCH",opened);
-                if(!opened){const a=await cmd(prefix+"shell cmd package resolve-activity --brief -a android.intent.action.VIEW -d "+url,2500);console.log("BROWSER_HANDLER",JSON.stringify(a.split("\n").map(l=>l.trim()).filter(l=>/^[a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$]+$/.test(l))));}
-                else for(let i=0;i<3;i++){
-                  await wake();
-                  const dump=await cmd(prefix+"shell uiautomator dump "+tmp,6200);
-                  if(!/dumped to:/.test(dump)){console.log("TAKEOUT_DUMP_FAILED",i);continue;}
-                  const xml=await cmd(prefix+"shell cat "+tmp,3300);
-                  const ns=[...xml.matchAll(/<node\b[^>]*>/g)].map(m=>m[0]);
-                  const pkg=[...new Set(ns.map(n=>get(n,"package")).filter(Boolean))];
-                  const candidates=ns.map(n=>({t:(get(n,"text")||get(n,"content-desc")).replace(/&amp;/g,"&"),b:get(n,"bounds"),rid:get(n,"resource-id"),cl:get(n,"clickable"),checked:get(n,"checked")}));
-                  const flags={
-                    ownerEmailVisible:/cleverk2000@gmail\.com/i.test(xml),
-                    googleSignIn:candidates.some(n=>/^(?:sign in|로그인|enter your password|비밀번호 입력|이메일 또는 휴대전화)$/i.test(n.t.trim())),
-                    datasetPhotos:candidates.some(n=>/^(?:Google Photos|Google 포토)$/i.test(n.t.trim())),
-                    takeout:candidates.some(n=>/takeout|데이터 다운로드|download your data/i.test(n.t)),
-                    accountChooser:candidates.some(n=>/choose an account|계정 선택/i.test(n.t)),
-                    firstRun:candidates.some(n=>/^(?:use without an account|계정 없이 사용|accept & continue|동의 및 계속)$/i.test(n.t.trim())),
-                  };
-                  const t=candidates.filter(x=>/takeout|google photos|google 포토|next step|다음 단계|select data|포함할 데이터|deselect|선택 해제|create export|내보내기|frequency|빈도|zip|delivery method|전송 방법|album|앨범|google account|google 계정|sign in|로그인|choose an account|use without an account/i.test(x.t)).slice(0,36).map(n=>({...n,t:n.t.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig,"[account]")}));
-                  console.log("TAKEOUT_UI",i,JSON.stringify({pkg,total:ns.length,flags,controls:t}));
-                  if(flags.datasetPhotos||flags.googleSignIn||flags.accountChooser||flags.firstRun)break;
+                const d=await cmd(prefix+"shell uiautomator dump "+tmp,6200);
+                if(!/dumped to:/.test(d)){console.log("TAKEOUT_DUMP_FAILED",tag);lastChrome=0;return [];}
+                const xml=await cmd(prefix+"shell cat "+tmp,3200);
+                const f=parse(xml).filter(n=>get(n.raw,"package")==="com.android.chrome");
+                lastChrome=f.length?Date.now():0;
+                const allowed=/takeout\.google\.com|google photos|google 포토|다음 단계|next step|선택 해제|deselect|create export|내보내기 생성|내보내기 만들기|frequency|빈도|^zip$|^2\s*gb$|delivery method|전송 방법|selected|[\d,]+\s*개.*선택|선택된|export once|한 번 내보내기|1회 내보내기|다운로드 링크|download link|manage.*export|내보내기 관리|google.*(?:복사본|copy)|sign in|로그인|starting|만드는 중|생성 중|복사.*만들고/i;
+                const t=f.map(n=>({t:val(n),checked:get(n.raw,"checked"),bounds:bounds(n)})).filter(x=>allowed.test(x.t)).slice(0,25).map(n=>({...n,t:n.t.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig,"[account]")}));
+                console.log("PORTAL_UI",tag,JSON.stringify({total:f.length,controls:t,
+                   signIn:f.some(n=>/^accounts\.google\.com/.test(val(n))),
+                   doc:f.some(n=>get(n.raw,"class")==="android.webkit.WebView")}));
+                return f;
+              }
+              function pick(f,re){return f.find(n=>re.test(val(n)));}
+              async function tap(n){
+                if(!n||!lastChrome||Date.now()-lastChrome>16000)return false;
+                const actual=[n,n.p,n.p?.p].filter(Boolean).find(n=>get(n.raw,"clickable")==="true"&&bounds(n)?.length===4)||n;
+                const b=bounds(actual);
+                if(!b||b.length!==4||b[2]<=b[0]||b[3]<=b[1])return false;
+                await cmd(prefix+"shell input tap "+((b[0]+b[2])>>1)+" "+((b[1]+b[3])>>1),2300);
+                return true;
+              }
+              const nextRe=/^(?:Next step|다음 단계)$/i, createRe=/^(?:Create export|내보내기 생성|내보내기 만들기)$/i;
+              const photosRe=/^(?:Google Photos|Google 포토)$/i;
+              const portal=f=>f.some(n=>/^takeout\.google\.com(?:\/|$)/i.test(val(n)));
+              const matchOne=f=>f.some(n=>/(?:\b1 of \d+ (?:products? )?selected\b|\b1 (?:product|service) selected\b|(?:\d+\s*개\s*중\s*)?(?<!\d)1\s*개(?:의 제품|의 서비스)?\s*선택됨|(?<!\d)1\s*개(?:의 제품|의 서비스)?\s*선택됨\s*\/\s*\d+)/i.test(val(n)));
+              async function scroll(f){
+                const w=f.find(n=>get(n.raw,"class")==="android.webkit.WebView")||f.find(n=>get(n.raw,"scrollable")==="true");
+                const z=w&&bounds(w);
+                if(!z||z[3]-z[1]<200)return false;
+                const x=Math.round(z[0]+(z[2]-z[0])*.76);
+                await cmd(prefix+"shell input swipe "+x+" "+Math.round(z[1]+(z[3]-z[1])*.82)+" "+x+" "+Math.round(z[1]+(z[3]-z[1])*.29)+" 480",1500);
+                return true;
+              }
+              try{
+                if(svc){await cmd(prefix+"shell am force-stop local.y700.googlevoice",1450);paused=true;}
+                console.log("SLIDESHOW_TEMPORARILY_PAUSED",paused);
+                await wake();
+                await cmd(prefix+"shell am start -a android.intent.action.VIEW -d "+url+" -p com.android.chrome",4100);
+                let f=[];
+                for(let j=0;j<3;j++){
+                  f=await inspect("initial_"+j);
+                  if(f.length&&portal(f)&&f.length>36)break;
+                  if(!f.length)await launch("com.android.chrome");
+                }
+                let photos=!!pick(f,photosRe),one=matchOne(f);
+                for(let j=0;j<4&&portal(f)&&!pick(f,nextRe);j++){
+                  if(!await scroll(f))break;f=await inspect("scroll_"+j);photos=photos||!!pick(f,photosRe);one=one||matchOne(f);
+                }
+                photos=photos||!!pick(f,photosRe);one=one||matchOne(f);
+                const n=pick(f,nextRe);
+                const verified=portal(f)&&photos&&one&&!!n;
+                console.log("VERIFIED_PHOTOS_SCOPE",JSON.stringify({photos,one,verified}));
+                if(verified&&await tap(n)){
+                  f=await inspect("export_options");
+                  const cp=pick(f,createRe);
+                  const once=f.some(n=>/^(?:Export once|한 번 내보내기|1회 내보내기)$/i.test(val(n)));
+                  const email=f.some(n=>/send download link via email|이메일.*다운로드 링크|다운로드 링크.*이메일/i.test(val(n)));
+                  const zip=f.some(n=>/^\.?zip$/i.test(val(n)));
+                  console.log("EXPORT_OPTIONS",JSON.stringify({once,email,zip,button:!!cp}));
+                  if(portal(f)&&once&&email&&zip&&cp&&await tap(cp)){
+                    created=true;
+                    f=await inspect("after_submit");
+                    const success=f.some(n=>/Google is creating a copy|export in progress|Google에서.*복사본.*만들|내보내기.*진행 중|데이터.*만드는 중/i.test(val(n)));
+                    console.log("EXPORT_REQUEST_RESULT",JSON.stringify({clicked:true,confirmed:success}));
+                  }
                 }
               }finally{
-                await cmd(prefix+"shell rm -f "+tmp,1100);
+                await cmd(prefix+"shell rm -f "+tmp,1000);
+                if(paused){await wake();await launch("local.y700.googlevoice");const after=await cmd(prefix+"shell dumpsys activity services local.y700.googlevoice",2700);console.log("SLIDESHOW_RESTORE",/ServiceRecord[^\n]*local\.y700\.googlevoice\//.test(after));}
               }
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
           })().catch(e=>{console.error("TAKEOUT_CHECK_FAILED",e.message);process.exitCode=1});
