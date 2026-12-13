@@ -142,13 +142,19 @@ jobs:
                 console.log("BENCH_TRANSFER_SHA_MATCH",hashFound);
                 if(!hashFound)throw Error("Digest mismatch staging helper");
                 installRequested=true;
-                const installed=await cmd("shell pm install -t "+filename+".apk",25000);
-                console.log("TEMP_BENCH_HELPER_INSTALLED",/\bSuccess\b/.test(installed));
+                let installed=await cmd("shell pm install -t "+filename+".apk",25000);
                 if(!/\bSuccess\b/.test(installed)){
-                  const fail=installed.match(/INSTALL_FAILED_[A-Z_]+/)?.[0]||"unknown";
-                  console.log("TEMP_INSTALL_STATUS",fail);
-                  throw Error("Helper installation failed");
+                  const compact=s=>s.split("\n").map(l=>l.trim().slice(0,210)).filter(Boolean).slice(-10);
+                  console.log("BENCH_INSTALL_PM_DIAG",JSON.stringify(compact(installed)));
+                  if(/not allowed|permission denial|permission denied|denied by|blocked|not permitted|SecurityException|restricted/i.test(installed))
+                    throw Error("Temporary package installation was denied on the device");
+                  installed=await cmd("shell cmd package install -t --user 0 "+filename+".apk",25000);
+                  if(!/\bSuccess\b/.test(installed))console.log("BENCH_INSTALL_CMD_DIAG",JSON.stringify(compact(installed)));
                 }
+                const pkg=await cmd("shell pm path "+probe,9000);
+                const packagePresent=/\/base\.apk/.test(pkg);
+                console.log("TEMP_BENCH_HELPER_INSTALLED",packagePresent);
+                if(!packagePresent)throw Error("Temporary helper installation did not complete");
                 const out=await cmd("shell am instrument --no-restart -w -r "+runner,215000);
                 const decoded=new Map();
                 for(const v of out.matchAll(/(?:INSTRUMENTATION_STATUS: )?y700_case=([A-Za-z0-9+/=]+)/g)){
