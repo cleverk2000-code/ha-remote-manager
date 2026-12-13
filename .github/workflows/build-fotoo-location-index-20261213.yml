@@ -243,23 +243,31 @@ jobs:
                   return {size:m?Number(m[1]):null, missing:/no such file/i.test(out), denied:/permission denied/i.test(out)};
                 };
                 let prepared=false;
-                const suffixes=[s=>"'"+s+"'",s=>'"'+s+'"',s=>s.replace(/>/g,"\\>")];
-                const first=b64.slice(0,1000);
-                for(const wrap of suffixes){
-                  await cmd(prefix+"shell "+wrap("echo "+first+" > "+staging+".b64"),850);
+                const payload=b64.match(/.{1,120}/g);
+                const one=payload[0];
+                const diagnose=s=>s.split("\n").filter(x=>x.trim()&&!x.includes(one)&&!/HA_TOKEN|authorization|access_token/i.test(x)).slice(-3).map(x=>x.trim().slice(0,160));
+                const wrapOptions=[
+                  s=>"'"+s+"'",
+                  s=>'"'+s+'"',
+                  s=>s.replace(/>/g,"\\>"),
+                  s=>"\\"+s.replace(/ /g,"\\ ").replace(/>/g,"\\>"),
+                ];
+                await cmd(prefix+"shell touch "+staging+".b64",850);
+                console.log("DIRECT_TOUCH",JSON.stringify(await wsize(staging+".b64")));
+                for(const wrap of wrapOptions){
+                  const sent=await cmd(prefix+"shell "+wrap("echo "+one+" > "+staging+".b64"),900);
                   const size=await wsize(staging+".b64");
-                  console.log("ADB_TRANSFER_PROBE",JSON.stringify(size));
-                  if(size.size!==first.length+1)continue;
-                  for(let i=1000;i<b64.length;i+=1000){
-                    await cmd(prefix+"shell "+wrap("echo "+b64.slice(i,i+1000)+" >> "+staging+".b64"),450);
+                  console.log("ADB_TRANSFER_PROBE",JSON.stringify({size,diag:diagnose(sent)}));
+                  if(size.size!==one.length+1)continue;
+                  for(let i=1;i<payload.length;i++){
+                    await cmd(prefix+"shell "+wrap("echo "+payload[i]+" >> "+staging+".b64"),160);
                   }
-                  const expected=b64.length+Math.ceil(b64.length/1000);
                   const written=await wsize(staging+".b64");
-                  if(written.size!==expected){console.log("ADB_TRANSFER_LENGTH_MATCH",false);continue;}
-                  await cmd(prefix+"shell "+wrap("base64 -d "+staging+".b64 > "+staging+".jar"),1350);
+                  console.log("ADB_TRANSFER_LENGTH_MATCH",written.size===b64.length+payload.length,written.size);
+                  if(written.size!==b64.length+payload.length)continue;
+                  await cmd(prefix+"shell "+wrap("base64 -d "+staging+".b64 > "+staging+".jar"),1300);
                   const writtenJar=await wsize(staging+".jar");
                   if(writtenJar.size===binary.length){prepared=true;break;}
-                  console.log("ADB_DECODE_LENGTH_MATCH",false);
                 }
                 assert(prepared,"On-device importer transfer could not be verified");
                 await cmd(prefix+"shell chmod 400 "+staging+".jar",1200);
