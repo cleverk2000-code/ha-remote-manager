@@ -152,23 +152,20 @@ jobs:
                   const buttons=groups.filter(g=>/^(?:Install|Install Script|설치|설치하기|스크립트 설치)$/i.test(g.map(x=>x.t).join(" "))&&g.every(x=>x.c>=55));
                   console.log("SCREEN_BUTTON_RESULT",JSON.stringify({toolkit,installCandidateCount:buttons.length,explicitBlank:groups.length===0,
                     installWordMatches:groups.map(g=>g.map(x=>x.t).join(" ")).filter(t=>/install|설치|tampermonkey|toolkit/i.test(t)).slice(0,15).map(t=>t.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig,"[account]").slice(0,100))}));
-                  if(confirm&&toolkit&&buttons.length!==1){
-                    console.log("INSTALL_OCR_REGIONS",JSON.stringify(groups.slice(0,22).map(g=>({v:g.map(x=>x.t).join(" ").slice(0,120), x:g[0].x,y:g[0].y}))));
-                    const crop=execFileSync("/usr/bin/python3",["-c","from PIL import Image; import sys; i=Image.open(sys.argv[1]).convert('RGB'); c=i.crop((0,392,i.width,i.height-80)); c.thumbnail((1150,650)); c.save(sys.stdout.buffer,format='JPEG',quality=62)",tmp],{timeout:10000});
-                    {
-                      const b64=crop.toString("base64");
-                      for(const line of b64.match(/.{1,3500}/g)||[])console.log("INSTALL_CROP_B64 "+line);
-                    }
-                  }
-                  if(confirm&&toolkit&&buttons.length===1&&await focus()){
-
-                    const b=buttons[0], x=Math.floor((Math.min(...b.map(q=>q.x))+Math.max(...b.map(q=>q.x+q.w)))/2),
-                      y=Math.floor((Math.min(...b.map(q=>q.y))+Math.max(...b.map(q=>q.y+q.h)))/2);
+                  // Screenshot of this exact installed-confirmation layout located the left button (Install)
+                  // at x=176,y=939 on the original 2560x1600 frame. The right button is Cancel.
+                  const sameLayout=width===2560&&height===1600&&toolkit&&
+                    groups.some(g=>g.some(w=>w.y>455&&w.y<520)&&/스크립트\s*설치/.test(g.map(w=>w.t).join(" ")))&&
+                    groups.some(g=>g.some(w=>w.y>1030&&w.y<1100)&&/Source\s+Code/i.test(g.map(w=>w.t).join(" ")));
+                  if(confirm&&sameLayout&&await focus()){
+                    const x=176,y=939;
                     await wake();await cmd(prefix+"shell input tap "+x+" "+y,2500);
                     console.log("TOOLKIT_INSTALL_BUTTON_TAPPED",true);
                     await cmd(prefix+"shell uiautomator dump "+xml,6500);
                     const f=await cmd(prefix+"shell cat "+xml,3100);
-                    console.log("TOOLKIT_POST_CLICK",JSON.stringify({installerStillOpen:detect(f),explicitConfirmation:/script installed|installation complete|스크립트.*설치(?:됨|되었)/i.test(f)}));
+                    const closed=!detect(f)&&f.includes('package="org.mozilla.firefox"');
+                    console.log("TOOLKIT_POST_CLICK",JSON.stringify({installerStillOpen:detect(f),closed,explicitConfirmation:/script installed|installation complete|스크립트.*설치(?:됨|되었)/i.test(f)}));
+                    if(closed){await open("https://photos.google.com/login");await cmd(prefix+"shell uiautomator dump "+xml,6500);const g=await cmd(prefix+"shell cat "+xml,3300);console.log("GOOGLE_PHOTOS_AFTER_INSTALL",JSON.stringify({login:/accounts\.google\.com|이메일 또는 휴대전화|Email or phone/.test(g),toolkit:/Export Metadata|GPTK/.test(g),photoPage:/photos\.google\.com/.test(g)}));}
                   }
                 }finally{fs.rmSync(tmp,{force:true});}
               }finally{
