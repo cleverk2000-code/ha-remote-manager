@@ -1,4 +1,4 @@
-name: Install Y700 2.7.3 and verify pronunciation assets load
+name: Install and test Y700 2.7.4 with bounded search stages
 on:
   push:
     branches: [main]
@@ -33,8 +33,8 @@ jobs:
               with opener.open(req,timeout=220) as response:
                   result=json.load(response)
               return result.get("service_response",result)
-          target="versionName=2.7.3"
-          allowed={"versionName=2.7.2",target}
+          target="versionName=2.7.4"
+          allowed={"versionName=2.7.2","versionName=2.7.3",target}
           def status():
               s=call("status",{})
               assert s["model"]=="TB320FC" and s["hardware_serial"]=="HA1XEY3J","Wrong tablet; refusing installation"
@@ -51,7 +51,7 @@ jobs:
               print("BEFORE_VERSION",before["slideshow"],flush=True)
               if before["slideshow"]==target:break
               try:
-                  result=call("install_apk",{"version":"2.7.3","confirm":True})
+                  result=call("install_apk",{"version":"2.7.4","confirm":True})
                   assert result.get("installed") is True,"Installation not confirmed"
               except (urllib.error.URLError,TimeoutError) as e:
                   # The bridge refuses missing, unsigned or invalid releases.
@@ -64,7 +64,7 @@ jobs:
           else:raise RuntimeError("Installation not verified before deadline")
           after=status()
           assert after["slideshow"]==target
-          print("APK_INSTALLED_VERIFIED 2.7.3",flush=True)
+          print("APK_INSTALLED_VERIFIED 2.7.4",flush=True)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
           assert json.loads(w.recv())["type"]=="auth_required"
           w.send(json.dumps({"type":"auth","access_token":token}))
@@ -136,11 +136,13 @@ jobs:
                 console.log("LOG_TRANSPORT",fetched.includes("Y700Melon"),fetched.split("\n").length);
                 return [...recorded(fetched)].filter(([l])=>!old.has(l)).map(([l,m])=>m);
               }
-              const diagnosis=await test("retirement_diagnostic",10000);
-              for(const m of [...new Set(diagnosis)])console.log("DEVICE_PROOF",m);
-              const loaded=diagnosis.includes("MELON_ASSET_LOAD_VERIFIED");
-              console.log("Y700_PRONUNCIATION_ASSETS_VERIFIED",loaded);
-              if(!loaded)process.exitCode=2;
+              const playback=await test("command",18500);
+              for(const m of [...new Set(playback)])console.log("DEVICE_PROOF",m);
+              const found=playback.some(m=>m.startsWith("RESOLVE_FOUND"));
+              const played=playback.some(m=>m.startsWith("TRACK_VERIFIED"))&&playback.some(m=>m.startsWith("PROBE command ok=true"));
+              console.log("Y700_REQUESTED_TRACK_LOOKUP_VERIFIED",found);
+              console.log("Y700_REQUESTED_TRACK_PLAYBACK_VERIFIED",played);
+              if(!found||!played)process.exitCode=2;
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("MELON_RECOVERY_DEVICE_VERIFICATION_FAILED",e.name);process.exitCode=1});
           JS
