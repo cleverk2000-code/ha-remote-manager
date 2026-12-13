@@ -217,15 +217,20 @@ jobs:
               const nonce=String(Date.now());
               const staging=dir+"/import-"+nonce;
               const status=staging+".status";
-              const setup=await cmd(prefix+"shell 'umask 077; mkdir -p "+dir+"; chmod 700 "+dir+"; test -d "+dir+" && echo FOTOO_LOCAL_DIR_READY'",2300);
-              assert(setup.split("\n").some(l=>l.trim()==="FOTOO_LOCAL_DIR_READY"),"Private directory not ready");
+              await cmd(prefix+"shell mkdir -p "+dir,1100);
+              await cmd(prefix+"shell chmod 700 "+dir,1100);
+              const setup=await cmd(prefix+"shell ls -ld "+dir,2200);
+              if(!/drwx------[^\n]+fotoo-index/.test(setup)){console.log("LOCAL_DIR_DIAG",JSON.stringify({permission:/permission denied/i.test(setup),missing:/no such file/i.test(setup),found:/drwx/.test(setup),response:setup.length}));}
+              assert(/drwx------[^\n]+fotoo-index/.test(setup),"Private directory not ready");
               const binary=fs.readFileSync("/tmp/fotoo-import/import.jar");
               const b64=binary.toString("base64");
               try{
                 for(let i=0;i<b64.length;i+=1500){
                   await cmd(prefix+"shell 'umask 077; echo "+b64.slice(i,i+1500)+" "+(i?">>":">")+" "+staging+".b64'",350);
                 }
-                const verify=await cmd(prefix+"shell 'umask 077; base64 -d "+staging+".b64 > "+staging+".jar && chmod 400 "+staging+".jar && wc -c "+staging+".jar'",2200);
+                await cmd(prefix+"shell 'base64 -d "+staging+".b64 > "+staging+".jar'",1600);
+                await cmd(prefix+"shell chmod 400 "+staging+".jar",1000);
+                const verify=await cmd(prefix+"shell wc -c "+staging+".jar",2200);
                 const actual=verify.split("\n").map(l=>l.trim().match(/^(\d+)\s+\/data\/local\/tmp\/fotoo-index\/import-\d+\.jar$/)).find(Boolean);
                 assert(actual&&Number(actual[1])===binary.length,"On-device importer size mismatch");
                 await cmd(prefix+"shell 'umask 077; nohup env CLASSPATH="+staging+".jar app_process /system/bin FotooImport > "+status+" 2>&1 </dev/null &'",1800);
