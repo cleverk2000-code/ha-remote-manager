@@ -1,0 +1,170 @@
+name: Activate approved Phone Geopense receiver and verify Home Assistant recovery
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/activate-fotoo-phone-receiver.yml']
+permissions: {}
+concurrency:
+  group: ha-voice-addon
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && (test -x /usr/bin/google-chrome || npx playwright install chromium)
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=270,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def unwrap(r):return r.get("data",r)
+          def sup(endpoint,method="get",data=None,timeout=30):
+              args=dict(endpoint=endpoint,method=method,timeout=timeout)
+              if data is not None:args["data"]=data
+              return unwrap(ws("supervisor/api",**args))
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
+          info=sup("/addons/core_ssh/info")
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:
+              session=ws("hassio/ingress/session",slug="core_ssh")["session"]
+          except RuntimeError:
+              session=sup("/ingress/session","post",{})["session"]
+          assert isinstance(session,str) and len(session)>10
+          with open("/tmp/y700-ingress.json","w") as f:
+              json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          print("INGRESS_SESSION_CREATED",flush=True)
+          w.close()
+          PY
+          cat > /tmp/fotoo-stage.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),crypto=require("node:crypto"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const target="/config/custom_components/fotoo_phone", stage=target+".stage-"+Date.now();
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
+            try{
+              const context=await browser.newContext();
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="";
+              page.on("websocket",sock=>sock.on("framereceived",f=>{data=(data+String(f.payload)).slice(-300000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              let n=0;
+              async function command(cmd,loops=32){
+                const tail=(++n)+"_"+crypto.randomBytes(5).toString("hex");
+                const marker="FOTOO_STAGE_OK_"+tail;
+                await page.keyboard.insertText(cmd+" && printf '\\nFOTOO_STAGE_OK_%s\\n' '"+tail+"'");
+                await page.keyboard.press("Enter");
+                for(let i=0;i<loops&&!data.includes(marker);i++)await page.waitForTimeout(250);
+                assert(data.includes(marker),"Terminal step "+n+" not verified");
+              }
+              const confPath="/config/configuration.yaml", backup="/config/configuration.yaml.fotoo-phone-pre-enable.bak";
+              await command("test -r "+target+"/manifest.json && test -r "+target+"/__init__.py && test -r "+target+"/inbox.py && test -f "+confPath);
+              await command("if grep -Eq '^fotoo_phone[[:space:]]*:' "+confPath+"; then :; else test ! -e "+backup+" && cp -p "+confPath+" "+backup+" && printf '\\nfotoo_phone: {}\\n' >> "+confPath+"; fi");
+              await command("if ha core check >/tmp/fotoo-phone-core-check.log 2>&1; then :; else if test -f "+backup+"; then cp -p "+backup+" "+confPath+"; fi; false; fi",600);
+              console.log("FOTOO_RECEIVER_CONFIG_VALIDATED");
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("FOTOO_STAGE_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/fotoo-stage.cjs
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > /tmp/fotoo-pair.pub <<'PUBLIC'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAp5Fae0LVbaWgjX+qQXhN
+          cHnXtGuwCsc7otYYb7sG1m761OEI1+1kt+eQRvx8a0CF6IroRVaLFB/mop5HwXor
+          wBQoZLTMvOq2dltuJiwBULfjKfUgyPlvtir1X45x5SqCPDRv3zPSi05FviGUGS0+
+          oIMMNhyjfo94A4UVj4BIDMI710W9iOtPGLLRv6AJ2FtHBzIQCN/hS2WhP3AlZn+J
+          qD2YvmKS1pUJz/FkYqluY8ovX5UsfJFQ5T5tccWPGPng39hMUWIXc2Bq+LBgFjuc
+          wxHDXK/ix0f16mRc19i2cqbVGgI4CsEB7Hd3VLuQyxtONB88LgEekCQ/NzT6tOOw
+          06+AfhEsPvS+egE9oXXxRq9nhJYAN7iX7CuIX076Clh9hRzPudtJxTuQT6MUfBn7
+          yXk6su9LI+NEmeGNBJZzK0wFGKAVO60N8loyDR1aYQl9ksophA49lVUFNlmXi8nL
+          uECM1QbqeC/j0/yvzTTg5NOquOHE5i70TWjrfVD4iUMJAgMBAAE=
+          -----END PUBLIC KEY-----
+          PUBLIC
+          python3 -u - <<'PY'
+          import base64,json,os,re,subprocess,time,urllib.error,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          base="https://"+u.netloc
+          def call(path, data=None, auth=True, headers=None, timeout=18):
+              hdr={"Content-Type":"application/json"}
+              if auth:hdr["Authorization"]="Bearer "+token
+              if headers:hdr.update(headers)
+              req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers=hdr)
+              with opener.open(req,timeout=timeout) as r:
+                  return json.load(r)
+          def svc(name):
+              return call("/api/services/fotoo_phone/"+name+"?return_response",{}).get("service_response",{})
+          def params():
+              cfg=call("/api/config")
+              if cfg.get("state")!="RUNNING":return False
+              return any(s.get("domain")=="fotoo_phone" and {"status","pair"}<=set(s.get("services",{})) for s in call("/api/services"))
+          if not params():
+              states=call("/api/states")
+              busy=sum(1 for s in states if s["entity_id"].startswith(("automation.","script.")) and s.get("attributes",{}).get("current",0)>0)
+              print("OWNER_APPROVED_CORE_RESTART",busy,flush=True)
+              try:call("/api/services/homeassistant/restart",{},timeout=24)
+              except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):pass
+              for i in range(38):
+                  time.sleep(5)
+                  try:
+                      if params(): break
+                  except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError): pass
+              else: raise RuntimeError("Core or registered receiver did not return")
+          print("FOTOO_CORE_RUNNING",flush=True)
+          count=svc("status").get("photos")
+          assert isinstance(count,int) and count>=0
+          print("FOTOO_INBOX_COUNT",count,flush=True)
+          try:call("/api/fotoo_phone/v1/ingest",{"photos":[]},auth=False)
+          except urllib.error.HTTPError as e:assert e.code==401,"Unauthenticated receiver test failed"
+          else:raise RuntimeError("Unauthenticated receiver did not reject request")
+          print("FOTOO_INVALID_KEY_REJECTED",flush=True)
+          pairing=svc("pair").get("pairing","")
+          _,sep,key=pairing.rpartition("|")
+          assert sep and re.fullmatch("[a-f0-9]{64}",key),"Pairing endpoint was not available"
+          path="/api/fotoo_phone/v1/ingest"
+          try:call(path,{"photos":[]},auth=False,headers={"X-Fotoo-Key":key})
+          except urllib.error.HTTPError as e:assert e.code==400,"Authorized validation test failed"
+          else:raise RuntimeError("Empty payload should not be committed")
+          assert svc("status").get("photos")==count
+          text=(base+path+"|"+key).encode()
+          encrypted=subprocess.run(["openssl","pkeyutl","-encrypt","-pubin","-inkey","/tmp/fotoo-pair.pub","-pkeyopt","rsa_padding_mode:oaep","-pkeyopt","rsa_oaep_md:sha256"],input=text,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+          print("FOTOO_PAIR_SEALED",base64.b64encode(encrypted).decode(),flush=True)
+          PY
