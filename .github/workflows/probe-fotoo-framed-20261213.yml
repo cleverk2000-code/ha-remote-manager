@@ -57,8 +57,11 @@ jobs:
             try{
               const context=await browser.newContext({viewport:{width:1280,height:800}});
               await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
-              const page=await context.newPage();let data="";
-              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-250000)}));
+              const page=await context.newPage();let data="";const decoder=new TextDecoder();
+              page.on("websocket",s=>s.on("framereceived",f=>{
+                const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-250000);
+              }));
               assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
               const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
               await page.waitForTimeout(1200);await input.focus();
