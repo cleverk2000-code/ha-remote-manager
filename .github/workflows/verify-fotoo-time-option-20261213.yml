@@ -114,12 +114,21 @@ jobs:
                 let f=await inspect("initial");dates(f);
                 if(timeValues.size){verified=true;console.log("TIME_OPTION","already_visible");}
                 else{
-                  let settings=select(f,/^(settings|설정|設定)$/i,/^(?:iv|tv|btn|layout|ll)_.*settings|^settings$/i);
+                  const settingNode=f=>select(f,/^(?:settings?|preferences|설정|設定)$/i,/(?:settings|preferences|gear)/i);
+                  const purePhoto=f=>f.some(n=>rid(n)==="image")&&!f.some(n=>/^(control_wall|layout_stream_google_photos|premium_header)$/i.test(rid(n)));
+                  const close=f.find(n=>rid(n)==="iv_btn_close")&&f.some(n=>rid(n)==="premium_header")?f.find(n=>rid(n)==="iv_btn_close"):null;
+                  if(close&&await tap(close))f=await inspect("premium_closed");
+                  let settings=settingNode(f);
                   const photo=f.find(n=>rid(n)==="image");
-                  if(!settings&&photo&&await tap(photo)){touchedMenu=true;f=await inspect("menu");settings=select(f,/^(settings|설정|設定)$/i,/^(?:iv|tv|btn|layout|ll)_.*settings|^settings$/i);}
-                  if(!settings){
-                    const scroll=f.find(n=>get(n.raw,"scrollable")==="true");const b=scroll&&box(scroll);
-                    if(b?.length===4&&await focus()){const x=(b[0]+b[2])>>1;await cmd(prefix+"shell input swipe "+x+" "+Math.round(b[1]+(b[3]-b[1])*.80)+" "+x+" "+Math.round(b[1]+(b[3]-b[1])*.28)+" 380",1250);f=await inspect("menu_scrolled");settings=select(f,/^(settings|설정|設定)$/i,/^(?:iv|tv|btn|layout|ll)_.*settings|^settings$/i);}
+                  if(!settings&&photo&&purePhoto(f)&&await tap(photo)){touchedMenu=true;f=await inspect("menu");settings=settingNode(f);}
+                  for(let k=0;!settings&&k<3;k++){
+                    const scroll=f.find(n=>rid(n)==="scrollView")||f.find(n=>get(n.raw,"scrollable")==="true")||f.find(n=>rid(n)==="control_wall");
+                    const b=scroll&&box(scroll);
+                    if(!b||b.length!==4||b[3]-b[1]<100||!await focus())break;
+                    touchedMenu=true;
+                    const x=Math.round(b[0]+(b[2]-b[0])*.75);
+                    await cmd(prefix+"shell input swipe "+x+" "+Math.round(b[1]+(b[3]-b[1])*.86)+" "+x+" "+Math.round(b[1]+(b[3]-b[1])*.15)+" 420",1200);
+                    f=await inspect("menu_scroll_"+k);settings=settingNode(f);
                   }
                   if(settings&&await tap(settings)){nav=true;f=await inspect("settings");}
                   for(const [tag,re,ids] of [
@@ -148,6 +157,8 @@ jobs:
                   if(nav||touchedMenu)for(let j=0;j<4;j++){
                     if(!await focus())break;
                     const screen=await inspect("return_"+j);dates(screen);
+                    const close=screen.find(n=>rid(n)==="iv_btn_close")&&screen.some(n=>rid(n)==="premium_header")?screen.find(n=>rid(n)==="iv_btn_close"):null;
+                    if(close&&await tap(close))continue;
                     const img=screen.some(n=>rid(n)==="image");
                     const visibleMenu=screen.some(n=>/^(control_wall|tv_section_title_photo_streams|layout_stream_google_photos)$/i.test(rid(n)));
                     if(img&&!visibleMenu)break;
