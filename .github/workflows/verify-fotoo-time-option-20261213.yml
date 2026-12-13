@@ -112,7 +112,7 @@ jobs:
               }
               function select(f,re,id){return f.find(n=>re.test(val(n)))||f.find(n=>id?.test(rid(n)));}
               const isSwitcher=n=>get(n.raw,"checkable")==="true"||get(n.raw,"class").endsWith("Switch");
-              const matchesTime=t=>/^(?:Time Taken|Date Taken|Capture Time|Date\/Time Taken|촬영\s*(?:날짜(?:\s*및\s*시간)?|일시|시각|시간)|撮影日時)$/i.test(t);
+              const matchesTime=t=>/^(?:Show (?:Photo )?Time Taken|Time Taken|Date Taken|Capture Time|Date\/Time Taken|촬영\s*(?:날짜(?:\s*및\s*시간)?|일시|시각|시간)|撮影日時)$/i.test(t);
               function getSwitch(n){for(let p=n,i=0;p&&i<4;p=p.p,i++){const q=[p];const matches=[];while(q.length&&q.length<90){const x=q.shift();if(isSwitcher(x))matches.push(x);q.push(...x.kids);}if(matches.length===1)return matches[0];if(matches.length>1)return null;}return null;}
               const timeValues=new Set();
               function dates(nodes){let a=0;for(const n of nodes){if(rid(n)!=="tv_photo_time_taken")continue;a++;const v=val(n);if(/\d{4}/.test(v)&&/\d{1,2}:\d{2}/.test(v))timeValues.add(v);}return a;}
@@ -122,17 +122,22 @@ jobs:
                 if(!await focus())await launch();
                 if(!await focus())await launch();
                 if(!await focus())throw Error("Fotoo did not reach foreground");
-                let f=await inspect("initial");dates(f);
+                let f=await inspect("initial");
+                const dismiss=f.find(n=>rid(n)==="iv_btn_close");
+                if(dismiss&&f.some(n=>/^(md_root|premium_header|tv_btn_feedback)$/i.test(rid(n)))&&await tap(dismiss))f=await inspect("dialog_closed");
+                if(!f.length&&await focus())f=await inspect("initial_second");
+                dates(f);
                 if(timeValues.size){verified=true;console.log("TIME_OPTION","already_visible");}
                 else{
                   const settingNode=f=>select(f,/^(?:settings?|preferences|설정|設定)$/i,/(?:settings|preferences|gear)/i);
                   const purePhoto=f=>f.some(n=>rid(n)==="image")&&!f.some(n=>/^(control_wall|layout_stream_google_photos|premium_header)$/i.test(rid(n)));
                   const close=f.find(n=>rid(n)==="iv_btn_close")&&f.some(n=>rid(n)==="premium_header")?f.find(n=>rid(n)==="iv_btn_close"):null;
                   if(close&&await tap(close))f=await inspect("premium_closed");
-                  let settings=settingNode(f);
+                  nav=f.some(n=>rid(n)==="settings_root"||rid(n)==="ft_layout_settings");
+                  let settings=nav?null:settingNode(f);
                   const photo=f.find(n=>rid(n)==="image");
-                  if(!settings&&photo&&purePhoto(f)&&await tap(photo)){touchedMenu=true;f=await inspect("menu");settings=settingNode(f);}
-                  for(let k=0;!settings&&k<3;k++){
+                  if(!nav&&!settings&&photo&&purePhoto(f)&&await tap(photo)){touchedMenu=true;f=await inspect("menu");settings=settingNode(f);}
+                  for(let k=0;!nav&&!settings&&k<3;k++){
                     const scroll=f.find(n=>rid(n)==="scrollView")||f.find(n=>get(n.raw,"scrollable")==="true")||f.find(n=>rid(n)==="control_wall");
                     const b=scroll&&box(scroll);
                     if(!b||b.length!==4||b[3]-b[1]<100||!await focus())break;
@@ -149,11 +154,16 @@ jobs:
                   }
                   for(const [tag,re,ids] of [
                     ["decoration",/^(?:decorations?|장식(?:\s*설정)?|꾸미기|装飾)$/i,/(?:^|_)decorations?$/i],
-                    ["photo_details",/^(?:photo details|photo information|사진\s*(?:상세\s*정보|정보|상세)|写真の詳細)$/i,/(?:^|_)photo_details$/i]]){
+                    ["photo_details",/^(?:photo details|photo information|photo info|사진\s*(?:상세\s*정보|정보|상세)|写真の詳細)$/i,/(?:^|_)photo_details$/i]]){
                     if(!nav||f.some(n=>matchesTime(val(n))))break;
-                    const link=select(f,re,ids);
-                    if(link&&await tap(link))f=await inspect(tag);
+                    const label=select(f,re,ids);
+                    if(label){
+                      const link=[label,label.p,label.p?.p].filter(Boolean).find(x=>get(x.raw,"clickable")==="true")||label;
+                      if(await tap(link))f=await inspect(tag);
+                    }
                   }
+                  const checkables=f.filter(isSwitcher).map(n=>({id:rid(n),checked:get(n.raw,"checked")}));
+                  console.log("SETTINGS_SWITCHES",JSON.stringify(checkables));
                   const label=f.find(n=>matchesTime(val(n)))||f.find(n=>/^(?:pref_|switch_|cb_)(?:photo_)?time_taken$/i.test(rid(n)));
                   if(label){
                     const sw=getSwitch(label);
