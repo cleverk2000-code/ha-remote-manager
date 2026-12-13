@@ -100,7 +100,7 @@ jobs:
                 for(let i=0;i<loops&&!data.includes(marker);i++)await page.waitForTimeout(250);
                 assert(data.includes(marker),"Terminal step "+n+" not verified");
               }
-              await command("test -r "+target+"/inbox.py && mkdir -m 700 "+stage+" && if test -d "+rollback+"; then :; else mkdir -m 700 "+rollback+" && cp -p "+target+"/__init__.py "+target+"/manifest.json "+rollback+"/; fi);
+              await command("test -r "+target+"/inbox.py && mkdir -m 700 "+stage+" && if test -d "+rollback+"; then :; else mkdir -m 700 "+rollback+" && cp -p "+target+"/__init__.py "+target+"/manifest.json "+rollback+"/; fi");
               for (const [path,content] of Object.entries(files)){
                 assert(/^(manifest\.json|__init__\.py|y700_api\.py|y700_delta\.py|y700_vault\.py)$/.test(path));
                 const b64=Buffer.from(content).toString("base64"), tmp=stage+"/"+path+".b64",dest=stage+"/"+path;
