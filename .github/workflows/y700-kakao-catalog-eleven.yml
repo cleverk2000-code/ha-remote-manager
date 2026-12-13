@@ -131,9 +131,16 @@ jobs:
                 console.log("BENCH_TRANSFER_APK_BYTES",apkSize.n);
                 assert.equal(apkSize.n,Buffer.from(binary,"base64").length);
                 const h=await cmd("shell sha256sum "+filename+".apk",10000);
-                const actual=h.split("\n").map(x=>x.trim().match(/^([0-9a-f]{64})\s+\/data\/local\/tmp\/y700-kakao-eleven-probe\.apk$/)).find(Boolean)?.[1];
-                console.log("BENCH_TRANSFER_SHA_MATCH",actual===expected);
-                assert.equal(actual,expected,"Digest mismatch staging helper");
+                let hashFound=h.includes(expected);
+                if(!hashFound){
+                  const fallback=await cmd("shell toybox sha256sum "+filename+".apk",10000);
+                  hashFound=fallback.includes(expected);
+                  if(!hashFound){
+                    console.log("BENCH_DIGEST_DIAGNOSTIC",JSON.stringify({first:h.split("\n").map(l=>l.slice(0,180)).slice(-7),second:fallback.split("\n").map(l=>l.slice(0,180)).slice(-7)}));
+                  }
+                }
+                console.log("BENCH_TRANSFER_SHA_MATCH",hashFound);
+                if(!hashFound)throw Error("Digest mismatch staging helper");
                 installRequested=true;
                 const installed=await cmd("shell pm install -t "+filename+".apk",25000);
                 console.log("TEMP_BENCH_HELPER_INSTALLED",/\bSuccess\b/.test(installed));
