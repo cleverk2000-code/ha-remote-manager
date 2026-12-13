@@ -88,19 +88,29 @@ jobs:
               assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
               assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
               const shell=async (s,ms=7000)=>await cmd("shell "+s,ms);
-              await shell("monkey -p com.iloen.melon -c android.intent.category.LAUNCHER 1");
+              const launch=await shell("cmd package resolve-activity --brief com.iloen.melon");
+                const cls=launch.match(/com\.iloen\.melon\/[A-Za-z0-9._$]+/)?.[0];
+                const link=await shell("am start -W -a android.intent.action.VIEW -d https://m2.melon.com/video/detail2.htm?mvId=50169657 -p com.iloen.melon",12000);
+                const linkOk=/Status:\s*ok/i.test(link)&&!/(unable to resolve|Error:)/i.test(link);
+                console.log("MV_NATIVE_LINK",JSON.stringify({resolved:!!cls,ok:linkOk,unresolved:/unable to resolve/i.test(link)}));
+                if(!linkOk&&cls)await shell("am start -W -n "+cls,10000);
+                const act=await shell("dumpsys activity activities",9000);
+                console.log("MV_FOREGROUND",JSON.stringify({native:(act.match(/(?:topResumedActivity|mResumedActivity)[^\n]*com\.iloen\.melon/i)||[]).length>0,video:/com\.iloen\.melon\/[A-Za-z0-9.$]*(?:video|movie|mv)[A-Za-z0-9.$]*/i.test(act)}));
               await page.waitForTimeout(1500);
               const x="/data/local/tmp/y700-melon-mv-ui.xml";
               try{
                 await shell("uiautomator dump "+x,12000);
-                const raw=await shell("cat "+x,9000);
+                const data=await shell("base64 -w 0 "+x,9000);
+                  const encoded=data.match(/[A-Za-z0-9+/=]{150,}/g)?.reduce((a,b)=>a.length>b.length?a:b,"");
+                  const raw=encoded?Buffer.from(encoded,"base64").toString("utf8"):"";
+                  console.log("MV_UI_XML",JSON.stringify({bytes:raw.length,nodes:(raw.match(/<node /g)||[]).length,nativeNodes:(raw.match(/package="com.iloen.melon"/g)||[]).length}));
                 const hits=[];
                 for(const n of raw.matchAll(/<node\b[^>]*>/g)){
                   const attr=k=>n[0].match(new RegExp(k+'="([^"]*)"'))?.[1]||"";
                   if(attr("package")!=="com.iloen.melon")continue;
                   const label=attr("text")||attr("content-desc"),id=attr("resource-id");
-                  if(label&&/dinosaur|검색|뮤직비디오|뮤비|동영상|곡 정보|앨범|플레이어|더보기|영상|닫기/i.test(label+" "+id))
-                    hits.push({label:label.slice(0,80),id:id.split("/").pop(),bounds:attr("bounds"),clickable:attr("clickable")});
+                  if((label||id)&&/dinosaur|검색|뮤직비디오|뮤비|동영상|곡 정보|앨범|플레이어|더보기|영상|닫기|video|search|mini|player|more|song/i.test(label+" "+id))
+                    hits.push({label:/dinosaur|검색|뮤직비디오|뮤비|동영상|곡 정보|앨범|플레이어|더보기|영상|닫기/i.test(label)?label.slice(0,80):"",id:id.split("/").pop(),bounds:attr("bounds"),clickable:attr("clickable")});
                 }
                 console.log("MV_UI_TARGETS",JSON.stringify(hits.slice(0,30)));
               }finally{await shell("rm -f "+x);}
