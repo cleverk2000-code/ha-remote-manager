@@ -1,0 +1,103 @@
+name: Y700 play AKMU DINOSAUR if not already playing
+on:
+  push:
+    branches: [y700-read-media-session-20261214]
+    paths: ['.github/workflows/y700-request-dinosaur-20261214.yml']
+permissions: {}
+jobs:
+  readonly:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright@1.57.0 && (test -x /usr/bin/google-chrome || npx playwright install chromium)
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=220) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          after=call("status",{})
+          assert after["model"]=="TB320FC" and after["hardware_serial"]=="HA1XEY3J"
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1
+              w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=30)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              session=r.get("data",r)["session"]
+          assert re.fullmatch(r"192\.168\.0\.34:\d{1,5}",after["serial"])
+          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":after["serial"]},f)
+          os.chmod("/tmp/y700-youtube-ingress.json",0o600)
+          w.close()
+          PY
+          cat > /tmp/y700-camera-diag.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const path="/tmp/y700-youtube-ingress.json",conf=JSON.parse(fs.readFileSync(path));
+            assert(/^192\.168\.0\.34:\d+$/.test(conf.serial));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
+            try{
+              const context=await browser.newContext({viewport:{width:1400,height:900}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="",seq=0;
+              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-1000000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=7000){
+                data="";const tag="ZCMD"+(++seq)+"END";
+                await page.keyboard.insertText("adb -s "+conf.serial+" "+line+"; printf '\\n%s%s\\n' '"+tag.slice(0,5)+"' '"+tag.slice(5)+"'");
+                await page.keyboard.press("Enter");
+                const end=Date.now()+ms;
+                while(Date.now()<end){
+                  await page.waitForTimeout(250);
+                  const c=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+                  const pos=c.lastIndexOf(tag);
+                  if(pos>=0)return c.slice(0,pos);
+                }
+                return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+              }
+              assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
+              assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
+              const live=()=>cmd("shell dumpsys media_session",7000);
+              const active=(raw)=>{let a=raw.indexOf("package=com.iloen.melon");if(a<0)return false;let m=raw.slice(a,a+2400).match(/metadata:[^\n]*/i)?.[0]||"";return /DINOSAUR/i.test(m)&&/AKMU|악뮤|악동뮤지션/i.test(m)};
+              if(active(await live())){console.log("DINOSAUR_ALREADY_ACTIVE");}
+              else{
+                const sent=await cmd("shell am broadcast --include-stopped-packages -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method search --es title DINOSAUR --es artist AKMU",10000);
+                console.log("DINOSAUR_REQUEST_SENT",sent.includes("Broadcast completed"));
+                let ok=false;
+                for(let i=0;i<5&&!ok;i++){await page.waitForTimeout(1000);ok=active(await live());}
+                console.log("DINOSAUR_ACTIVE",ok);
+              }
+            } finally{await browser.close();}
+          })().catch(e=>{console.error("READ_FAILED",e.name);process.exitCode=1;});
+          JS
+          node /tmp/y700-camera-diag.cjs
