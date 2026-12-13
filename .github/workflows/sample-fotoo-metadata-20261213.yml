@@ -1,0 +1,185 @@
+name: Export one day of photo metadata on Y700
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sample-fotoo-metadata-20261213.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  reconnect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=25)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=25)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          w.close()
+          print("ATLAS_INGRESS_READY",flush=True)
+          PY
+          cat > /tmp/reconnect.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:800}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="", raw="";const decoder=new TextDecoder();
+              page.on("websocket",s=>s.on("framereceived",f=>{
+                const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                raw=(raw+p.toString("utf8")).slice(-4500000); if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-4500000);
+              }));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2500){
+                data="";raw="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return (data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+              }
+              async function run(line,timeout=9000){
+                const ms=line.includes("uiautomator dump")?10000:line.includes("shell cat ")?4500:line.includes("adb connect")?6500:line.includes("monkey -p")?4500:2600;
+                return await cmd(line,ms);
+              }
+              const prefix="adb -s 192.168.0.80:43021 ";
+              const connected=await run("adb connect 192.168.0.80:43021");
+              const devices=await run("adb devices -l");
+              console.log("TRANSPORT_RESULT",/already connected|connected to/.test(connected),/192\.168\.0\.80:43021\s+device\b/.test(devices));
+              const serial=await run(prefix+"shell getprop ro.serialno");
+              const model=await run(prefix+"shell getprop ro.product.model");
+              assert(serial.includes("HA1XEY3J")&&model.includes("TB320FC"),"Tablet identity not verified");
+              console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
+              const pkg="org.mozilla.firefox", slideshow="local.y700.googlevoice";
+              const xml="/data/local/tmp/y700_metadata_session.xml";
+              const wake=async()=>{await cmd(prefix+"shell input keyevent KEYCODE_WAKEUP",750);await cmd(prefix+"shell wm dismiss-keyguard",750);};
+              const open=async(url)=>{await wake();await cmd(prefix+"shell am start -a android.intent.action.VIEW -d "+url+" -p "+pkg,4200);};
+              const get=(row,k)=>(row.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
+              const inspect=async()=>{
+                const d=await cmd(prefix+"shell uiautomator dump "+xml,6100);
+                if(!/dumped to:/.test(d))return {ui:"",nodes:[]};
+                const ui=await cmd(prefix+"shell cat "+xml,3300);
+                return {ui,nodes:[...ui.matchAll(/<node\b[^>]*>/g)].map(m=>m[0]).filter(n=>get(n,"package")===pkg)};
+              };
+              const exact=(nodes,value)=>nodes.find(n=>get(n,"text")===value||get(n,"content-desc")===value);
+              const tap=async(n)=>{const b=get(n,"bounds").match(/\d+/g)?.map(Number);if(b?.length!==4||b[0]>=b[2]||b[1]>=b[3])return false;await wake();await cmd(prefix+"shell input tap "+((b[0]+b[2])>>1)+" "+((b[1]+b[3])>>1),2200);return true;};
+              let paused=false, old=null, changed=false;
+              try{
+                const off=await cmd(prefix+"shell settings get system screen_off_timeout",2200);
+                old=off.split("\n").map(l=>l.trim()).find(l=>/^(?:\d{2,10}|null)$/.test(l))||null;
+                if(old!==null&&(old==="null"||Number(old)<240000)){await cmd(prefix+"shell settings put system screen_off_timeout 240000",1400);changed=true;}
+                const r=await cmd(prefix+"shell dumpsys activity services "+slideshow,2300);
+                if(/ServiceRecord[^\n]*local\.y700\.googlevoice\//.test(r)){await cmd(prefix+"shell am force-stop "+slideshow,1300);paused=true;}
+                await open("https://photos.google.com/");
+                const bounds=n=>get(n,"bounds").match(/\d+/g)?.map(Number);
+                const label=n=>[get(n,"text"),get(n,"content-desc")].map(s=>s.trim());
+                const matcher=(nodes,re)=>nodes.filter(n=>label(n).some(t=>re.test(t)));
+                const swipe=async(x,y1,y2)=>{await wake();await cmd(prefix+"shell input swipe "+x+" "+y1+" "+x+" "+y2+" 440",1350);};
+                const query="2022-06-12";
+                const names=/^(?:GPTK|Google Photos Toolkit|Library|Search|Albums|Favorites|Date Interval|Date Taken|Select Source|Actions|Export Metadata|Download metadata as a CSV file|Search Query:?|Enter search query\.\.\.|Proceed\?|OK|확인|Cancel|취소|Download|다운로드|Filters|Reset|Advanced Settings)$/i;
+                const whitelist=state=>console.log("SAFE_CONTROLS",JSON.stringify(state.nodes.flatMap(n=>label(n).filter(l=>names.test(l)).map(l=>[l,get(n,"bounds"),get(n,"class").split(".").pop()]))));
+                let state=await inspect();
+                let button=exact(state.nodes,"GPTK")||exact(state.nodes,"Google Photos Toolkit");
+                if(!button){await page.waitForTimeout(3500);state=await inspect();button=exact(state.nodes,"GPTK")||exact(state.nodes,"Google Photos Toolkit");}
+                assert(button&&/photos\.google\.com/.test(state.ui),"Photos helper isn't visible");
+                await tap(button);
+                state=await inspect();whitelist(state);
+                let source=matcher(state.nodes,/^Search$/i).find(n=>get(n,"class")==="android.widget.RadioButton");
+                if(!source){
+                  const date=exact(state.nodes,"Date Interval");
+                  const db=date&&bounds(date);
+                  if(db?.length===4){await swipe((db[0]+db[2])>>1,Math.min(db[1]+100,1400),620);state=await inspect();whitelist(state);}
+                  source=matcher(state.nodes,/^Search$/i).find(n=>get(n,"class")==="android.widget.RadioButton")||matcher(state.nodes,/^Search$/i).find(n=>{const b=bounds(n);return b?.length===4&&b[0]<700&&get(n,"clickable")==="true";});
+                }
+                assert(source,"Sample search source is not accessible");
+                await tap(source);
+                state=await inspect();whitelist(state);
+                const field=state.nodes.find(n=>get(n,"class")==="android.widget.EditText"&&label(n).some(l=>/Enter search query|Search Query/i.test(l))) ||
+                  state.nodes.find(n=>get(n,"class")==="android.widget.EditText"&&bounds(n)?.[0]<650);
+                assert(field,"Sample search field not found");
+                let already=label(field).some(l=>l===query);
+                if(!already){
+                  await tap(field);
+                  await cmd(prefix+"shell input keyevent KEYCODE_MOVE_END",500);
+                  await cmd(prefix+"shell input keyevent "+Array(25).fill("KEYCODE_DEL").join(" "),700);
+                  await cmd(prefix+"shell input keyevent KEYCODE_2 KEYCODE_0 KEYCODE_2 KEYCODE_2 KEYCODE_MINUS KEYCODE_0 KEYCODE_6 KEYCODE_MINUS KEYCODE_1 KEYCODE_2",1500);
+                  const typed=await inspect();
+                  assert(typed.nodes.some(n=>get(n,"class")==="android.widget.EditText"&&label(n).includes(query)),"Date query did not match verified text");
+                  await cmd(prefix+"shell input keyevent KEYCODE_BACK",1000);
+                }
+                state=await inspect();whitelist(state);
+                let exportButton=matcher(state.nodes,/^(?:Export Metadata|Download metadata as a CSV file)$/i).find(n=>get(n,"enabled")!=="false");
+                if(!exportButton){
+                  await swipe(1970,1260,740);
+                  state=await inspect();whitelist(state);
+                  exportButton=matcher(state.nodes,/^(?:Export Metadata|Download metadata as a CSV file)$/i).find(n=>get(n,"enabled")!=="false");
+                }
+                assert(exportButton,"Only the exact read-only CSV export button may be tapped");
+                await tap(exportButton);
+                const dialog=await inspect();
+                const safe=/Download metadata as a CSV file/i.test(dialog.ui)&&/Source:\s*Search/i.test(dialog.ui)&&dialog.ui.includes(query)&&!/WARNING:|then this action is applied/i.test(dialog.ui);
+                const confirm=matcher(dialog.nodes,/^(?:OK|확인)$/i).find(n=>get(n,"class")==="android.widget.Button");
+                console.log("SAMPLE_CONFIRM_CHECK",JSON.stringify({safe,confirm:!!confirm}));
+                assert(safe&&confirm,"Verified sample CSV confirmation not found");
+                await tap(confirm);
+                console.log("SAMPLE_CSV_REQUESTED",true);
+                const dl=async()=>await cmd(prefix+"shell ls -lt /sdcard/Download",2200);
+                for(let j=0;j<12;j++){
+                  await page.waitForTimeout(3000);
+                  const st=await inspect();
+                  const down=matcher(st.nodes,/^(?:Download|다운로드)$/i).find(n=>get(n,"class")==="android.widget.Button");
+                  if(down&&/metadata(?: \(\\d+\\))?\.csv/i.test(st.ui))await tap(down);
+                  const out=await dl();
+                  const matched=out.split("\n").map(l=>l.match(/(?:^|\s)(metadata(?: \(\d+\))?\.csv)\s*$/)).find(Boolean);
+                  if(matched){
+                    const file=matched[1].replace(/[ ()]/g,x=>"\\"+x);
+                    const b=await cmd(prefix+"shell wc -c /sdcard/Download/"+file,2000);
+                    const sz=b.match(/(?:^|\n)\s*(\d+)\s+\/sdcard\/Download/);
+                    console.log("SAMPLE_CSV_SIZE",sz?Number(sz[1]):null);
+                    if(sz&&Number(sz[1])>40){
+                      const c=await cmd(prefix+"shell command -v sqlite3",1800);console.log("DEVICE_SQLITE_AVAILABLE",/\/sqlite3\b/.test(c.split("\n").filter(l=>!l.includes("command -v")).join("\n")));
+                      break;
+                    }
+                  }
+                  if(/No items to process|No media items found/i.test(st.ui)){console.log("SAMPLE_NO_MATCH",true);break;}
+                }
+              }finally{
+                await cmd(prefix+"shell rm -f "+xml,1200);
+                if(changed){await cmd(prefix+"shell settings "+(old==="null"?"delete system screen_off_timeout":"put system screen_off_timeout "+old),1200);const v=await cmd(prefix+"shell settings get system screen_off_timeout",2000);console.log("SCREEN_TIMEOUT_RESTORED",v.split("\n").some(x=>x.trim()===old));}
+                if(paused){await wake();await cmd(prefix+"shell monkey -p "+slideshow+" -c android.intent.category.LAUNCHER 1",2900);const r=await cmd(prefix+"shell dumpsys activity services "+slideshow,2400);console.log("SLIDESHOW_RESTORED",/ServiceRecord[^\n]*local\.y700\.googlevoice\//.test(r));}
+              }
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("VERIFY_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/reconnect.cjs
