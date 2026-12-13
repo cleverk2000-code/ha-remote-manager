@@ -158,12 +158,20 @@ jobs:
                     groups.some(g=>g.some(w=>w.y>455&&w.y<520)&&/스크립트\s*설치/.test(g.map(w=>w.t).join(" ")))&&
                     groups.some(g=>g.some(w=>w.y>1030&&w.y<1100)&&/Source\s+Code/i.test(g.map(w=>w.t).join(" ")));
                   if(confirm&&sameLayout&&await focus()){
-                    const x=176,y=939;
+                    const x=177,y=938;
                     await wake();await cmd(prefix+"shell input tap "+x+" "+y,2500);
                     console.log("TOOLKIT_INSTALL_BUTTON_TAPPED",true);
                     await cmd(prefix+"shell uiautomator dump "+xml,6500);
                     const f=await cmd(prefix+"shell cat "+xml,3100);
-                    const closed=!detect(f)&&f.includes('package="org.mozilla.firefox"');
+                    let closed=!detect(f)&&f.includes('package="org.mozilla.firefox"');
+                    if(!closed&&detect(f)&&await focus()){
+                      await cmd(prefix+"shell input tap "+x+" "+y,3300);
+                      const q=await cmd(prefix+"shell uiautomator dump "+xml,6600);
+                      if(/dumped to:/.test(q)){const again=await cmd(prefix+"shell cat "+xml,3000);closed=!detect(again)&&again.includes('package="org.mozilla.firefox"');}
+                      console.log("TOOLKIT_TOUCH_RECHECK",closed);
+                    }
+                    const internal=u.match(/moz-extension:\/\/[a-f0-9-]+(?=\/ask\.html)/i)?.[0];
+                    if(internal){await open(internal+"/options.html");const z=await cmd(prefix+"shell uiautomator dump "+xml,6800);if(/dumped to:/.test(z)){const dashboard=await cmd(prefix+"shell cat "+xml,3300);const scriptInstalled=/Google Photos Toolkit/i.test(dashboard)&&/Installed Userscripts|설치된 유저 스크립트|설치된 사용자 스크립트|유저 스크립트 편집/i.test(dashboard);console.log("TOOLKIT_DASHBOARD_CHECK",JSON.stringify({scriptInstalled,dashboard:/\/options\.html/i.test(dashboard)}));closed=closed||scriptInstalled;}}
                     console.log("TOOLKIT_POST_CLICK",JSON.stringify({installerStillOpen:detect(f),closed,explicitConfirmation:/script installed|installation complete|스크립트.*설치(?:됨|되었)/i.test(f)}));
                     if(closed){await open("https://photos.google.com/login");await cmd(prefix+"shell uiautomator dump "+xml,6500);const g=await cmd(prefix+"shell cat "+xml,3300);console.log("GOOGLE_PHOTOS_AFTER_INSTALL",JSON.stringify({login:/accounts\.google\.com|이메일 또는 휴대전화|Email or phone/.test(g),toolkit:/Export Metadata|GPTK/.test(g),photoPage:/photos\.google\.com/.test(g)}));}
                   }
