@@ -127,6 +127,7 @@ jobs:
                 let f=[];
                 for(let k=0;k<8;k++){
                   f=await inspect("extension_"+k);
+                  const popup=f.find(n=>get(n.raw,"resource-id")==="cfr.dismiss");if(popup&&await tap(popup))continue;
                   const tamper=f.some(n=>/\bTampermonkey\b/i.test(val(n)));
                   const remove=pick(f,/^(?:Remove|제거|삭제)$/i);
                   if(tamper&&remove){addon=true;break;}
@@ -154,11 +155,12 @@ jobs:
                   await open(script);
                   for(let k=0;k<4;k++){
                     const f=await inspect("toolkit_"+k);
+                    const popup=f.find(n=>get(n.raw,"resource-id")==="cfr.dismiss");if(popup&&await tap(popup))continue;
                     const named=f.some(n=>/Google Photos Toolkit|google_photos_toolkit/i.test(val(n)));
                     const success=pick(f,/script (?:was )?installed|installation complete|성공적으로 설치|스크립트.*설치(?:됨|되었)/i);
                     if(named&&success){gptk=true;break;}
                     const c=pick(f,/^(?:Install|설치|Reinstall|다시 설치|Already installed|이미 설치됨)$/i);
-                    if(named&&c){if(/reinstall|이미 설치/i.test(val(c))){gptk=true;break;}if(await tap(c)){gptk=true;break;}}
+                    if(named&&c){if(/reinstall|이미 설치/i.test(val(c))){gptk=true;break;}if(await tap(c)){const result=await inspect("toolkit_install_result");gptk=result.some(n=>/script.*(?:installed|설치됨)|completed|설치 완료/i.test(val(n)))||!result.some(n=>/^Install$/i.test(val(n)));break;}}
                     if(k===1)break;
                   }
                   console.log("TOOLKIT_SETUP_RESULT",gptk?"install_action_or_confirmation":"not_verified");
