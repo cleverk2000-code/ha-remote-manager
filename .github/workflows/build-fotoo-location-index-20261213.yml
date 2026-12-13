@@ -206,8 +206,8 @@ jobs:
                 return await cmd(line,ms);
               }
               let prefix=null;
-              const candidates=new Set(["192.168.0.80:43021"]);
-              const add=(s)=>{for(const m of s.matchAll(/192\.168\.0\.80:[0-9]{2,5}/g))candidates.add(m[0]);};
+              const candidates=new Set(["192.168.0.34:44633"]);
+              const add=(s)=>{for(const m of s.matchAll(/192\.168\.0\.34:[0-9]{2,5}/g))candidates.add(m[0]);};
               add(await cmd("adb mdns services",2600));
               add(await cmd("adb devices -l",2300));
               for(const endpoint of [...candidates].slice(0,5)){
@@ -237,15 +237,22 @@ jobs:
               const binary=fs.readFileSync("/tmp/fotoo-import/import.jar");
               const b64=binary.toString("base64");
               try{
-                for(let i=0;i<b64.length;i+=1500){
-                  await cmd(prefix+"shell 'umask 077; echo "+b64.slice(i,i+1500)+" "+(i?">>":">")+" "+staging+".b64'",350);
-                }
-                await cmd(prefix+"shell 'base64 -d "+staging+".b64 > "+staging+".jar'",1600);
+                const host="/tmp/fotoo-import-"+nonce;
+                for(let i=0;i<b64.length;i+=1500)await cmd("echo "+b64.slice(i,i+1500)+" "+(i?">>":">")+" "+host+".b64",400);
+                await cmd("base64 -d "+host+".b64 > "+host+".jar",1100);
+                const hc=await cmd("wc -c "+host+".jar",1700);
+                const localSize=hc.split("\n").map(l=>l.trim().match(/^(\d+)\s+\/tmp\/fotoo-import-\d+\.jar$/)).find(Boolean);
+                assert(localSize&&Number(localSize[1])===binary.length,"ADB host importer size mismatch");
+                await cmd(prefix+"push "+host+".jar "+staging+".jar",3600);
                 await cmd(prefix+"shell chmod 400 "+staging+".jar",1000);
                 const verify=await cmd(prefix+"shell wc -c "+staging+".jar",2200);
                 const actual=verify.split("\n").map(l=>l.trim().match(/^(\d+)\s+\/data\/local\/tmp\/fotoo-index\/import-\d+\.jar$/)).find(Boolean);
                 assert(actual&&Number(actual[1])===binary.length,"On-device importer size mismatch");
-                await cmd(prefix+"shell 'umask 077; nohup env CLASSPATH="+staging+".jar app_process /system/bin FotooImport > "+status+" 2>&1 </dev/null &'",1800);
+                const sh=Buffer.from("#!/system/bin/sh\numask 077\nnohup env CLASSPATH="+staging+".jar app_process /system/bin FotooImport > "+status+" 2>&1 </dev/null &\n").toString("base64");
+                await cmd("echo "+sh+" | base64 -d > "+host+".sh",900);
+                await cmd(prefix+"push "+host+".sh "+staging+".sh",2400);
+                await cmd("rm -f "+host+".jar "+host+".b64 "+host+".sh",1200);
+                await cmd(prefix+"shell sh "+staging+".sh",1900);
                 let complete=false;
                 for(let k=0;k<45;k++){
                   const out=await cmd(prefix+"shell cat "+status,2000);
@@ -259,7 +266,7 @@ jobs:
                 }
                 assert(complete,"No importer completion marker");
               }finally{
-                await cmd(prefix+"shell rm -f "+staging+".b64 "+staging+".jar "+status,1400);
+                await cmd(prefix+"shell rm -f "+staging+".sh "+staging+".jar "+status,1400);
               }
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
           })().catch(e=>{console.error("VERIFY_FAILED",e.message);process.exitCode=1});
