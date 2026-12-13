@@ -1,4 +1,4 @@
-name: Install Kakao-only Y700 Melon recovery 2.7.2
+name: Install Y700 2.7.3 and verify pronunciation assets load
 on:
   push:
     branches: [main]
@@ -33,8 +33,8 @@ jobs:
               with opener.open(req,timeout=220) as response:
                   result=json.load(response)
               return result.get("service_response",result)
-          target="versionName=2.7.2"
-          allowed={"versionName=2.7.0","versionName=2.7.1",target}
+          target="versionName=2.7.3"
+          allowed={"versionName=2.7.2",target}
           def status():
               s=call("status",{})
               assert s["model"]=="TB320FC" and s["hardware_serial"]=="HA1XEY3J","Wrong tablet; refusing installation"
@@ -51,7 +51,7 @@ jobs:
               print("BEFORE_VERSION",before["slideshow"],flush=True)
               if before["slideshow"]==target:break
               try:
-                  result=call("install_apk",{"version":"2.7.2","confirm":True})
+                  result=call("install_apk",{"version":"2.7.3","confirm":True})
                   assert result.get("installed") is True,"Installation not confirmed"
               except (urllib.error.URLError,TimeoutError) as e:
                   # The bridge refuses missing, unsigned or invalid releases.
@@ -64,7 +64,7 @@ jobs:
           else:raise RuntimeError("Installation not verified before deadline")
           after=status()
           assert after["slideshow"]==target
-          print("APK_INSTALLED_VERIFIED 2.7.2",flush=True)
+          print("APK_INSTALLED_VERIFIED 2.7.3",flush=True)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
           assert json.loads(w.recv())["type"]=="auth_required"
           w.send(json.dumps({"type":"auth","access_token":token}))
@@ -120,24 +120,27 @@ jobs:
               }
               assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
               assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
-              const query="멜론에서 소연의 퇴사할게요 틀어 줘";
-              const receiver="local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver";
-              const broadcast=method=>"shell 'am broadcast -n "+receiver+" -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method "+method+" --es phrase "+String.fromCharCode(34)+query+String.fromCharCode(34)+"'";
-              await cmd(broadcast("retirement_diagnostic"),12000);
-              await page.waitForTimeout(12500);
-              const log=await cmd("logcat -d -v time -s Y700Melon:I",12000);
-              const accepted=[/RESOLVE_ERROR stage=(?:original|exact|pronunciation|kakao|command) type=[A-Za-z]+ at=[A-Za-z0-9_.$:]+/,/RESOLVE_HTTP host=[\w.]+ code=\d{3}/,/RESOLVE_FOUND stage=\w+ id=602862199/,/RESOLVE_STAGE [a-z_]+/,/ORIGINAL_RESOLVER ok=(true|false)/,/RECOVERY_RESOLVER ok=(true|false)/];
-              for(const l of log.split("\n").slice(-100))for(const p of accepted){const m=l.match(p);if(m){console.log("MELON_DIAGNOSTIC",m[0]);break;}}
-              const recovered=log.includes("RECOVERY_RESOLVER ok=true");
-              console.log("MELON_TARGET_LOOKUP_VERIFIED",recovered);
-              {
-                await cmd(broadcast("command"),12000);
-                await page.waitForTimeout(16500);
-                const play=await cmd("logcat -d -v time -s Y700Melon:I",12000);
-                const events=[...play.matchAll(/TRACK_VERIFIED method=([a-z_]+) id=602862199 position=\d+|RESOLVE_PLAY ok=false reason=([a-z_]+)|PROBE command ok=(true|false) destination=[a-z]+/g)];
-                for(const m of events.slice(-10))console.log("MELON_DEVICE_PROOF",m[0]);
-                console.log("MELON_TARGET_PLAYBACK_VERIFIED",events.some(m=>m[1])&&events.some(m=>m[3]==="true"));
+              const phrase="멜론에서 소연의 퇴사할게요 틀어 줘";
+              const relevant=l=>/MELON_ASSET_LOAD_VERIFIED|RESOLVE_ERROR stage=[a-z_]+ type=[A-Za-z]+ at=[A-Za-z0-9_.$:]+|ORIGINAL_RESOLVER ok=(?:true|false)|RECOVERY_RESOLVER ok=(?:true|false)|RESOLVE_FOUND stage=[a-z_]+ id=602862199|RESOLVE_STAGE [a-z_]+|RESOLVE_HTTP host=[\w.]+ code=\d{3}|RESOLVE_PLAY ok=false reason=[a-z_]+|PROBE (?:command ok=(?:true|false) destination=[a-z]+|command parse_failed|result=disabled_or_permission_missing)|TRACK_(?:ATTEMPT|VERIFIED) method=[a-z_]+ id=602862199|TRACK_UNVERIFIED method=[a-z_]+ state=-?\d+/.exec(l)?.[0];
+              const recorded=(raw)=>new Map(raw.split("\n").filter(l=>/Y700Melon[:\s]/.test(l)).map(l=>[l.trim(),relevant(l)]).filter(([l,m])=>m));
+              const old=recorded(await cmd("logcat -d -s Y700Melon:I",6000));
+              async function test(method,wait){
+                const dispatched=await cmd("shell am broadcast --include-stopped-packages -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method "+method+" --es phrase '"+phrase+"'",13000);
+                console.log("BROADCAST_RESULT",method,/Broadcast completed/.test(dispatched),/Error|Exception|Denial|unsupported/i.test(dispatched));
+                for(const row of dispatched.split("\n")){
+                  const msg=row.match(/(?:Permission Denial|SecurityException|Error:|Unknown option|unknown command|Broadcast completed:).{0,120}/)?.[0];
+                  if(msg)console.log("BROADCAST_STATUS",msg.replace(/[^A-Za-z0-9 .:,_\-/=]/g,"").slice(0,105));
+                }
+                await page.waitForTimeout(wait);
+                const fetched=await cmd("logcat -d -s Y700Melon:I",9000);
+                console.log("LOG_TRANSPORT",fetched.includes("Y700Melon"),fetched.split("\n").length);
+                return [...recorded(fetched)].filter(([l])=>!old.has(l)).map(([l,m])=>m);
               }
+              const diagnosis=await test("retirement_diagnostic",10000);
+              for(const m of [...new Set(diagnosis)])console.log("DEVICE_PROOF",m);
+              const loaded=diagnosis.includes("MELON_ASSET_LOAD_VERIFIED");
+              console.log("Y700_PRONUNCIATION_ASSETS_VERIFIED",loaded);
+              if(!loaded)process.exitCode=2;
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("MELON_RECOVERY_DEVICE_VERIFICATION_FAILED",e.name);process.exitCode=1});
           JS
