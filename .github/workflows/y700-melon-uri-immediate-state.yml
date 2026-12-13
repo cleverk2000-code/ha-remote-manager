@@ -96,6 +96,8 @@ jobs:
                 const p=s.split("\n").find(l=>/state=.*PlaybackState|PlaybackState.*state=/.test(l))||"";
                 return {session:true,dinosaur:/DINOSAUR/i.test(m)&&/악뮤|악동뮤지션|AKMU/i.test(m),state:p.match(/\bstate=(?:[A-Z_]+\s*\()?(\d+)/)?.[1]||null,pos:p.match(/position=(\d+)/)?.[1]||null};
               };
+              await shell("input keyevent 224");
+              await page.waitForTimeout(600);
               const screen=await shell("dumpsys power");
               console.log("URI_BEFORE",JSON.stringify({display:screen.match(/mWakefulness=(\w+)/)?.[1]||null,...snap(await shell("dumpsys media_session"))}));
               const file="/data/local/tmp/y700-melon-uri-timing.sh";
