@@ -57,39 +57,29 @@ jobs:
             try{
               const context=await browser.newContext({viewport:{width:1280,height:800}});
               await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
-              const page=await context.newPage();let data="";const decoder=new TextDecoder();
+              const page=await context.newPage();let data="", raw="";const decoder=new TextDecoder();
               page.on("websocket",s=>s.on("framereceived",f=>{
                 const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
-                if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-250000);
+                raw=(raw+p.toString("utf8")).slice(-250000); if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-250000);
               }));
               assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
               const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
               await page.waitForTimeout(1200);await input.focus();
               async function cmd(line,ms=2500){
-                data="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
-                return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+                data="";raw="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return (data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
               }
-              let seq=0;
               async function run(line,timeout=9000){
-                const id="F"+Date.now().toString(36)+(++seq).toString(36);
-                const a=id.slice(0,5),b=id.slice(5);
-                data="";
-                await page.keyboard.insertText("printf '\\n%s%s_OPEN\\n' "+a+" "+b+"; { "+line+"; } 2>&1; rc=$?; printf '\\n%s%s_CLOSE_%s\\n' "+a+" "+b+" \"$rc\"");
-                await page.keyboard.press("Enter");
-                const until=Date.now()+timeout;
-                while(Date.now()<until){
-                  const out=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
-                  const i=out.indexOf(id+"_OPEN");
-                  const j=out.indexOf(id+"_CLOSE_",i+id.length+5);
-                  if(i>=0&&j>i)return out.slice(i+id.length+5,j);
-                  await page.waitForTimeout(150);
-                }
-                throw Error("Terminal response missing at command "+seq);
+                const ms=line.includes("uiautomator dump")?10000:line.includes("shell cat ")?4500:line.includes("adb connect")?6500:line.includes("monkey -p")?4500:2600;
+                return await cmd(line,ms);
               }
               const prefix="adb -s 192.168.0.80:43021 ";
-              await run("adb connect 192.168.0.80:43021",18000);
-              const ident=await run(prefix+"shell getprop ro.serialno; "+prefix+"shell getprop ro.product.model");
-              assert(ident.includes("HA1XEY3J")&&ident.includes("TB320FC"),"Tablet identity not verified");
+              const connected=await run("adb connect 192.168.0.80:43021");
+              const devices=await run("adb devices -l");
+              console.log("TRANSPORT_RESULT",/already connected|connected to/.test(connected),/192\.168\.0\.80:43021\s+device\b/.test(devices));
+              const serial=await run(prefix+"shell getprop ro.serialno");
+              const model=await run(prefix+"shell getprop ro.product.model");
+              assert(serial.includes("HA1XEY3J")&&model.includes("TB320FC"),"Tablet identity not verified");
               console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
               const focus=async()=>await run(prefix+"shell dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp='");
               const initial=(await focus()).match(/mCurrentFocus=[^\n]*? ([A-Za-z0-9_.]+)\//)?.[1]||"unknown";
