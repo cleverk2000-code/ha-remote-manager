@@ -118,21 +118,23 @@ jobs:
                 ext[k]=(ext[k]||0)+1;folder[label]=(folder[label]||0)+1;
               }
               console.log("CACHE_STRUCTURE",JSON.stringify({ext,folder}));
-              const mag=await cmd(prefix+"shell "+qt("find "+root+" -maxdepth 6 -type f -exec od -An -N12 -tx1 {} \\;"),8500);
-              const out=mag.split("\n").map(x=>x.trim()).filter(x=>/^(?:[A-Fa-f0-9]{2}\s+){2,11}[A-Fa-f0-9]{2}$/.test(x));
-              const sig={};
-              for(const x of out){const h=x.replace(/\s+/g,"").toLowerCase();const k=/^ffd8ff/.test(h)?"jpeg":/^89504e47/.test(h)?"png":/^52494646.{8}57454250/.test(h)?"webp":/^47494638/.test(h)?"gif":/^53514c697465/.test(h)?"sqlite":/^.{8}66747970/.test(h)?"iso_bmff":/^(7b|5b)/.test(h)?"json_like":"other";sig[k]=(sig[k]||0)+1;}
-              console.log("CACHE_MAGIC",JSON.stringify({checked:out.length,sig,commandError:/find:|od:|syntax error|not found/.test(mag)}));
-              const pattern="[12][0-9]{3}[-:][01][0-9][:-][0-3][0-9][ T][0-2][0-9]:[0-5][0-9]|DateTimeOriginal|photoTakenTime|timeTaken|dateTaken|captureTime";
-              const grep=await cmd(prefix+"shell "+qt("find "+root+" -maxdepth 6 -type f -exec grep -ailE "+qt(pattern)+" {} +"),12000);
-              const hits=[...new Set(grep.split("\n").map(x=>x.trim()).filter(x=>candidates.includes(x)))];
-              console.log("CACHE_DATE_MARKERS",JSON.stringify({hits:hits.length,commandError:/grep:|find:|syntax error|not found/.test(grep)}));
-              for(const f of hits.filter(f=>/^[A-Za-z0-9_./ +()-]+$/.test(f)).slice(0,5)){
-                const marker=await cmd(prefix+"shell "+qt("grep -aioE "+qt(pattern)+" "+qt(f)+" | head -15"),2800);
-                const names=marker.split("\n").map(x=>x.trim()).filter(x=>/^(DateTimeOriginal|photoTakenTime|timeTaken|dateTaken|captureTime)$/i.test(x));
-                const dates=marker.split("\n").filter(x=>/^\s*[12][0-9]{3}[-:][01][0-9][:-][0-3][0-9][ T][0-2][0-9]:[0-5][0-9]\s*$/.test(x));
-                console.log("CACHE_MATCH_TYPE",JSON.stringify({keys:[...new Set(names)],dateStrings:dates.length}));
+              const safe=candidates.filter(f=>/^[A-Za-z0-9_./-]+$/.test(f));
+              const images=safe.filter(f=>/\/[^/]*(?:image|photo|thumbnail)[^/]*\//i.test(f));
+              const sample=[...new Set([safe.find(f=>/\.jpe?g$/i.test(f)),...images.slice(0,6),...images.slice(-4)].filter(Boolean))];
+              console.log("CACHE_SAMPLE_PLAN",JSON.stringify({safe:safe.length,sample:sample.length,unixTimestampLikeNames:candidates.filter(f=>/(?:^|[^\d])1[5-9]\d{8}(?:\d{3})?(?:[^\d]|$)/.test(f.split("/").at(-1))).length}));
+              const o={jpeg:0,png:0,webp:0,other:0,unreadable:0,exifHeader:0,dateLike:0};
+              for(const f of sample){
+                const q=await cmd(prefix+"exec-out head -c 16 "+f+" | od -An -tx1",1250);
+                const raw=q.split("\n").map(v=>v.trim()).find(v=>/^(?:[0-9a-f]{2}\s+){3,15}[0-9a-f]{2}$/i.test(v));
+                if(!raw){o.unreadable++;console.log("SAMPLE_ACCESS_ERROR",/permission denied/i.test(q)?"denied":/not found/i.test(q)?"command_not_found":/invalid option/i.test(q)?"invalid_option":"no_bytes");continue;}
+                const hx=raw.replace(/\s/g,"").toLowerCase();
+                const k=/^ffd8ff/.test(hx)?"jpeg":/^89504e47/.test(hx)?"png":/^52494646.{8}57454250/.test(hx)?"webp":"other";
+                o[k]++;
+                if(hx.includes("45786966"))o.exifHeader++;
+                const d=await cmd(prefix+"exec-out head -c 65536 "+f+" | grep -aoE '[12][0-9]{3}:[01][0-9]:[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]'",1400);
+                if(d.split("\n").some(v=>/^\s*[12][0-9]{3}:[01][0-9]:[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]\s*$/.test(v)))o.dateLike++;
               }
+              console.log("CACHE_DIRECT_READ",JSON.stringify(o));
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
           })().catch(e=>{console.error("CACHE_CHECK_FAILED",e.message);process.exitCode=1});
           JS
