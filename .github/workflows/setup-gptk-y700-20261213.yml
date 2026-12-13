@@ -153,14 +153,8 @@ jobs:
                 }
                 console.log("TAMPERMONKEY_CONFIRMED",addon);
                 if(addon){
-                  const current=await inspect("before_script_navigation");
-                  const address=current.find(n=>get(n.raw,"resource-id")==="ADDRESSBAR_URL_BOX");
-                  if(address&&await tap(address)){
-                    await cmd(prefix+"shell input keycombination 113 29",550);
-                    await cmd(prefix+"shell input text "+script,850);
-                    await cmd(prefix+"shell input keyevent KEYCODE_ENTER",2400);
-                  }else await open(script);
-                  for(let k=0;k<5;k++){
+                  await open(script);
+                  for(let k=0;k<4;k++){
 
                     const f=await inspect("toolkit_"+k);
                     const popup=f.find(n=>get(n.raw,"resource-id")==="cfr.dismiss");if(popup&&await tap(popup))continue;
