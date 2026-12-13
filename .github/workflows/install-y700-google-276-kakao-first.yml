@@ -1,0 +1,62 @@
+name: Install Y700 2.7.6 without playback
+on:
+  push:
+    branches: [y700-read-media-session-20261214]
+    paths: ['.github/workflows/install-y700-google-276-kakao-first.yml']
+permissions: {}
+jobs:
+  install:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 33
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=220) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          target="versionName=2.7.6"
+          allowed={"versionName=2.7.5",target}
+          def status():
+              s=call("status",{})
+              assert s["model"]=="TB320FC" and s["hardware_serial"]=="HA1XEY3J","Wrong tablet; refusing installation"
+              assert s.get("slideshow") in allowed,"Unexpected installed version; refusing installation"
+              return s
+          deadline=time.monotonic()+27*60
+          while time.monotonic()<deadline:
+              try:
+                  before=status()
+              except (urllib.error.URLError,TimeoutError) as e:
+                  print("STATUS_RETRY",type(e).__name__,flush=True)
+                  time.sleep(30)
+                  continue
+              print("BEFORE_VERSION",before["slideshow"],flush=True)
+              if before["slideshow"]==target:break
+              try:
+                  result=call("install_apk",{"version":"2.7.6","confirm":True})
+                  assert result.get("installed") is True,"Installation not confirmed"
+              except (urllib.error.URLError,TimeoutError) as e:
+                  # The bridge refuses missing, unsigned or invalid releases.
+                  # Recheck tablet identity and installed version before retrying.
+                  print("RELEASE_OR_INSTALL_NOT_READY",type(e).__name__,flush=True)
+                  time.sleep(45)
+                  continue
+              if status()["slideshow"]==target:break
+              time.sleep(15)
+          else:raise RuntimeError("Installation not verified before deadline")
+          after=status()
+          assert after["slideshow"]==target
+          print("APK_INSTALLED_VERIFIED 2.7.6",flush=True)
+          PY
