@@ -1,0 +1,150 @@
+name: Check Fotoo timestamp with framed terminal 20261213
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/probe-fotoo-framed-20261213.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  reconnect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=25)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=25)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          w.close()
+          print("ATLAS_INGRESS_READY",flush=True)
+          PY
+          cat > /tmp/reconnect.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:800}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="";
+              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-250000)}));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2500){
+                data="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+              }
+              let seq=0;
+              async function run(line,timeout=9000){
+                const id="F"+Date.now().toString(36)+(++seq).toString(36);
+                const a=id.slice(0,5),b=id.slice(5);
+                data="";
+                await page.keyboard.insertText("printf '\\n%s%s_OPEN\\n' "+a+" "+b+"; { "+line+"; } 2>&1; rc=$?; printf '\\n%s%s_CLOSE_%s\\n' "+a+" "+b+" \"$rc\"");
+                await page.keyboard.press("Enter");
+                const until=Date.now()+timeout;
+                while(Date.now()<until){
+                  const out=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+                  const i=out.indexOf(id+"_OPEN");
+                  const j=out.indexOf(id+"_CLOSE_",i+id.length+5);
+                  if(i>=0&&j>i)return out.slice(i+id.length+5,j);
+                  await page.waitForTimeout(150);
+                }
+                throw Error("Terminal response missing at command "+seq);
+              }
+              const prefix="adb -s 192.168.0.80:43021 ";
+              await run("adb connect 192.168.0.80:43021",18000);
+              const ident=await run(prefix+"shell getprop ro.serialno; "+prefix+"shell getprop ro.product.model");
+              assert(ident.includes("HA1XEY3J")&&ident.includes("TB320FC"),"Tablet identity not verified");
+              console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
+              const focus=async()=>await run(prefix+"shell dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp='");
+              const initial=(await focus()).match(/mCurrentFocus=[^\n]*? ([A-Za-z0-9_.]+)\//)?.[1]||"unknown";
+              const focusFlags=async(label)=>{
+                const x=await focus();
+                console.log("FOCUS",label,JSON.stringify({fotoo:/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(x),slideshow:/mCurrentFocus=[^\n]*local\.y700\.googlevoice\//.test(x)}));
+                return x;
+              };
+              console.log("INITIAL_FOCUS_CATEGORY",initial==="com.bo.fotoo"?"fotoo":initial==="local.y700.googlevoice"?"slideshow":"other");
+              const file="/sdcard/fotoo_framed_probe.xml";
+              const get=(n,k)=>(n.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
+              const readText=n=>get(n,"text")||get(n,"content-desc");
+              const uniq=new Set();
+              let restored=false;
+              async function sample(label,compressed=false){
+                const d=await run(prefix+"shell uiautomator dump "+(compressed?"--compressed ":"")+file,19000);
+                if(!/dumped to:/.test(d)){console.log("SAMPLE",label,"DUMP_FAILED",/idle/i.test(d)?"idle":"other");return [];}
+                const xml=await run(prefix+"shell cat "+file,15000);
+                const nodes=[...xml.matchAll(/<node\b[^>]*>/g)].map(m=>m[0]);
+                const f=nodes.filter(n=>get(n,"package")==="com.bo.fotoo");
+                const timestamps=f.filter(n=>get(n,"resource-id").endsWith(":id/tv_photo_time_taken")||(/20\d{2}/.test(readText(n))&&/\d{1,2}:\d{2}/.test(readText(n))));
+                for(const n of timestamps){const t=readText(n);if(/\d{1,2}:\d{2}/.test(t))uniq.add(t);}
+                console.log("SAMPLE",label,JSON.stringify({total:nodes.length,fotoo:f.length,ids:[...new Set(f.map(n=>get(n,"resource-id")).filter(Boolean))],timestampNodes:timestamps.length,readableTimestamps:uniq.size}));
+                return f;
+              }
+              function coords(n){const a=get(n,"bounds").match(/\d+/g)?.map(Number);return a?.length===4?a:null;}
+              async function tap(n){const p=coords(n);if(!p)return false;await run(prefix+"shell input tap "+Math.round((p[0]+p[2])/2)+" "+Math.round((p[1]+p[3])/2));await page.waitForTimeout(550);return true;}
+              async function launch(pkg){const x=await run(prefix+"shell monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1",13000);console.log("LAUNCH",pkg,/Events injected: 1/.test(x));}
+              const power=await run(prefix+"shell dumpsys power | grep -E 'mWakefulness=|Display Power: state='");
+              const initiallyOff=/mWakefulness=Asleep|Display Power: state=OFF/.test(power);
+              try{
+                if(initiallyOff)await run(prefix+"shell input keyevent 224");
+                if(initial!=="com.bo.fotoo")await launch("com.bo.fotoo");
+                const front=await focusFlags("fotoo_open");
+                let nodes=await sample("initial");
+                const close=nodes.find(n=>get(n,"clickable")==="true"&&/^(close|not now|later|maybe later|skip|닫기|나중에|건너뛰기)$/i.test(readText(n).trim()));
+                if(close&&await tap(close))nodes=await sample("after_modal");
+                const start=nodes.find(n=>get(n,"clickable")==="true"&&/^(start slideshow|start|play slideshow|슬라이드쇼 시작|시작|재생)$/i.test(readText(n).trim()));
+                if(start&&await tap(start))nodes=await sample("after_start");
+                const p=nodes.find(n=>get(n,"resource-id").endsWith(":id/image"));
+                if(p&&/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(front)){
+                  if(await tap(p))await sample("after_photo_tap");
+                  const z=coords(p);
+                  if(z){let y=Math.floor((z[1]+z[3])/2);await run(prefix+"shell input swipe "+Math.floor(z[0]+(z[2]-z[0])*.8)+" "+y+" "+Math.floor(z[0]+(z[2]-z[0])*.2)+" "+y+" 350");await sample("after_swipe");}
+                }
+                await sample("compressed",true);
+                await page.waitForTimeout(5500);await sample("later");
+                const hierarchy=await run(prefix+"shell dumpsys activity top | grep -E 'tv_photo_time_taken|FTDecorationView' | head -15",12000);
+                console.log("VIEW_HINTS",JSON.stringify({target:hierarchy.includes("tv_photo_time_taken"),decoration:hierarchy.includes("FTDecorationView")}));
+                console.log("TIMESTAMP_RESULT",JSON.stringify({distinctReadableTimestamps:uniq.size}));
+              } finally {
+                try{await run(prefix+"shell rm -f "+file);}catch{}
+                if(initial!=="com.bo.fotoo")try{await run(prefix+"shell input keyevent 4");restored=(await focus()).includes(initial+"/");}catch{}
+                else restored=(await focus()).includes("com.bo.fotoo/");
+                if(initiallyOff)try{await run(prefix+"shell input keyevent 223");}catch{}
+                console.log("INITIAL_FOCUS_RESTORED",restored);
+              }
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("RECONNECT_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/reconnect.cjs
