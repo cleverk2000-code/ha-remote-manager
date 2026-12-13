@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-kor
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-kor python3-pil
       - run: python3 -m pip install --quiet websocket-client==1.8.0
       - run: npm install --no-save playwright && npx playwright install chromium
       - env:
@@ -97,7 +97,7 @@ jobs:
                 if(old!==null&&(old==="null"||Number(old)<240000)){await cmd(prefix+"shell settings put system screen_off_timeout 240000",1400);changed=true;}
                 const r=await cmd(prefix+"shell dumpsys activity services "+slideshow,2300);
                 if(/ServiceRecord[^\n]*local\.y700\.googlevoice\//.test(r)){await cmd(prefix+"shell am force-stop "+slideshow,1300);paused=true;}
-                await open(source);
+                await open(source+"?install=1");
                 let confirm=false,safe=false;
                 const get=(row,k)=>(row.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
                 for(let j=0;j<3;j++){
@@ -152,7 +152,16 @@ jobs:
                   const buttons=groups.filter(g=>/^(?:Install|Install Script|설치|설치하기|스크립트 설치)$/i.test(g.map(x=>x.t).join(" "))&&g.every(x=>x.c>=55));
                   console.log("SCREEN_BUTTON_RESULT",JSON.stringify({toolkit,installCandidateCount:buttons.length,explicitBlank:groups.length===0,
                     installWordMatches:groups.map(g=>g.map(x=>x.t).join(" ")).filter(t=>/install|설치|tampermonkey|toolkit/i.test(t)).slice(0,15).map(t=>t.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig,"[account]").slice(0,100))}));
+                  if(confirm&&toolkit&&buttons.length!==1){
+                    console.log("INSTALL_OCR_REGIONS",JSON.stringify(groups.slice(0,22).map(g=>({v:g.map(x=>x.t).join(" ").slice(0,120), x:g[0].x,y:g[0].y}))));
+                    const crop=execFileSync("/usr/bin/python3",["-c","from PIL import Image; import sys; i=Image.open(sys.argv[1]).convert('RGB'); c=i.crop((0,392,i.width,i.height-80)); c.thumbnail((1150,650)); c.save(sys.stdout.buffer,format='JPEG',quality=62)",tmp],{timeout:10000});
+                    {
+                      const b64=crop.toString("base64");
+                      for(const line of b64.match(/.{1,3500}/g)||[])console.log("INSTALL_CROP_B64 "+line);
+                    }
+                  }
                   if(confirm&&toolkit&&buttons.length===1&&await focus()){
+
                     const b=buttons[0], x=Math.floor((Math.min(...b.map(q=>q.x))+Math.max(...b.map(q=>q.x+q.w)))/2),
                       y=Math.floor((Math.min(...b.map(q=>q.y))+Math.max(...b.map(q=>q.y+q.h)))/2);
                     await wake();await cmd(prefix+"shell input tap "+x+" "+y,2500);
