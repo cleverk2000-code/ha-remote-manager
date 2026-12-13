@@ -137,16 +137,20 @@ jobs:
                 if(svc){await cmd(prefix+"shell am force-stop local.y700.googlevoice",1450);paused=true;}
                 console.log("SLIDESHOW_TEMPORARILY_PAUSED",paused);
                 await wake();
-                await cmd(prefix+"shell am start -a android.intent.action.VIEW -d "+url+" -p com.android.chrome",4100);
-                await page.waitForTimeout(4500);
+                const bins=await cmd("command -v python3; command -v node; command -v curl; command -v wget; command -v websocat",2100);
+                console.log("ATLAS_LOCAL_TOOLS",JSON.stringify(bins.split("\n").map(l=>l.trim()).filter(l=>/^\/[\w/-]+\/(?:python3|node|curl|wget|websocat)$/.test(l)).map(l=>l.split("/").at(-1))));
+                await cmd(prefix+"shell am start -a android.intent.action.VIEW -d https://takeout.google.com/ -p com.android.chrome",4700);
+                await page.waitForTimeout(4000);
                 let f=[];
-                for(let j=0;j<4;j++){
+                for(let j=0;j<3;j++){
                   f=await inspect("initial_"+j);
-                  if(f.length&&portal(f)&&(pick(f,photosRe)||pick(f,nextRe)))break;
+                  if(f.length&&portal(f)&&(pick(f,photosRe)||pick(f,nextRe)||pick(f,/^(?:Deselect all|모두 선택 해제)$/i)))break;
                   if(!f.length)await launch("com.android.chrome");
                 }
+                if(!pick(f,photosRe)&&!matchOne(f)&&f.map(val).some(t=>/Deselect all|모두 선택 해제/i.test(t))){const deselect=pick(f,/^(?:Deselect all|모두 선택 해제)$/i);if(deselect&&await tap(deselect))f=await inspect("normal_page_deselected");}
                 let photos=!!pick(f,photosRe),one=matchOne(f);
-                for(let j=0;j<4&&portal(f)&&!pick(f,nextRe);j++){
+                for(let j=0;j<6&&portal(f)&&!pick(f,nextRe);j++){
+                  const exact=pick(f,photosRe);if(exact&&!one){const row=[exact,exact.p,exact.p?.p].filter(Boolean);const found=row.map(n=>[n,...n.kids,...n.kids.flatMap(k=>k.kids)].find(z=>get(z.raw,"checkable")==="true")).find(Boolean);if(found&&get(found.raw,"checked")==="false"&&await tap(found)){f=await inspect("photos_selected");photos=true;one=matchOne(f)||f.some(n=>/^Google (?:Photos|포토)$/i.test(val(n))&&get(n.raw,"checked")==="true");}}
                   if(!await scroll(f))break;f=await inspect("scroll_"+j);photos=photos||!!pick(f,photosRe);one=one||matchOne(f);
                 }
                 photos=photos||!!pick(f,photosRe);one=one||matchOne(f);
