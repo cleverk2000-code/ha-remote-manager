@@ -118,23 +118,21 @@ jobs:
                 ext[k]=(ext[k]||0)+1;folder[label]=(folder[label]||0)+1;
               }
               console.log("CACHE_STRUCTURE",JSON.stringify({ext,folder}));
-              const safe=candidates.filter(f=>/^[A-Za-z0-9_./-]+$/.test(f));
-              const images=safe.filter(f=>/\/[^/]*(?:image|photo|thumbnail)[^/]*\//i.test(f));
-              const sample=[...new Set([safe.find(f=>/\.jpe?g$/i.test(f)),...images.slice(0,6),...images.slice(-4)].filter(Boolean))];
-              console.log("CACHE_SAMPLE_PLAN",JSON.stringify({safe:safe.length,sample:sample.length,unixTimestampLikeNames:candidates.filter(f=>/(?:^|[^\d])1[5-9]\d{8}(?:\d{3})?(?:[^\d]|$)/.test(f.split("/").at(-1))).length}));
-              const o={jpeg:0,png:0,webp:0,other:0,unreadable:0,exifHeader:0,dateLike:0};
-              for(const f of sample){
-                const q=await cmd(prefix+"exec-out head -c 16 "+f+" | od -An -tx1",1250);
-                const raw=q.split("\n").map(v=>v.trim()).find(v=>/^(?:[0-9a-f]{2}\s+){3,15}[0-9a-f]{2}$/i.test(v));
-                if(!raw){o.unreadable++;console.log("SAMPLE_ACCESS_ERROR",/permission denied/i.test(q)?"denied":/not found/i.test(q)?"command_not_found":/invalid option/i.test(q)?"invalid_option":"no_bytes");continue;}
-                const hx=raw.replace(/\s/g,"").toLowerCase();
-                const k=/^ffd8ff/.test(hx)?"jpeg":/^89504e47/.test(hx)?"png":/^52494646.{8}57454250/.test(hx)?"webp":"other";
-                o[k]++;
-                if(hx.includes("45786966"))o.exifHeader++;
-                const d=await cmd(prefix+"exec-out head -c 65536 "+f+" | grep -aoE '[12][0-9]{3}:[01][0-9]:[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]'",1400);
-                if(d.split("\n").some(v=>/^\s*[12][0-9]{3}:[01][0-9]:[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]\s*$/.test(v)))o.dateLike++;
+              const now=Date.now();
+              const records=candidates.map(f=>{const base=f.split("/").at(-1);const matches=[...base.matchAll(/(?:^|[^\d])(1[5-9]\d{8})(\d{3})?(?=$|[^\d])/g)];const t=matches.map(m=>Number(m[2]?m[1]+m[2]:m[1]+"000")).filter(t=>t>Date.UTC(2017,0,1)&&t<now+86400000);return {f,t:t[0],width:matches[0]?.[2]?13:10};}).filter(o=>o.t);
+              const t=records.map(r=>r.t).sort((a,b)=>a-b);const days=new Set(t.map(t=>new Date(t).toISOString().slice(0,10))).size;
+              const recent=t.filter(t=>now-t<86400000*7).length;
+              let withMtime=0,withinMinute=0,withinHour=0,distinctDays=0;
+              const ranked=records.filter(r=>/^[A-Za-z0-9_./-]+$/.test(r.f)).sort((a,b)=>a.t-b.t);
+              const selected=[...new Set([ranked[0],ranked[Math.floor(ranked.length/4)],ranked[Math.floor(ranked.length/2)],ranked[Math.floor(ranked.length*.75)],ranked.at(-1)].filter(Boolean))];
+              for(const r of selected){
+                const o=await cmd(prefix+"shell stat -c %Y "+r.f,2600);
+                const m=o.split("\n").map(s=>s.trim()).find(s=>/^[12]\d{9}$/.test(s));
+                if(!m)continue;withMtime++;
+                const d=Math.abs(Number(m)*1000-r.t);
+                if(d<60000)withinMinute++;if(d<3600000)withinHour++;if(d>=86400000)distinctDays++;
               }
-              console.log("CACHE_DIRECT_READ",JSON.stringify(o));
+              console.log("FILENAME_TIME_ANALYSIS",JSON.stringify({files:records.length,msTokens:records.filter(r=>r.width===13).length,days,spanDays:t.length?Math.round((t.at(-1)-t[0])/86400000):0,lastSevenDays:recent,withinOneDay:t.filter(v=>now-v<86400000).length,mtimeSamples:withMtime,withinMinute,withinHour,distinctDays}));
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
           })().catch(e=>{console.error("CACHE_CHECK_FAILED",e.message);process.exitCode=1});
           JS
