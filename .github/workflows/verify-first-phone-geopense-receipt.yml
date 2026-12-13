@@ -1,0 +1,38 @@
+name: Verify first real Phone Geopense receipt
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-first-phone-geopense-receipt.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,time,json,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          url="https://"+u.netloc+"/api/services/fotoo_phone/status?return_response"
+          for attempt in range(30):
+              try:
+                  request=urllib.request.Request(url,data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                  with op.open(request,timeout=9) as response:
+                      result=json.load(response).get("service_response",{}).get("photos")
+                  if type(result) is int and result>0:
+                      print("FOTOO_PHONE_REAL_RECEIPT",result,flush=True)
+                      break
+              except (OSError,urllib.error.HTTPError,json.JSONDecodeError):
+                  pass
+              time.sleep(10)
+          else: print("FOTOO_PHONE_RECEIPT_WAITING",flush=True)
+          PY
