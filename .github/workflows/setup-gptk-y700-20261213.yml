@@ -105,7 +105,7 @@ jobs:
                 const host=f.map(val).find(t=>/^(?:(?:https?:\/\/)?(?:addons\.mozilla\.org|github\.com|photos\.google\.com|accounts\.google\.com)(?:\/|$)|moz-extension:\/\/)/i.test(t));
                 let hostSafe="";
                 if(host){try{hostSafe=new URL(host.includes("://")?host:"https://"+host).hostname}catch{}}
-                console.log("FIREFOX_STAGE",tag,JSON.stringify({pkg:[...new Set(all.map(n=>get(n.raw,"package")).filter(Boolean))],nodes:f.length,host:hostSafe,details}));
+                console.log("FIREFOX_STAGE",tag,JSON.stringify({pkg:[...new Set(all.map(n=>get(n.raw,"package")).filter(Boolean))],nodes:f.length,host:hostSafe,ids:[...new Set(f.map(n=>get(n.raw,"resource-id")).filter(Boolean))].slice(0,24),details}));
                 return f;
               }
               function pick(f,re){return f.find(n=>re.test(val(n)));}
@@ -115,7 +115,7 @@ jobs:
                 const b=box(target);if(b?.length!==4||b[2]<=b[0]||b[3]<=b[1])return false;
                 await wake();await cmd(prefix+"shell input tap "+((b[0]+b[2])>>1)+" "+((b[1]+b[3])>>1),1550);return true;
               }
-              const add=/^(?:Add to Firefox|Firefox에 추가)$/i, skip=/^(?:Skip|Not now|Maybe later|Start browsing|Start using Firefox|건너뛰기|나중에|나중에 하기|탐색 시작|브라우징 시작|Firefox 사용 시작|확인했음)$/i;
+              const add=/^(?:Add to Firefox|Firefox에 추가(?:하기)?|Add to Firefox for Android)$/i, skip=/^(?:Skip|Not now|Maybe later|Start browsing|Start using Firefox|건너뛰기|나중에|나중에 하기|탐색 시작|브라우징 시작|Firefox 사용 시작|확인했음)$/i;
               let paused=false, old=null, timeoutChanged=false, addon=false, gptk=false, login=false;
               try{
                 const v=await cmd(prefix+"shell settings get system screen_off_timeout",2300);
@@ -130,7 +130,7 @@ jobs:
                   const tamper=f.some(n=>/\bTampermonkey\b/i.test(val(n)));
                   const remove=pick(f,/^(?:Remove|제거|삭제)$/i);
                   if(tamper&&remove){addon=true;break;}
-                  const installed=pick(f,/Tampermonkey.*(?:has been added|added to Firefox|추가되었|추가됐|설치되었)/i);
+                  const installed=pick(f,/Tampermonkey.*(?:has been added|added to Firefox|추가되었|추가됐|설치되었)|(?:Added|추가됨):?\s*Tampermonkey/i);
                   if(installed){addon=true;const done=pick(f,/^(?:Okay|OK|Got it|확인|완료)$/i);if(done)await tap(done);break;}
                   const permission=pick(f,/^(?:추가|Add)$/i);
                   if(tamper&&permission&&f.some(n=>/data for all websites|모든 웹\s*사이트|needs your permission|권한/i.test(val(n)))){await tap(permission);continue;}
@@ -142,9 +142,12 @@ jobs:
                   }
                   const s=pick(f,skip);
                   if(s&&await tap(s))continue;
-                  if(k===0||k===3){await open(moz);continue;}
-                  if(!f.length){await launch(pkg);continue;}
-                  break;
+                  const recent=f.find(n=>/recent\.tab\.title/.test(get(n.raw,"resource-id"))&&/Tampermonkey/i.test(val(n)));
+                  if(recent&&await tap(recent))continue;
+                  if(k===1){await open(moz);continue;}
+                  if(!f.length&&k<2){await launch(pkg);continue;}
+                  if(k>=6&&!tamper)break;
+
                 }
                 console.log("TAMPERMONKEY_CONFIRMED",addon);
                 if(addon){
