@@ -89,7 +89,7 @@ jobs:
               const rid=n=>get(n.raw,"resource-id");
               function parse(xml){const f=[],stack=[];for(const m of xml.matchAll(/<node\b[^>]*>|<\/node>/g)){const raw=m[0];if(raw==="</node>"){stack.pop();continue;}const n={raw,p:stack.at(-1),kids:[]};n.p?.kids.push(n);f.push(n);if(!raw.endsWith("/>"))stack.push(n);}return f;}
               const bounds=n=>get(n.raw,"bounds").match(/\d+/g)?.map(Number);
-              let lastChrome=0, paused=false, created=false;
+              let lastChrome=0, paused=false, created=false, timeoutChanged=false, oldTimeout=null;
               const original=await cmd(prefix+"shell dumpsys activity services local.y700.googlevoice",3000);
               const svc=/ServiceRecord[^\n]*local\.y700\.googlevoice\//.test(original);
               const getFocus=async()=>/mCurrentFocus=[^\n]*com\.android\.chrome\//.test(await cmd(prefix+"shell dumpsys window | grep mCurrentFocus",2000));
@@ -100,6 +100,7 @@ jobs:
                 const xml=await cmd(prefix+"shell cat "+tmp,3200);
                 const f=parse(xml).filter(n=>get(n.raw,"package")==="com.android.chrome");
                 lastChrome=f.length?Date.now():0;
+                const all=parse(xml);console.log("ANDROID_SURFACE",tag,JSON.stringify({packages:[...new Set(all.map(n=>get(n.raw,"package")).filter(Boolean))], chromeIds:[...new Set(f.map(rid).filter(Boolean))].slice(0,38)}));
                 const allowed=/takeout\.google\.com|google photos|google 포토|다음 단계|next step|선택 해제|deselect|create export|내보내기 생성|내보내기 만들기|frequency|빈도|^zip$|^2\s*gb$|delivery method|전송 방법|selected|[\d,]+\s*개.*선택|선택된|export once|한 번 내보내기|1회 내보내기|다운로드 링크|download link|manage.*export|내보내기 관리|google.*(?:복사본|copy)|sign in|로그인|starting|만드는 중|생성 중|복사.*만들고/i;
                 const t=f.map(n=>({t:val(n),checked:get(n.raw,"checked"),bounds:bounds(n)})).filter(x=>allowed.test(x.t)).slice(0,25).map(n=>({...n,t:n.t.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig,"[account]")}));
                 console.log("PORTAL_UI",tag,JSON.stringify({total:f.length,controls:t,
@@ -129,14 +130,19 @@ jobs:
                 return true;
               }
               try{
+                const v=await cmd(prefix+"shell settings get system screen_off_timeout",2700);
+                oldTimeout=v.split("\n").map(x=>x.trim()).find(x=>/^(?:\d{2,10}|null)$/.test(x))||null;
+                if(oldTimeout!==null&&(oldTimeout==="null"||Number(oldTimeout)<300000)){await cmd(prefix+"shell settings put system screen_off_timeout 300000",1600);timeoutChanged=true;}
+                console.log("TEMP_SCREEN_TIMEOUT",timeoutChanged);
                 if(svc){await cmd(prefix+"shell am force-stop local.y700.googlevoice",1450);paused=true;}
                 console.log("SLIDESHOW_TEMPORARILY_PAUSED",paused);
                 await wake();
                 await cmd(prefix+"shell am start -a android.intent.action.VIEW -d "+url+" -p com.android.chrome",4100);
+                await page.waitForTimeout(4500);
                 let f=[];
-                for(let j=0;j<3;j++){
+                for(let j=0;j<4;j++){
                   f=await inspect("initial_"+j);
-                  if(f.length&&portal(f)&&f.length>36)break;
+                  if(f.length&&portal(f)&&(pick(f,photosRe)||pick(f,nextRe)))break;
                   if(!f.length)await launch("com.android.chrome");
                 }
                 let photos=!!pick(f,photosRe),one=matchOne(f);
@@ -163,6 +169,7 @@ jobs:
                 }
               }finally{
                 await cmd(prefix+"shell rm -f "+tmp,1000);
+                if(timeoutChanged){await cmd(prefix+"shell settings "+(oldTimeout==="null"?"delete system screen_off_timeout":"put system screen_off_timeout "+oldTimeout),1500);const v=await cmd(prefix+"shell settings get system screen_off_timeout",2300);console.log("SCREEN_TIMEOUT_RESTORED",v.split("\n").some(l=>l.trim()===oldTimeout));}
                 if(paused){await wake();await launch("local.y700.googlevoice");const after=await cmd(prefix+"shell dumpsys activity services local.y700.googlevoice",2700);console.log("SLIDESHOW_RESTORE",/ServiceRecord[^\n]*local\.y700\.googlevoice\//.test(after));}
               }
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
