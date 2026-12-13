@@ -1,0 +1,44 @@
+name: Read verified Y700 APK baseline and wireless ADB status
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/probe-y700-2-6-7-before-install.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=220) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          allowed={"versionName="+v for v in ("2.5.9","2.6.0","2.6.1","2.6.2","2.6.3","2.6.4","2.6.5","2.6.6","2.6.7")}
+          try:
+              state=call("status",{})
+              assert state["model"]=="TB320FC" and state["hardware_serial"]=="HA1XEY3J"
+              assert state.get("slideshow") in allowed
+              print("Y700_BASELINE_VERIFIED",state["slideshow"],flush=True)
+          except urllib.error.HTTPError as e:
+              print("Y700_BRIDGE_STATUS_HTTP",e.code,flush=True)
+              raise RuntimeError("ADB bridge status unavailable") from None
+          PY
