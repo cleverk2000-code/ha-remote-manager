@@ -131,8 +131,8 @@ jobs:
                 assert(t,"Enable switch not found");
                 if(get(t,"checked")==="true"){await tap(t);current=await inspect();logSafe(current);}
                 const id=get(t,"resource-id"), original=get(t,"bounds");
-                const off=current.nodes.some(n=>(/Switch$/.test(get(n,"class"))||/(?:enabled_switch|enable_switch)/i.test(get(n,"resource-id")))&&(id?get(n,"resource-id")===id:get(n,"bounds")===original)&&get(n,"checked")==="false");
-                assert(off&&match(current,/^Tampermonkey$/i).length>0,"Tampermonkey off state not confirmed");
+                const extensionOff=current.nodes.some(n=>(/Switch$/.test(get(n,"class"))||/(?:enabled_switch|enable_switch)/i.test(get(n,"resource-id")))&&(id?get(n,"resource-id")===id:get(n,"bounds")===original)&&get(n,"checked")==="false");
+                assert(extensionOff&&match(current,/^Tampermonkey$/i).length>0,"Tampermonkey off state not confirmed");
                 console.log("TAMPERMONKEY_DISABLED");
               }finally{
                 await cmd(prefix+"shell rm -f "+xml,1200);
