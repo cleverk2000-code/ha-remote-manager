@@ -124,109 +124,54 @@ jobs:
               function getSwitch(n){for(let p=n,i=0;p&&i<4;p=p.p,i++){const q=[p];const matches=[];while(q.length&&q.length<90){const x=q.shift();if(isSwitcher(x))matches.push(x);q.push(...x.kids);}if(matches.length===1)return matches[0];if(matches.length>1)return null;}return null;}
               const timeValues=new Set();
               function dates(nodes){let a=0;for(const n of nodes){if(rid(n)!=="tv_photo_time_taken")continue;a++;const v=val(n);if(/\d{4}/.test(v)&&/\d{1,2}:\d{2}/.test(v))timeValues.add(v);}return a;}
-              let changed=false,verified=false,nav=false, touchedMenu=false;
+              let chosen=false,masterOn=false,inSlide=false;
               try{
                 await wake();
                 if(!await focus())await launch();
-                if(!await focus())await launch();
-                if(!await focus())throw Error("Fotoo did not reach foreground");
-                let f=await inspect("initial");
-                const dismiss=f.find(n=>rid(n)==="iv_btn_close");
-                if(dismiss&&f.some(n=>/^(md_root|premium_header|tv_btn_feedback)$/i.test(rid(n)))&&await tap(dismiss))f=await inspect("dialog_closed");
-                if(!f.length&&await focus())f=await inspect("initial_second");
-                dates(f);
-                if(timeValues.size){verified=true;console.log("TIME_OPTION","already_visible");}
-                else{
-                  const settingNode=f=>select(f,/^(?:settings?|preferences|설정|設定)$/i,/(?:settings|preferences|gear)/i);
-                  const purePhoto=f=>f.some(n=>rid(n)==="image")&&!f.some(n=>/^(control_wall|layout_stream_google_photos|premium_header)$/i.test(rid(n)));
-                  const close=f.find(n=>rid(n)==="iv_btn_close")&&f.some(n=>rid(n)==="premium_header")?f.find(n=>rid(n)==="iv_btn_close"):null;
-                  if(close&&await tap(close))f=await inspect("premium_closed");
-                  nav=f.some(n=>["settings_root","ft_layout_settings","item_time_taken","item_photo_details"].includes(rid(n)));
-                  let settings=nav?null:settingNode(f);
-                  const photo=f.find(n=>rid(n)==="image");
-                  if(!nav&&!settings&&photo&&purePhoto(f)&&await tap(photo)){touchedMenu=true;f=await inspect("menu");settings=settingNode(f);}
-                  for(let k=0;!nav&&!settings&&k<3;k++){
-                    const scroll=f.find(n=>rid(n)==="scrollView")||f.find(n=>get(n.raw,"scrollable")==="true")||f.find(n=>rid(n)==="control_wall");
-                    const b=scroll&&box(scroll);
-                    if(!b||b.length!==4||b[3]-b[1]<100)break;
-                    touchedMenu=true;await wake();
-                    const x=Math.round(b[0]+(b[2]-b[0])*.75);
-                    await cmd(prefix+"shell input swipe "+x+" "+Math.round(b[1]+(b[3]-b[1])*.86)+" "+x+" "+Math.round(b[1]+(b[3]-b[1])*.15)+" 420",1200);
-                    f=await inspect("menu_scroll_"+k);settings=settingNode(f);
+                for(let j=0;j<8;j++){
+                  let f=await inspect("stage_"+j);
+                  if(!f.length){
+                    f=await inspect("stage_retry_"+j);
+                    if(!f.length){if(j<2){await launch();continue;}break;}
                   }
-                  if(settings){
-                    const clickable=x=>get(x.raw,"clickable")==="true";
-                    const button=[settings,settings.p,settings.p?.p].filter(Boolean).find(clickable)||settings;
-                    console.log("SETTINGS_CONTROL",rid(button),JSON.stringify(box(button)));
-                    if(await tap(button)){nav=true;f=await inspect("settings");}
+                  dates(f);
+                  const select=f.find(n=>/^date and time$/i.test(val(n)));
+                  if(select){
+                    const row=[select,select.p,select.p?.p].filter(Boolean);
+                    const checked=row.find(n=>get(n.raw,"checkable")==="true"&&get(n.raw,"checked")==="true");
+                    chosen=chosen||!!checked;
+                    console.log("TIME_FORMAT_CONFIRMED",!!checked);
                   }
-                  for(const [tag,re,ids] of [
-                    ["decoration",/^(?:decorations?|장식(?:\s*설정)?|꾸미기|装飾)$/i,/(?:^|_)decorations?$/i],
-                    ["photo_details",/^(?:photo details|photo information|photo info|사진\s*(?:상세\s*정보|정보|상세)|写真の詳細)$/i,/(?:^|_)photo_details$/i]]){
-                    if(!nav||f.some(n=>matchesTime(val(n))))break;
-                    const label=select(f,re,ids);
-                    if(label){
-                      const link=[label,label.p,label.p?.p].filter(Boolean).find(x=>get(x.raw,"clickable")==="true")||label;
-                      console.log("SETTING_NAV",tag,rid(link),JSON.stringify(box(link)));
-                      if(await tap(link))f=await inspect(tag);
-                    }
+                  const item=f.find(n=>rid(n)==="item_time_taken");
+                  if(item){
+                    const nodes=[item,...item.kids,...item.kids.flatMap(k=>k.kids)];
+                    if(nodes.some(n=>/^date and time$/i.test(val(n))))chosen=true;
+                    masterOn=masterOn||f.some(n=>rid(n)==="item_enable"&&get(n.raw,"checked")==="true");
+                    console.log("TIME_PREFERENCE",JSON.stringify({chosen,masterOn}));
                   }
-                  const recordControls=(tag,f)=>{
-                    const approved=/^(?:time taken|photo details|enable|enabled|disabled|on|off|none|date|time|date and time|date & time|date only|time only|show date|show time|do not show|hide|date and time taken|format|display|12-hour|24-hour|auto hide|always show|날짜|시간|안 함|사용|표시|끄기|켜기|촬영\s*(?:시간|일시))$/i;
-                    const row=f.find(n=>rid(n)==="item_time_taken");
-                    const q=row?[row]:[], content=[];
-                    while(q.length){const n=q.shift();if(val(n))content.push(val(n));q.push(...n.kids);}
-                    console.log("TIME_CONTROLS",tag,JSON.stringify({safeLabels:[...new Set(f.map(val).filter(t=>approved.test(t)))],timeRow:content.filter(t=>approved.test(t)||/^\s*(?:20\d\d|[01]?\d:)/.test(t)).map(t=>/\d{4}/.test(t)?"date_preview":t),switches:f.filter(isSwitcher).map(n=>[rid(n),get(n.raw,"checked")])}));
-                  };
-                  recordControls("initial",f);
-                  const master=f.find(n=>rid(n)==="item_enable");
-                  if(master&&get(master.raw,"checked")==="false"){
-                    const sw=master.kids.find(n=>rid(n)==="sw")||master;
-                    if(await tap(sw)){
-                      changed=true;f=await inspect("details_enabled");recordControls("after_master",f);
-                    }
-                  }
-                  const isOn=f=>f.some(n=>rid(n)==="item_enable"&&get(n.raw,"checked")==="true");
-                  let timeRow=f.find(n=>rid(n)==="item_time_taken");
-                  if(isOn(f)&&timeRow){
-                    const title=f.find(n=>matchesTime(val(n)));
-                    const sw=title&&getSwitch(title);
-                    if(sw&&rid(sw)!=="item_enable"&&get(sw.raw,"checked")==="true")verified=true;
-                    else if(sw&&rid(sw)!=="item_enable"&&get(sw.raw,"checked")==="false"){
-                      if(await tap(sw)){changed=true;f=await inspect("after_time_toggle");recordControls("time_toggle",f);const t=f.find(n=>matchesTime(val(n)));verified=!!t&&get(getSwitch(t)?.raw||"","checked")==="true";}
-                    }else if(await tap(timeRow)){
-                      f=await inspect("time_choices");recordControls("time_choices",f);
-                      const desired=f.find(n=>/^(?:date\s*(?:and|&|\+)\s*time|date and time taken|날짜\s*(?:및|와)\s*시간|촬영\s*일시)$/i.test(val(n)));
-                      if(desired){
-                        const click=[desired,desired.p,desired.p?.p].filter(Boolean).find(n=>get(n.raw,"clickable")==="true")||desired;
-                        if(await tap(click)){changed=true;f=await inspect("after_time_format");recordControls("time_format",f);}
+                  const isMenu=f.some(n=>/^(control_wall|layout_stream_google_photos|premium_header)$/i.test(rid(n)));
+                  if(f.some(n=>rid(n)==="image")&&!isMenu){
+                    inSlide=true;
+                    console.log("SLIDESHOW_VISIBLE",true);
+                    if(timeValues.size<2){
+                      for(let k=0;k<2;k++){
+                        await page.waitForTimeout(k?2400:1800);const v=await inspect("slides_"+k);
+                        console.log("TIME_READ_SAMPLE",JSON.stringify({hits:dates(v),distinct:timeValues.size}));
+                        if(timeValues.size>=2)break;
                       }
                     }
+                    break;
                   }
-                  console.log("TIME_SETTING_RESULT",JSON.stringify({changed,verified}));
-                  if(nav||touchedMenu)for(let j=0;j<4;j++){
-                    const screen=await inspect("return_"+j);dates(screen);
-                    if(!screen.length)break;
-                    const close=screen.find(n=>rid(n)==="iv_btn_close")&&screen.some(n=>rid(n)==="premium_header")?screen.find(n=>rid(n)==="iv_btn_close"):null;
-                    if(close&&await tap(close))continue;
-                    const img=screen.some(n=>rid(n)==="image");
-                    const visibleMenu=screen.some(n=>/^(control_wall|tv_section_title_photo_streams|layout_stream_google_photos)$/i.test(rid(n)));
-                    if(img&&!visibleMenu)break;
-                    await wake();await cmd(prefix+"shell input keyevent KEYCODE_BACK",1050);
+                  const close=f.find(n=>rid(n)==="iv_btn_close");
+                  if(close&&f.some(n=>/^(md_root|premium_header|tv_btn_feedback)$/i.test(rid(n)))&&await tap(close))continue;
+                  if(f.some(n=>/^(settings_editor|settings_root|item_time_taken|control_wall)$/i.test(rid(n)))){
+                    await wake();await cmd(prefix+"shell input keyevent KEYCODE_BACK",950);continue;
                   }
+                  break;
                 }
-                await wake();if(!await focus())await launch();
-                for(let j=0;j<(changed||verified?3:1);j++){
-                  const f=await inspect("slideshow_"+j);
-                  const hits=dates(f);
-                  console.log("TIME_READ_SAMPLE",JSON.stringify({hits,readable:timeValues.size}));
-                  if(timeValues.size>=2)break;
-                  if(j===0&&verified&&timeValues.size>0)await page.waitForTimeout(4500);
-                }
-                console.log("FINAL_RESULT",JSON.stringify({changed,optionConfirmedOn:verified||timeValues.size>0,distinctDatesRead:timeValues.size,foreground:await focus()}));
-              }finally{
-                await cmd(prefix+"shell rm -f "+file,1100);
-                if(!await focus()){await launch();console.log("RELAUNCH_FOREGROUND",await focus());}
+                console.log("FINAL_RESULT",JSON.stringify({chosen,masterOn,inSlide,distinctDatesRead:timeValues.size}));
+              } finally {
+                await cmd(prefix+"shell rm -f "+file,1200);
               }
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
           })().catch(e=>{console.error("OPTION_CHECK_FAILED",e.message);process.exitCode=1});
