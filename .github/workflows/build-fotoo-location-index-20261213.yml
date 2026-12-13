@@ -143,7 +143,7 @@ jobs:
           "$d8" --min-api 26 --lib "$platform" --output "$src/import.jar" $(find "$src/classes" -name '*.class')
           test -s "$src/import.jar"
       - run: python3 -m pip install --quiet websocket-client==1.8.0
-      - run: npm install --no-save playwright && npx playwright install chromium
+      - run: npm install --no-save playwright && (test -x /usr/bin/google-chrome || npx playwright install chromium)
       - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
@@ -185,7 +185,7 @@ jobs:
           const fs=require("node:fs"),assert=require("node:assert/strict");
           (async()=>{
             const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
-            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
             try{
               const context=await browser.newContext({viewport:{width:1280,height:800}});
               await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
@@ -243,10 +243,11 @@ jobs:
                   return {size:m?Number(m[1]):null, missing:/no such file/i.test(out), denied:/permission denied/i.test(out)};
                 };
                 let prepared=false;
-                const payload=b64.match(/.{1,120}/g);
+                const payload=b64.match(/.{1,1200}/g);
                 const one=payload[0];
                 const diagnose=s=>s.split("\n").filter(x=>x.trim()&&!x.includes(one)&&!/HA_TOKEN|authorization|access_token/i.test(x)).slice(-3).map(x=>x.trim().slice(0,160));
                 const wrapOptions=[
+                  s=>s,
                   s=>"'"+s+"'",
                   s=>'"'+s+'"',
                   s=>s.replace(/>/g,"\\>"),
