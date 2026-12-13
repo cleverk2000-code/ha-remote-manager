@@ -126,11 +126,11 @@ jobs:
                 console.log("SCREEN_CAPTURE_SIZE",size);
                 assert(size>64&&size<2600000,"Screenshot size not verified");
                 const output=await cmd(prefix+"shell base64 "+file,Math.max(5700,Math.ceil(size/35000)*1100));
-                const lines=output.split("\n").map(x=>x.trim()).filter(x=>/^[A-Za-z0-9+/]{16,}={0,2}$/.test(x)&&x.length%4===0);
+                const lines=output.split("\n").map(x=>x.trim()).filter(x=>/^[A-Za-z0-9+/]{2,}={0,2}$/.test(x)&&x.length%4===0);
                 let png=Buffer.from(lines.join(""),"base64");
                 if(png.length!==size&&lines.length){
                   const first=lines.findIndex(l=>l.startsWith("iVBORw0KGgo"));
-                  if(first>=0)png=Buffer.from(lines.slice(first).join(""),"base64");
+                  if(first>=0)png=Buffer.from(lines.slice(first).join("").slice(0,Math.ceil(size/3)*4),"base64");
                 }
                 assert(png.length===size&&png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])),"Screenshot transfer did not match source");
                 const width=png.readUInt32BE(16),height=png.readUInt32BE(20);
