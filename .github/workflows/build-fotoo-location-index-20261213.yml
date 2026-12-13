@@ -237,37 +237,53 @@ jobs:
               const binary=fs.readFileSync("/tmp/fotoo-import/import.jar");
               const b64=binary.toString("base64");
               try{
-                const host="/tmp/fotoo-import-"+nonce;
-                for(let i=0;i<b64.length;i+=1500)await cmd("echo "+b64.slice(i,i+1500)+" "+(i?">>":">")+" "+host+".b64",400);
-                await cmd("base64 -d "+host+".b64 > "+host+".jar",1100);
-                const hc=await cmd("wc -c "+host+".jar",1700);
-                const localSize=hc.split("\n").map(l=>l.trim().match(/^(\d+)\s+\/tmp\/fotoo-import-\d+\.jar$/)).find(Boolean);
-                assert(localSize&&Number(localSize[1])===binary.length,"ADB host importer size mismatch");
-                await cmd(prefix+"push "+host+".jar "+staging+".jar",3600);
-                await cmd(prefix+"shell chmod 400 "+staging+".jar",1000);
-                const verify=await cmd(prefix+"shell wc -c "+staging+".jar",2200);
-                const actual=verify.split("\n").map(l=>l.trim().match(/^(\d+)\s+\/data\/local\/tmp\/fotoo-index\/import-\d+\.jar$/)).find(Boolean);
-                assert(actual&&Number(actual[1])===binary.length,"On-device importer size mismatch");
-                const sh=Buffer.from("#!/system/bin/sh\numask 077\nnohup env CLASSPATH="+staging+".jar app_process /system/bin FotooImport > "+status+" 2>&1 </dev/null &\n").toString("base64");
-                await cmd("echo "+sh+" | base64 -d > "+host+".sh",900);
-                await cmd(prefix+"push "+host+".sh "+staging+".sh",2400);
-                await cmd("rm -f "+host+".jar "+host+".b64 "+host+".sh",1200);
-                await cmd(prefix+"shell sh "+staging+".sh",1900);
+                const wsize=async(path)=>{
+                  const out=await cmd(prefix+"shell wc -c "+path,1900);
+                  const m=out.split("\n").map(l=>l.trim().match(/^(\d+)\s+\/data\/local\/tmp\/fotoo-index\/import-\d+\.(?:b64|jar)$/)).find(Boolean);
+                  return {size:m?Number(m[1]):null, missing:/no such file/i.test(out), denied:/permission denied/i.test(out)};
+                };
+                let prepared=false;
+                const suffixes=[s=>"'"+s+"'",s=>'"'+s+'"',s=>s.replace(/>/g,"\\>")];
+                const first=b64.slice(0,1000);
+                for(const wrap of suffixes){
+                  await cmd(prefix+"shell "+wrap("echo "+first+" > "+staging+".b64"),850);
+                  const size=await wsize(staging+".b64");
+                  console.log("ADB_TRANSFER_PROBE",JSON.stringify(size));
+                  if(size.size!==first.length+1)continue;
+                  for(let i=1000;i<b64.length;i+=1000){
+                    await cmd(prefix+"shell "+wrap("echo "+b64.slice(i,i+1000)+" >> "+staging+".b64"),450);
+                  }
+                  const expected=b64.length+Math.ceil(b64.length/1000);
+                  const written=await wsize(staging+".b64");
+                  if(written.size!==expected){console.log("ADB_TRANSFER_LENGTH_MATCH",false);continue;}
+                  await cmd(prefix+"shell "+wrap("base64 -d "+staging+".b64 > "+staging+".jar"),1350);
+                  const writtenJar=await wsize(staging+".jar");
+                  if(writtenJar.size===binary.length){prepared=true;break;}
+                  console.log("ADB_DECODE_LENGTH_MATCH",false);
+                }
+                assert(prepared,"On-device importer transfer could not be verified");
+                await cmd(prefix+"shell chmod 400 "+staging+".jar",1200);
+                let out=await cmd(prefix+"shell CLASSPATH="+staging+".jar app_process /system/bin FotooImport",10000);
                 let complete=false;
-                for(let k=0;k<45;k++){
-                  const out=await cmd(prefix+"shell cat "+status,2000);
+                for(let k=0;k<36;k++){
+                  if(k>0)out=(data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
                   const lines=out.split("\n").map(l=>l.trim()).filter(l=>/^FOTOO_(?:CSV_FOUND \d+|DB_COUNTS (?:\d+ ){10}\d+|DB_ERROR [a-z_]+(?: [A-Za-z0-9_]+)?|DB_READY|DB_NO_GPS)$/.test(l));
                   if(lines.some(l=>/^FOTOO_DB_(?:READY|ERROR|NO_GPS)\b/.test(l))){
                     for(const l of lines)console.log(l);
                     complete=true;break;
                   }
-                  if(k===0||k===10)console.log("LOCAL_IMPORT_WAITING",k);
-                  await page.waitForTimeout(1800);
+                  if(k===0||k===10)console.log("LOCAL_IMPORT_WAITING",k,/FOTOO_CSV_FOUND \d+/.test(out),/Error|Exception/i.test(out));
+                  if(/Could not find class|ClassNotFoundException|Permission denied|Unable to open dex|not found|aborted|not permitted/i.test(out)){
+                    console.log("LOCAL_IMPORT_PROCESS_ERROR",/ClassNotFoundException|Could not find class/i.test(out),/Permission denied|not permitted/i.test(out));
+                    break;
+                  }
+                  await page.waitForTimeout(3000);
                 }
                 assert(complete,"No importer completion marker");
               }finally{
-                await cmd(prefix+"shell rm -f "+staging+".sh "+staging+".jar "+status,1400);
+                await cmd(prefix+"shell rm -f "+staging+".b64 "+staging+".jar",1400);
               }
+
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
           })().catch(e=>{console.error("VERIFY_FAILED",e.message);process.exitCode=1});
           JS
