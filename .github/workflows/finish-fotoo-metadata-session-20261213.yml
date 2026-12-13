@@ -112,19 +112,28 @@ jobs:
                 const closest=(nodes,re)=>nodes.find(n=>re.test(get(n,"resource-id")));
                 const relevant=/^(?:(?:Extensions?|Add-ons?) (?:Manager|Settings|Management)|(?:Manage )?(?:Extensions?|Add-ons?)|확장\s*기능(?:\s*관리자?|\s*설정)?|부가\s*기능(?:\s*관리자?|\s*설정)?|Tampermonkey|Enable(?:d)?|Disable(?:d)?|활성화(?:됨)?|비활성화(?:됨)?|사용(?:함|안 함)?|Turn off|끔|켜기|끄기|설정|Settings|제거|Remove)$/i;
                 const logSafe=(state)=>console.log("EXTENSION_UI",JSON.stringify(state.nodes.map(n=>[get(n,"text").trim()||get(n,"content-desc").trim(),get(n,"class").split(".").pop(),get(n,"checked")]).filter(a=>relevant.test(a[0])||a[1]==="Switch").map(a=>[relevant.test(a[0])?a[0]:"",a[1],a[2]]).slice(0,25)));
-                await open("https://photos.google.com/");
+                await open("https://addons.mozilla.org/ko/android/addon/tampermonkey/");
                 let current=await inspect();logSafe(current);
-                let menu=closest(current.nodes,/(?:browser_toolbar_menu|toolbar.*menu|menu_button)$/i)||match(current,/^(?:메뉴|Menu|More options|추가 옵션)$/i).find(n=>get(n,"clickable")==="true");
-                assert(menu,"Firefox menu not found");
-                await tap(menu);current=await inspect();logSafe(current);
-                const ext=match(current,/^(?:(?:Manage )?(?:Extensions?|Add-ons?)|확장\s*기능(?:\s*관리자?)?|부가\s*기능(?:\s*관리자?)?)$/i)[0];
-                assert(ext,"Firefox extensions menu not found");
-                await tap(ext);current=await inspect();logSafe(current);
+                const managerLink=match(current,/^(?:Manage Extension|확장\s*기능\s*관리|부가\s*기능\s*관리)$/i)[0];
+                if(managerLink){
+                  await tap(managerLink);current=await inspect();logSafe(current);
+                }else{
+                  let menu=closest(current.nodes,/(?:browser_toolbar_menu|toolbar.*menu|menu[_.]?button|(?:^|\/)menu)$/i)||match(current,/^(?:메뉴|Menu|More options|추가 옵션|메뉴 열기|Open menu)$/i).find(n=>get(n,"clickable")==="true");
+                  if(!menu){await wake();await cmd(prefix+"shell input keyevent KEYCODE_MENU",1900);}
+                  else await tap(menu);
+                  current=await inspect();logSafe(current);
+                  const candidates=match(current,/^(?:(?:Manage )?(?:Extensions?|Add-ons?)|확장\s*기능(?:\s*관리자?)?|부가\s*기능(?:\s*관리자?)?)$/i);
+                  console.log("MENU_IDENTIFIERS",JSON.stringify(current.nodes.map(n=>get(n,"resource-id")).filter(id=>/menu|extension|addon/i.test(id)).slice(0,30)));
+                  assert(candidates.length>0,"Firefox extensions menu not found");
+                  await tap(candidates[0]);current=await inspect();logSafe(current);
+                }
                 const manage=match(current,/^(?:Manage (?:Extensions|Add-ons)|(?:Extensions|Add-ons) Manager|확장\s*기능\s*관리자?|부가\s*기능\s*관리자?)$/i)[0];
                 if(manage){await tap(manage);current=await inspect();logSafe(current);}
                 const installed=match(current,/^Tampermonkey$/i);
                 assert(installed.length>0,"Tampermonkey entry not found");
-                await tap(installed[0]);current=await inspect();logSafe(current);
+                if(!current.nodes.some(n=>/Switch$/.test(get(n,"class"))||/(?:enabled_switch|enable_switch)/i.test(get(n,"resource-id")))){
+                  await tap(installed[0]);current=await inspect();logSafe(current);
+                }
                 assert(match(current,/^Tampermonkey$/i).length>0,"Tampermonkey details not verified");
                 let toggles=current.nodes.filter(n=>/Switch$/.test(get(n,"class"))||/(?:enabled_switch|enable_switch)/i.test(get(n,"resource-id")));
                 let t=toggles.find(n=>/(?:enable|disable|사용|활성화)/i.test(get(n,"text")+" "+get(n,"content-desc")+" "+get(n,"resource-id"))) || (toggles.length===1&&!/private|시크릿/i.test(get(toggles[0],"text")+" "+get(toggles[0],"content-desc"))?toggles[0]:null);
