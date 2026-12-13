@@ -205,13 +205,25 @@ jobs:
                 const ms=line.includes("uiautomator dump")?10000:line.includes("shell cat ")?4500:line.includes("adb connect")?6500:line.includes("monkey -p")?4500:2600;
                 return await cmd(line,ms);
               }
-              const prefix="adb -s 192.168.0.80:43021 ";
-              const connected=await run("adb connect 192.168.0.80:43021");
-              const devices=await run("adb devices -l");
-              console.log("TRANSPORT_RESULT",/already connected|connected to/.test(connected),/192\.168\.0\.80:43021\s+device\b/.test(devices));
-              const serial=await run(prefix+"shell getprop ro.serialno");
-              const model=await run(prefix+"shell getprop ro.product.model");
-              assert(serial.includes("HA1XEY3J")&&model.includes("TB320FC"),"Tablet identity not verified");
+              let prefix=null;
+              const candidates=new Set(["192.168.0.80:43021"]);
+              const add=(s)=>{for(const m of s.matchAll(/192\.168\.0\.80:[0-9]{2,5}/g))candidates.add(m[0]);};
+              add(await cmd("adb mdns services",2600));
+              add(await cmd("adb devices -l",2300));
+              for(const endpoint of [...candidates].slice(0,5)){
+                const connected=await run("adb connect "+endpoint);
+                const devices=await run("adb devices -l");
+                const ready=devices.split("\n").some(l=>l.trim().startsWith(endpoint)&&/^\S+\s+device(?:\s|$)/.test(l.trim()));
+                console.log("TRANSPORT_RESULT",/already connected|connected to/.test(connected),ready,
+                  /refused/i.test(connected),/timed out|No route/i.test(connected),/failed to authenticate|unauthorized/i.test(connected));
+                if(!ready)continue;
+                const candidate="adb -s "+endpoint+" ";
+                let serial=await run(candidate+"shell getprop ro.serialno");
+                let model=await run(candidate+"shell getprop ro.product.model");
+                if(serial.includes("HA1XEY3J")&&model.includes("TB320FC")){prefix=candidate;break;}
+              }
+              console.log("DEVICE_DISCOVERY_COUNT",candidates.size);
+              assert(prefix,"Tablet identity not verified");
               console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
               const dir="/data/local/tmp/fotoo-index";
               const nonce=String(Date.now());
