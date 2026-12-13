@@ -159,7 +159,7 @@ jobs:
                   await page.waitForTimeout(3000);
                   const st=await inspect();
                   const down=matcher(st.nodes,/^(?:Download|다운로드)$/i).find(n=>get(n,"class")==="android.widget.Button");
-                  if(down&&/metadata(?: \(\\d+\\))?\.csv/i.test(st.ui))await tap(down);
+                  if(down&&/metadata(?: \(\d+\))?\.csv/i.test(st.ui))await tap(down);
                   const out=await dl();
                   const matched=out.split("\n").map(l=>l.match(/(?:^|\s)(metadata(?: \(\d+\))?\.csv)\s*$/)).find(Boolean);
                   if(matched){
