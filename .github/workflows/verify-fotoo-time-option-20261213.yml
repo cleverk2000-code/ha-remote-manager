@@ -84,17 +84,28 @@ jobs:
               const file="/sdcard/fotoo_option_check.xml";
               const get=(n,k)=>(n.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
               const focus=async()=>/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(await cmd(prefix+"shell dumpsys window | grep mCurrentFocus",2000));
-              async function launch(){await cmd(prefix+"shell monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1",3900);}
+              async function diagnose(tag){
+                const a=await cmd(prefix+"shell dumpsys power | grep -E 'mWakefulness=|Display Power: state='",1700);
+                const b=await cmd(prefix+"shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",1700);
+                const c=await cmd(prefix+"shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'",1700);
+                const pkg=(re,v)=>v.match(re)?.[1]||"none";
+                const data={state:a.match(/mWakefulness=(Awake|Asleep|Dozing|Dreaming)/)?.[1]||"unknown",display:a.match(/Display Power: state=(ON|OFF|DOZE)/)?.[1]||"unknown",focus:pkg(/mCurrentFocus=[^\n]*?\s([a-zA-Z0-9_.]+)\//,b),resumed:pkg(/(?:topResumedActivity|mResumedActivity)[^\n]*?\s([a-zA-Z0-9_.]+)\//,c)};
+                console.log("SCREEN_DIAG",tag,JSON.stringify(data));return data;
+              }
+              async function wake(){await cmd(prefix+"shell input keyevent KEYCODE_WAKEUP",1000);await cmd(prefix+"shell wm dismiss-keyguard",1000);}
+              async function launch(){await wake();await cmd(prefix+"shell monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1",3900);}
+
               function xmlNodes(xml){const l=[],stack=[];for(const m of xml.matchAll(/<node\b[^>]*>|<\/node>/g)){const raw=m[0];if(raw==="</node>"){stack.pop();continue;}const n={raw,p:stack.at(-1),kids:[]};if(n.p)n.p.kids.push(n);l.push(n);if(!raw.endsWith("/>"))stack.push(n);}return l;}
               const val=n=>(get(n.raw,"text")||get(n.raw,"content-desc")).replace(/&amp;/g,"&").trim();
               const rid=n=>get(n.raw,"resource-id").split(":id/").at(-1);
               const box=n=>get(n.raw,"bounds").match(/\d+/g)?.map(Number);
               async function tap(n){const b=box(n);if(b?.length!==4||b[2]<=b[0]||b[3]<=b[1]||!await focus())return false;await cmd(prefix+"shell input tap "+(b[0]+b[2]>>1)+" "+(b[1]+b[3]>>1),1200);return true;}
               async function inspect(tag){
-                const out=await cmd(prefix+"shell uiautomator dump "+file,7500);
+                if(!await focus()){const d=await diagnose(tag);if(d.state==="Asleep"||d.state==="Dozing"||d.display==="OFF"||d.focus==="com.android.systemui"){await wake();await diagnose(tag+"_after_wake");}}
+                const out=await cmd(prefix+"shell uiautomator dump "+file,6300);
                 if(!/dumped to:/.test(out)){console.log("NO_DUMP",tag,/idle/i.test(out));return [];}
                 const xml=await cmd(prefix+"shell cat "+file,3000);
-                const f=xmlNodes(xml).filter(n=>get(n.raw,"package")==="com.bo.fotoo");
+                const all=xmlNodes(xml);const f=all.filter(n=>get(n.raw,"package")==="com.bo.fotoo");if(!f.length)console.log("UI_PACKAGES",tag,JSON.stringify([...new Set(all.map(n=>get(n.raw,"package")).filter(Boolean))]));
                 const labels=f.map(val).filter(t=>/\b(?:settings|decorations|photo details|time taken|capture time|date taken|display|time and weather)\b|설정|꾸미기|장식|사진 정보|사진 상세|촬영\s*(?:시간|일시|날짜|시각)/i.test(t)&&!/\d{4}/.test(t));
                 console.log("FOTOO_UI",tag,JSON.stringify({nodes:f.length,labels:[...new Set(labels)].slice(0,25),ids:[...new Set(f.map(rid).filter(x=>x&&!x.includes("android:")))].slice(0,55)}));
                 return f;
@@ -107,7 +118,7 @@ jobs:
               function dates(nodes){let a=0;for(const n of nodes){if(rid(n)!=="tv_photo_time_taken")continue;a++;const v=val(n);if(/\d{4}/.test(v)&&/\d{1,2}:\d{2}/.test(v))timeValues.add(v);}return a;}
               let changed=false,verified=false,nav=false, touchedMenu=false;
               try{
-                await cmd(prefix+"shell input keyevent 224",1000);
+                await wake();
                 if(!await focus())await launch();
                 if(!await focus())await launch();
                 if(!await focus())throw Error("Fotoo did not reach foreground");
@@ -130,7 +141,12 @@ jobs:
                     await cmd(prefix+"shell input swipe "+x+" "+Math.round(b[1]+(b[3]-b[1])*.86)+" "+x+" "+Math.round(b[1]+(b[3]-b[1])*.15)+" 420",1200);
                     f=await inspect("menu_scroll_"+k);settings=settingNode(f);
                   }
-                  if(settings&&await tap(settings)){nav=true;f=await inspect("settings");}
+                  if(settings){
+                    const clickable=x=>get(x.raw,"clickable")==="true";
+                    const button=[settings,settings.p,settings.p?.p].filter(Boolean).find(clickable)||settings;
+                    console.log("SETTINGS_CONTROL",rid(button),JSON.stringify(box(button)));
+                    if(await tap(button)){nav=true;await diagnose("settings_tapped");f=await inspect("settings");}
+                  }
                   for(const [tag,re,ids] of [
                     ["decoration",/^(?:decorations?|장식(?:\s*설정)?|꾸미기|装飾)$/i,/(?:^|_)decorations?$/i],
                     ["photo_details",/^(?:photo details|photo information|사진\s*(?:상세\s*정보|정보|상세)|写真の詳細)$/i,/(?:^|_)photo_details$/i]]){
