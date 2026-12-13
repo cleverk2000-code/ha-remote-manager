@@ -164,8 +164,18 @@ jobs:
                   console.log("MV_NATIVE_ACTIVITY",x);
                 };
                 await front();
-                const launch=await cmd("shell \"am start -W -a android.intent.action.VIEW -d 'melonapp://play?cid=30536155&ctype=1&menuid=2079' -p com.iloen.melon\"",16000);
-                console.log("MELON_CTYPE_URI_START",JSON.stringify({success:/Status:\s*ok/.test(launch),unresolved:/unable to resolve|Error:|Exception/i.test(launch),activity:launch.match(/Activity:\s+(com\.iloen\.melon\/[\w.$]+)/)?.[1]||null}));
+                const uriScript="/data/local/tmp/y700-melon-uri-verified.sh";
+                const body="#!/system/bin/sh\nu='melonapp://play?cid=30536155&ctype=1&menuid=2079'\nprintf 'MELON_EXACT_URI=%s\\n' \"$u\"\nam start -W -a android.intent.action.VIEW -d \"$u\" -p com.iloen.melon\nprintf 'MELON_AM_EXIT=%s\\n' \"$?\"\n";
+                const fragment=Buffer.from(body,"utf8").toString("base64");
+                await cmd("shell echo "+fragment+" > "+uriScript+".b64",8000);
+                await cmd("shell base64 -d "+uriScript+".b64 > "+uriScript,9000);
+                const stagedUri=await cmd("shell sha256sum "+uriScript,8000);
+                assert(stagedUri.includes(crypto.createHash("sha256").update(body).digest("hex")),"URI command script did not arrive intact");
+                try{
+                  const launch=await cmd("shell sh "+uriScript,20000);
+                  const rows=launch.split("\n").filter(l=>/MELON_EXACT_URI=melonapp|MELON_AM_EXIT=|Starting: Intent|Status:|Activity:|Error:|Permission Denial|not allowed|unable to resolve|is not a permitted|denied/i.test(l));
+                  console.log("MELON_VERIFIED_LAUNCH",JSON.stringify(rows.map(x=>x.slice(0,230)).slice(-12)));
+                }finally{await cmd("shell rm -f "+uriScript+".b64 "+uriScript,8000);}
                 const out=await cmd("shell am instrument --no-restart -w -r "+runner,90000);
                 const result=out.match(/media_id_result=(?:target=true state=-?\d+ mediaId=[A-Za-z0-9_.:/-]+ descriptionId=[A-Za-z0-9_.:/-]+ keyPresent=(?:true|false)|target=false|error=[A-Za-z]+)\b/);
                 if(!result)throw Error("No diagnostic result from Android");
