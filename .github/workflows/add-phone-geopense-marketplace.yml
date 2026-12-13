@@ -1,0 +1,108 @@
+name: Add the specified Phone Geopense repository in Home Assistant
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/add-phone-geopense-marketplace.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ha-geopense-marketplace
+  cancel-in-progress: false
+jobs:
+  register:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,re,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=20) as r:return json.load(r)
+          def status():
+              x=rest("/api/services/fotoo_phone/status?return_response",{}).get("service_response",{}).get("photos")
+              assert type(x) is int and x>=0
+              return x
+          before=status()
+          print("EXISTING_RECEIVER_OK",before,flush=True)
+          cfg=rest("/api/config"); comps=set(cfg.get("components",[]))
+          print("HA_CORE",str(cfg.get("version",""))[:24],"MARKETPLACE",("marketplace" in comps),"HACS",("hacs" in comps),flush=True)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=120,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          notices=[]
+          def ws(kind,**data):
+              global seq
+              seq+=1
+              w.send(json.dumps(dict(id=seq,type=kind,**data)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("type")=="event" and "geopense" in str(r).lower():notices.append(r)
+                  if r.get("id")==seq and r.get("type")=="result":return r
+          def reason(r):
+              e=r.get("error") or {}
+              raw=str(e.get("message","")).lower()
+              if "404" in raw or "not found" in raw or "private" in raw:return "repository_not_accessible"
+              if "auth" in raw or "github" in raw and "connect" in raw:return "github_not_connected_or_unauthorized"
+              if "warning" in raw:return "first_use_warning_not_accepted"
+              return re.sub("[^a-zA-Z0-9_-]","",str(e.get("code","")))[:60] or "no_error_code"
+          name="cleverk2000-code/Phone-geopense"
+          platform="marketplace" if "marketplace" in comps else "hacs" if "hacs" in comps else None
+          def lookup(result):
+              rs=result.get("result")
+              return next((x for x in rs if str(x.get("full_name","")).lower()==name.lower()),None) if isinstance(rs,list) else None
+          def final(state):
+              print("GEO_REGISTRATION_STATE",state,flush=True)
+              print("EXISTING_RECEIVER_AFTER",status(),flush=True)
+              w.close()
+          if platform is None:
+              final("no_store_integration")
+              raise SystemExit
+          if platform=="hacs":
+              w.send(json.dumps({"id":900001,"type":"subscribe_events","event_type":"hacs/error"}))
+          key=platform+"/repositories/"
+          base=ws(key+"list",categories=["integration"])
+          if not base.get("success"):
+              final(reason(base));raise SystemExit
+          found=lookup(base)
+          if found is None:
+              if platform=="marketplace":
+                  detected=ws(key+"detect",repository="https://github.com/"+name)
+                  print("GEO_DETECT",bool(detected.get("success")),reason(detected),flush=True)
+              add=ws(key+"add",repository="https://github.com/"+name,category="integration")
+              print("GEO_ADD_RESULT",bool(add.get("success")),reason(add),flush=True)
+              for _ in range(3):
+                  found=lookup(ws(key+"list",categories=["integration"]))
+                  if found:break
+                  time.sleep(3)
+              if found is None:
+                  combined=str(notices).lower()
+                  why=reason(add)
+                  if "404" in combined or "not found" in combined or "private" in combined:why="repository_not_accessible"
+                  final(why if not add.get("success") or why!="no_error_code" else "not_listed_after_add")
+                  raise SystemExit
+          print("GEO_LIST_VERIFIED",bool(found.get("installed")),flush=True)
+          if found.get("category")!="integration" or found.get("domain")!="fotoo_phone":
+              final("could_not_confirm_target_domain");raise SystemExit
+          repo_id=str(found.get("id",""));assert re.fullmatch(r"[0-9]+",repo_id)
+          if not found.get("installed"):
+              action="install" if platform=="marketplace" else "download"
+              installed=ws(platform+"/repository/"+action,repository=repo_id,version="main")
+              print("GEO_INSTALL_RESULT",bool(installed.get("success")),reason(installed),flush=True)
+              if not installed.get("success"):
+                  final(reason(installed));raise SystemExit
+          final("installed_verified" if (lookup(ws(key+"list",categories=["integration"])) or {}).get("installed") else "not_verified_as_installed")
+          PY
