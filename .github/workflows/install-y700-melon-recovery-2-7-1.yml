@@ -122,7 +122,7 @@ jobs:
               assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
               const query="멜론에서 소연의 퇴사할게요 틀어 줘";
               const receiver="local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver";
-              const broadcast=method=>"shell am broadcast -n "+receiver+" -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method "+method+" --es phrase \\""+query+"\\"";
+              const broadcast=method=>"shell 'am broadcast -n "+receiver+" -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method "+method+" --es phrase "+String.fromCharCode(34)+query+String.fromCharCode(34)+"'";
               await cmd(broadcast("retirement_diagnostic"),12000);
               await page.waitForTimeout(12500);
               const log=await cmd("logcat -d -v time -s Y700Melon:I",12000);
