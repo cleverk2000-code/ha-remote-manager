@@ -91,12 +91,18 @@ jobs:
               }
               assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
               assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
-              const out=await cmd("logcat -d -t 1600 -v time -s Y700Melon:I",16000);
+              const out=await cmd("logcat -d -v time -s Y700Melon:I Y700VoiceRetry:I",16000);
               const lines=out.split("\n").filter(l=>/\bY700Melon\s*[:(]/.test(l));
               const patterns=[/search resolved source=[a-z_]+/,/search no unambiguous matching result/,/keyword search failed: [A-Za-z]+/,/HTML search failed: [A-Za-z]+/,/artist catalog candidates=\d+/,/TRACK_ATTEMPT method=[^ ]+ id=\d*/,/TRACK_REJECTED method=[^ ]+ [A-Za-z]+/,/TRACK_VERIFIED method=[^ ]+ id=\d+ position=\d+/,/TRACK_UNVERIFIED method=[^ ]+ state=-?\d+/,/background method=[^ ]+ (?:sent|verified|unverified|exception)/];
               let n=0;
               for(const l of lines.slice(-80)){for(const p of patterns){const m=l.match(p);if(m){console.log("DEVICE_MELON",l.match(/\d\d-\d\d \d\d:\d\d:\d\d\.\d+/)?.[0]||"",m[0]);n++;break}}}
-              console.log("FILTERED_MELON_LOG_COUNT",n);
+              console.log("FILTERED_MELON_LOG_COUNT",n,"tags",lines.length,"command_done",!out.includes("error:"));
+              const pre=out.split("\n").filter(l=>/Y700VoiceRetry\s*[:(].*retry silence timeout/.test(l));
+              console.log("VOICE_SILENCE_RECORDS",pre.slice(-8).map(l=>l.match(/\d\d-\d\d \d\d:\d\d:\d\d\.\d+/)?.[0]).filter(Boolean).join(","));
+              const sessions=await cmd("shell dumpsys media_session",12000);
+              const target=sessions.split("\n").findIndex(l=>/package=com\.iloen\.melon\b/.test(l));
+              const state=target<0?null:sessions.split("\n").slice(target,target+16).join("\n").match(/PlaybackState \{state=(-?\d+).*?actions=(\d+)/);
+              console.log("MELON_SESSION_PRESENT",target>=0,"STATE",state?.[1]||"unknown","PLAY_FROM_SEARCH",state?((BigInt(state[2])&2048n)!==0n):"unknown","PLAY_FROM_ID",state?((BigInt(state[2])&1024n)!==0n):"unknown");
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("MELON_LOG_READ_FAILED",e.name);process.exitCode=1});
           JS
