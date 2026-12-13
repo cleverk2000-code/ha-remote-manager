@@ -1,0 +1,325 @@
+name: Count the union of both Fotoo exports without changing the active database
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/count-union-fotoo-location-sources.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  reconnect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: |
+          set -eu
+          src=/tmp/fotoo-import
+          mkdir -p "$src/classes"
+          cat > "$src/FotooImport.java" <<'JAVA'
+          import android.database.Cursor;
+          import android.database.DatabaseUtils;
+          import android.database.sqlite.SQLiteDatabase;
+          import android.database.sqlite.SQLiteStatement;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.time.Instant;
+          import java.util.*;
+          import java.util.regex.Pattern;
+          
+          public final class FotooImport {
+            private static final String DIR="/data/local/tmp/fotoo-index";
+            private static final Pattern CSV_NAME=Pattern.compile("metadata(?:[ _-]?\\(\\d+\\)|[-_]\\d+)?\\.csv",Pattern.CASE_INSENSITIVE);
+            private static final String[] REQ={"takenAt","latitude","longitude","locationName"};
+            private static class Csv implements AutoCloseable {
+              final PushbackReader in;
+              Csv(File f) throws IOException {
+                in=new PushbackReader(new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8),65536),2);
+                int c=in.read(); if(c!=-1&&c!=0xfeff)in.unread(c);
+              }
+              ArrayList<String> next() throws IOException {
+                ArrayList<String> row=new ArrayList<>();StringBuilder s=new StringBuilder();
+                boolean any=false,quoted=false;int c;
+                while((c=in.read())!=-1){
+                  any=true;
+                  if(quoted){
+                    if(c=='"'){int n=in.read();if(n=='"'){s.append('"');}else{quoted=false;if(n!=-1)in.unread(n);}}
+                    else{s.append((char)c);}
+                  }else if(c=='"'&&s.length()==0)quoted=true;
+                  else if(c==','){row.add(s.toString());s.setLength(0);}
+                  else if(c=='\n'||c=='\r'){
+                    if(c=='\r'){int n=in.read();if(n!=-1&&n!='\n')in.unread(n);}
+                    row.add(s.toString());return row;
+                  }else s.append((char)c);
+                  if(s.length()>16*1024*1024||row.size()>256)throw new IOException("oversize row");
+                }
+                if(quoted)throw new IOException("incomplete CSV");
+                if(!any)return null;
+                row.add(s.toString());return row;
+              }
+              public void close() throws IOException {in.close();}
+            }
+            private static String val(ArrayList<String> row,int idx){return idx<row.size()?row.get(idx):"";}
+            private static long number(SQLiteDatabase db,String q){return DatabaseUtils.longForQuery(db,q,null);}
+            private static File choose(){
+              File[] l=new File("/sdcard/Download").listFiles(f->f.isFile()&&f.length()>40&&CSV_NAME.matcher(f.getName()).matches());
+              if(l==null||l.length==0) return null;
+              l=Arrays.stream(l).filter(f->f.getName().replace(" ","").equalsIgnoreCase("metadata(1).csv") && f.lastModified()>=1797168395000L && f.length()<=256L*1024*1024).toArray(File[]::new);
+              if(l.length==0)return null;
+              Arrays.sort(l, Comparator.comparingLong(File::lastModified).reversed());
+              return l[0];
+            }
+            public static void main(String[] args) {
+              String stage="file";
+              File tmp=new File(DIR,"work-"+android.os.Process.myPid()+".sqlite");
+              SQLiteDatabase db=null;
+              long rows=0,badTime=0,noGps=0,withGps=0,names=0,namesWithoutGps=0,nameFields=0;
+              try {
+                File csv=choose();if(csv==null){System.out.println("FOTOO_DB_ERROR file_not_found");return;}
+                long csvBytes=csv.length(); long changed=csv.lastModified();
+                System.out.println("FOTOO_CSV_FOUND "+csvBytes);
+                stage="headers";
+                try(Csv reader=new Csv(csv)){
+                  ArrayList<String> h=reader.next();
+                  if(h==null)throw new IOException();
+                  int[] i=new int[REQ.length];for(int j=0;j<i.length;j++){i[j]=h.indexOf(REQ[j]);if(i[j]<0)throw new IOException();}
+                  stage="open_db";
+                  db=SQLiteDatabase.openOrCreateDatabase(tmp,null);
+                  db.execSQL("CREATE TABLE points (taken_utc INTEGER NOT NULL, lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, PRIMARY KEY(taken_utc,lat_e6,lon_e6)) WITHOUT ROWID");
+                  db.execSQL("CREATE TABLE labels (lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, name TEXT NOT NULL, radius_m INTEGER NOT NULL CHECK(radius_m BETWEEN 1 AND 300), PRIMARY KEY(lat_e6,lon_e6,name)) WITHOUT ROWID");
+                  db.execSQL("CREATE TABLE photo_labels (taken_utc INTEGER NOT NULL, lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(taken_utc,lat_e6,lon_e6,name)) WITHOUT ROWID");
+                  db.execSQL("CREATE TABLE named_times (taken_utc INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(taken_utc,name)) WITHOUT ROWID");
+          db.execSQL("CREATE TABLE minute_labels (minute_utc INTEGER PRIMARY KEY, name TEXT, distinct_names INTEGER NOT NULL)");
+          db.setVersion(3);
+                  stage="parse_rows";
+                  db.beginTransaction();
+                  try(SQLiteStatement p=db.compileStatement("INSERT OR IGNORE INTO points VALUES(?,?,?)");
+                      SQLiteStatement n=db.compileStatement("INSERT OR IGNORE INTO photo_labels VALUES(?,?,?,?)");
+                    SQLiteStatement l=db.compileStatement("INSERT OR IGNORE INTO named_times VALUES(?,?)")){
+                    ArrayList<String> r;
+                    while((r=reader.next())!=null){
+                      if(r.size()==1&&r.get(0).isEmpty())continue;
+                      if(r.size()!=h.size())throw new IOException("malformed row");
+                      rows++;
+                      long t;
+                      try{
+                        t=Instant.parse(val(r,i[0]).trim()).getEpochSecond();
+                        if(t < -2208988800L || t >= 4102444800L)throw new IllegalArgumentException();
+                      }catch(RuntimeException e){badTime++;continue;}
+                      String name=val(r,i[3]).trim().replaceAll("\\s+"," ");
+                      if(name.length()>180||name.codePoints().anyMatch(Character::isISOControl))name="";
+                      if(!name.isEmpty()){
+                        nameFields++;l.bindLong(1,t);l.bindString(2,name);l.executeInsert();
+                      }
+                      long lat,lon;
+                      try{
+                        double a=Double.parseDouble(val(r,i[1])),b=Double.parseDouble(val(r,i[2]));
+                        if(!Double.isFinite(a)||!Double.isFinite(b)||Math.abs(a)>90||Math.abs(b)>180||(a==0&&b==0))throw new IllegalArgumentException();
+                        lat=Math.round(a*1e6);lon=Math.round(b*1e6);
+                      }catch(RuntimeException e){noGps++;if(!name.isEmpty())namesWithoutGps++;continue;}
+                      withGps++;
+                      p.bindLong(1,t);p.bindLong(2,lat);p.bindLong(3,lon);p.executeInsert();
+                      if(!name.isEmpty()){n.bindLong(1,t);n.bindLong(2,lat);n.bindLong(3,lon);n.bindString(4,name);n.executeInsert();names++;}
+                    }
+                    if(csv.length()!=csvBytes||csv.lastModified()!=changed)throw new IOException("CSV still growing");
+                    db.execSQL("INSERT INTO minute_labels SELECT (taken_utc - (taken_utc % 60 + 60) % 60), CASE WHEN count(DISTINCT name)=1 THEN min(name) ELSE NULL END, count(DISTINCT name) FROM named_times GROUP BY (taken_utc - (taken_utc % 60 + 60) % 60)");
+                  db.setTransactionSuccessful();
+                  }finally{db.endTransaction();}
+                }
+                stage="verify";
+                long unique=number(db,"SELECT count(*) FROM points"), uniqueNames=number(db,"SELECT count(*) FROM photo_labels");
+                long nameTimes=number(db,"SELECT count(*) FROM named_times");
+                long minuteLabels=number(db,"SELECT count(*) FROM minute_labels WHERE distinct_names=1");
+                long conflicts=number(db,"SELECT count(*) FROM minute_labels WHERE distinct_names>1");
+                long ref=Instant.parse("2022-06-12T04:43:00Z").getEpochSecond();
+                long same=number(db,"SELECT count(*) FROM points WHERE taken_utc BETWEEN "+ref+" AND "+(ref+59));
+                long adjacent=number(db,"SELECT count(*) FROM points WHERE taken_utc BETWEEN "+(ref-300)+" AND "+(ref+359));
+                try(Cursor check=db.rawQuery("PRAGMA quick_check",null)){
+                  if(!check.moveToFirst()||!"ok".equals(check.getString(0)))throw new IOException("integrity");
+                }
+                long knownName=number(db,"SELECT count(*) FROM minute_labels WHERE minute_utc="+ref+" AND distinct_names=1");
+                long nearName=number(db,"SELECT count(*) FROM minute_labels WHERE minute_utc BETWEEN "+(ref-300)+" AND "+(ref+300)+" AND distinct_names=1");
+                File original = new File(DIR,"fotoo-location.sqlite");
+                if(!original.isFile())throw new IOException("original not found");
+                stage="union_counts";
+                String baseUri="file:"+original.getAbsolutePath()+"?mode=ro&immutable=1";
+                db.execSQL("ATTACH DATABASE ? AS prior",new Object[]{baseUri});
+                long oldNames=number(db,"SELECT count(*) FROM prior.named_times");
+                long oldExact=number(db,"SELECT count(*) FROM prior.minute_labels WHERE distinct_names=1 AND name IS NOT NULL");
+                long unionNames=number(db,"SELECT count(*) FROM (SELECT taken_utc,name FROM prior.named_times UNION SELECT taken_utc,name FROM main.named_times)");
+                String sql="WITH merged AS (SELECT taken_utc,name FROM prior.named_times UNION SELECT taken_utc,name FROM main.named_times), buckets AS (SELECT count(DISTINCT name) as n FROM merged GROUP BY (taken_utc-(taken_utc%60+60)%60)) ";
+                long newExact=number(db,sql+"SELECT count(*) FROM buckets WHERE n=1");
+                long collisions=number(db,sql+"SELECT count(*) FROM buckets WHERE n>1");
+                db.execSQL("DETACH DATABASE prior");
+                System.out.println("FOTOO_UNION_COUNTS "+oldNames+" "+oldExact+" "+unionNames+" "+newExact+" "+collisions);
+                db.close();db=null;
+                System.out.println("FOTOO_NAME_COUNTS "+nameTimes+" "+minuteLabels+" "+conflicts+" "+knownName+" "+nearName);
+                System.out.println("FOTOO_DB_COUNTS "+rows+" "+badTime+" "+withGps+" "+noGps+" "+names+" "+nameFields+" "+namesWithoutGps+" "+unique+" "+uniqueNames+" "+same+" "+adjacent);
+                if(unique==0&&nameTimes==0){System.out.println("FOTOO_DB_NO_GPS");return;}
+                System.out.println("FOTOO_DB_READY");
+              }catch(Throwable e){System.out.println("FOTOO_DB_ERROR "+stage+" "+e.getClass().getSimpleName());}
+              finally{if(db!=null)db.close();tmp.delete();}
+            }
+          }
+          JAVA
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          platform="$(find "$sdk/platforms" -name android.jar | sort -V | tail -1)"
+          d8="$(find "$sdk/build-tools" -name d8 -type f | sort -V | tail -1)"
+          test -s "$platform" && test -x "$d8"
+          javac --release 8 -cp "$platform" -d "$src/classes" "$src/FotooImport.java"
+          "$d8" --min-api 26 --lib "$platform" --output "$src/import.jar" $(find "$src/classes" -name '*.class')
+          test -s "$src/import.jar"
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && (test -x /usr/bin/google-chrome || npx playwright install chromium)
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=25)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=25)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          w.close()
+          print("ATLAS_INGRESS_READY",flush=True)
+          PY
+          cat > /tmp/reconnect.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:800}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="", raw="";const decoder=new TextDecoder();
+              page.on("websocket",s=>s.on("framereceived",f=>{
+                const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                raw=(raw+p.toString("utf8")).slice(-4500000); if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-4500000);
+              }));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2500){
+                data="";raw="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return (data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+              }
+              async function run(line,timeout=9000){
+                const ms=line.includes("uiautomator dump")?10000:line.includes("shell cat ")?4500:line.includes("adb connect")?6500:line.includes("monkey -p")?4500:2600;
+                return await cmd(line,ms);
+              }
+              let prefix=null;
+              const candidates=new Set(["192.168.0.34:44633"]);
+              const add=(s)=>{for(const m of s.matchAll(/192\.168\.0\.34:[0-9]{2,5}/g))candidates.add(m[0]);};
+              add(await cmd("adb mdns services",2600));
+              add(await cmd("adb devices -l",2300));
+              for(const endpoint of [...candidates].slice(0,5)){
+                const connected=await run("adb connect "+endpoint);
+                const devices=await run("adb devices -l");
+                const ready=devices.split("\n").some(l=>l.trim().startsWith(endpoint)&&/^\S+\s+device(?:\s|$)/.test(l.trim()));
+                console.log("TRANSPORT_RESULT",/already connected|connected to/.test(connected),ready,
+                  /refused/i.test(connected),/timed out|No route/i.test(connected),/failed to authenticate|unauthorized/i.test(connected));
+                if(!ready)continue;
+                const candidate="adb -s "+endpoint+" ";
+                let serial=await run(candidate+"shell getprop ro.serialno");
+                let model=await run(candidate+"shell getprop ro.product.model");
+                if(serial.includes("HA1XEY3J")&&model.includes("TB320FC")){prefix=candidate;break;}
+              }
+              console.log("DEVICE_DISCOVERY_COUNT",candidates.size);
+              assert(prefix,"Tablet identity not verified");
+              console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
+              const dir="/data/local/tmp/fotoo-index";
+              const nonce=String(Date.now());
+              const staging=dir+"/import-"+nonce;
+              const status=staging+".status";
+              await cmd(prefix+"shell mkdir -p "+dir,1100);
+              await cmd(prefix+"shell chmod 700 "+dir,1100);
+              const setup=await cmd(prefix+"shell ls -ld "+dir,2200);
+              if(!/drwx------[^\n]+fotoo-index/.test(setup)){console.log("LOCAL_DIR_DIAG",JSON.stringify({permission:/permission denied/i.test(setup),missing:/no such file/i.test(setup),found:/drwx/.test(setup),response:setup.length}));}
+              assert(/drwx------[^\n]+fotoo-index/.test(setup),"Private directory not ready");
+              const binary=fs.readFileSync("/tmp/fotoo-import/import.jar");
+              const b64=binary.toString("base64");
+              try{
+                const wsize=async(path)=>{
+                  const out=await cmd(prefix+"shell wc -c "+path,1900);
+                  const m=out.split("\n").map(l=>l.trim().match(/^(\d+)\s+\/data\/local\/tmp\/fotoo-index\/import-\d+\.(?:b64|jar)$/)).find(Boolean);
+                  return {size:m?Number(m[1]):null, missing:/no such file/i.test(out), denied:/permission denied/i.test(out)};
+                };
+                let prepared=false;
+                const payload=b64.match(/.{1,1200}/g);
+                const one=payload[0];
+                const diagnose=s=>s.split("\n").filter(x=>x.trim()&&!x.includes(one)&&!/HA_TOKEN|authorization|access_token/i.test(x)).slice(-3).map(x=>x.trim().slice(0,160));
+                const wrapOptions=[
+                  s=>s,
+                  s=>"'"+s+"'",
+                  s=>'"'+s+'"',
+                  s=>s.replace(/>/g,"\\>"),
+                  s=>"\\"+s.replace(/ /g,"\\ ").replace(/>/g,"\\>"),
+                ];
+                await cmd(prefix+"shell touch "+staging+".b64",850);
+                console.log("DIRECT_TOUCH",JSON.stringify(await wsize(staging+".b64")));
+                for(const wrap of wrapOptions){
+                  const sent=await cmd(prefix+"shell "+wrap("echo "+one+" > "+staging+".b64"),900);
+                  const size=await wsize(staging+".b64");
+                  console.log("ADB_TRANSFER_PROBE",JSON.stringify({size,diag:diagnose(sent)}));
+                  if(size.size!==one.length+1)continue;
+                  for(let i=1;i<payload.length;i++){
+                    await cmd(prefix+"shell "+wrap("echo "+payload[i]+" >> "+staging+".b64"),160);
+                  }
+                  const written=await wsize(staging+".b64");
+                  console.log("ADB_TRANSFER_LENGTH_MATCH",written.size===b64.length+payload.length,written.size);
+                  if(written.size!==b64.length+payload.length)continue;
+                  await cmd(prefix+"shell "+wrap("base64 -d "+staging+".b64 > "+staging+".jar"),1300);
+                  const writtenJar=await wsize(staging+".jar");
+                  if(writtenJar.size===binary.length){prepared=true;break;}
+                }
+                assert(prepared,"On-device importer transfer could not be verified");
+                await cmd(prefix+"shell chmod 400 "+staging+".jar",1200);
+                let out=await cmd(prefix+"shell CLASSPATH="+staging+".jar app_process /system/bin FotooImport",10000);
+                let complete=false;
+                for(let k=0;k<36;k++){
+                  if(k>0)out=(data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+                  const lines=out.split("\n").map(l=>l.trim()).filter(l=>/^FOTOO_(?:CSV_FOUND \d+|UNION_COUNTS (?:\d+ ){4}\d+|NAME_COUNTS (?:\d+ ){4}\d+|DB_COUNTS (?:\d+ ){10}\d+|DB_ERROR [a-z_]+(?: [A-Za-z0-9_]+)?|DB_READY|DB_NO_GPS)$/.test(l));
+                  if(lines.some(l=>/^FOTOO_DB_(?:READY|ERROR|NO_GPS)\b/.test(l))){
+                    for(const l of lines)console.log(l);
+                    complete=true;break;
+                  }
+                  if(k===0||k===10)console.log("LOCAL_IMPORT_WAITING",k,/FOTOO_CSV_FOUND \d+/.test(out),/Error|Exception/i.test(out));
+                  if(/Could not find class|ClassNotFoundException|Permission denied|Unable to open dex|not found|aborted|not permitted/i.test(out)){
+                    console.log("LOCAL_IMPORT_PROCESS_ERROR",/ClassNotFoundException|Could not find class/i.test(out),/Permission denied|not permitted/i.test(out));
+                    break;
+                  }
+                  await page.waitForTimeout(3000);
+                }
+                assert(complete,"No importer completion marker");
+                assert(out.split("\n").some(l=>l.trim()==="FOTOO_DB_READY"),"Union calculation did not finish");
+              }finally{
+                await cmd(prefix+"shell rm -f "+staging+".b64 "+staging+".jar",1400);
+              }
+
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("VERIFY_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/reconnect.cjs
