@@ -51,6 +51,7 @@ jobs:
           def out(label,x):print(label,json.dumps(x,ensure_ascii=False),flush=True)
           info=sup("/addons/core_ssh/info")
           assert info["state"]=="started" and info["ingress"]
+          print("GEOPENSE_TERMINAL_VERSION",info.get("version"),info.get("version_latest"),flush=True)
           entry=info["ingress_entry"]
           assert entry.startswith("/api/hassio_ingress/")
           try:
@@ -91,11 +92,18 @@ jobs:
                 for(let i=0;i<loops&&!data.includes(marker);i++)await page.waitForTimeout(250);
                 assert(data.includes(marker),"Terminal step "+n+" not verified");
               }
-              await command("for d in /addons /local_apps; do if test -d $d && test -w $d; then printf '\\nGP_LOCAL_APPS=%s\\n' $d; fi; done");
-              const matches=Array.from(data.matchAll(/(?:\r|\n)GP_LOCAL_APPS=(\/(?:addons|local_apps))(?=\r|\n)/g));
-              console.log("GEOPENSE_LOCAL_MOUNTS",JSON.stringify(matches.map(a=>a[1])));
-              assert(matches.length,"No writable local apps mount in this installed Terminal app");
-              const base=matches[0][1],target=base+"/fotoo_geopense",stage=base+"/.geopense-stage-"+Date.now();
+              let base=null;
+              for(const candidate of ["/addons","/local_apps"]){
+                try{await command("test -d "+candidate+" && test -w "+candidate,16);base=candidate;break;}catch(_){}
+              }
+              if(!base){
+                await command("ls -ld /addons /local_apps /config /addon_configs 2>&1; echo 'GP_MOUNT_PROBE_DONE'");
+                const safe=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"").replace(/\x00/g,"");
+                console.log("GEOPENSE_MOUNT_DIAG",JSON.stringify(safe.split("\n").filter(l=>/No such file or directory|(?:\/(?:addons|local_apps|config|addon_configs))\s*$/.test(l)&&!/await command|ls -ld/.test(l)).map(l=>l.slice(0,180)).slice(-12)));
+                throw Error("No writable local apps mount in the installed Terminal app");
+              }
+              console.log("GEOPENSE_LOCAL_MOUNT_VERIFIED",base);
+              const target=base+"/fotoo_geopense",stage=base+"/.geopense-stage-"+Date.now();
               await command("if test -e "+target+"; then printf '\\nGP_EXISTING_APP=1\\n'; else printf '\\nGP_EXISTING_APP=0\\n'; fi");
               if(/(?:\r|\n)GP_EXISTING_APP=1(?=\r|\n)/.test(data)){
                 for (const [path,content] of Object.entries(files)){
