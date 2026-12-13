@@ -127,9 +127,9 @@ jobs:
                 console.log("BENCH_TRANSFER_STAGED_BYTES",complete.n);
                 assert.equal(complete.n,binary.length+payload.length);
                 await cmd("shell base64 -d "+filename+".b64 > "+filename+".apk",12000);
-                const decoded=await size(filename+".apk");
-                console.log("BENCH_TRANSFER_APK_BYTES",decoded.n);
-                assert.equal(decoded.n,Buffer.from(binary,"base64").length);
+                const apkSize=await size(filename+".apk");
+                console.log("BENCH_TRANSFER_APK_BYTES",apkSize.n);
+                assert.equal(apkSize.n,Buffer.from(binary,"base64").length);
                 const h=await cmd("shell sha256sum "+filename+".apk",10000);
                 const actual=h.split("\n").map(x=>x.trim().match(/^([0-9a-f]{64})\s+\/data\/local\/tmp\/y700-kakao-eleven-probe\.apk$/)).find(Boolean)?.[1];
                 console.log("BENCH_TRANSFER_SHA_MATCH",actual===expected);
