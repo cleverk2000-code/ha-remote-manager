@@ -83,7 +83,7 @@ jobs:
               console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
               const tmp="/sdcard/fotoo_gptk_ui.xml";
               const moz="https://addons.mozilla.org/en-US/android/addon/tampermonkey/";
-              const script="https://github.com/xob0t/Google-Photos-Toolkit/releases/download/v3.3.1/google_photos_toolkit.user.js";
+              const script="https://github.com/xob0t/Google-Photos-Toolkit/releases/latest/download/google_photos_toolkit.user.js";
               const photos="https://photos.google.com/login";
               const pkg="org.mozilla.firefox", slideshow="local.y700.googlevoice";
               const wake=async()=>{await cmd(prefix+"shell input keyevent KEYCODE_WAKEUP",850);await cmd(prefix+"shell wm dismiss-keyguard",850);};
@@ -153,8 +153,15 @@ jobs:
                 }
                 console.log("TAMPERMONKEY_CONFIRMED",addon);
                 if(addon){
-                  await open(script);
-                  for(let k=0;k<7;k++){
+                  const current=await inspect("before_script_navigation");
+                  const address=current.find(n=>get(n.raw,"resource-id")==="ADDRESSBAR_URL_BOX");
+                  if(address&&await tap(address)){
+                    await cmd(prefix+"shell input keycombination 113 29",550);
+                    await cmd(prefix+"shell input text "+script,850);
+                    await cmd(prefix+"shell input keyevent KEYCODE_ENTER",2400);
+                  }else await open(script);
+                  for(let k=0;k<5;k++){
+
                     const f=await inspect("toolkit_"+k);
                     const popup=f.find(n=>get(n.raw,"resource-id")==="cfr.dismiss");if(popup&&await tap(popup))continue;
                     const urlBar=f.find(n=>get(n.raw,"resource-id")==="ADDRESSBAR_URL_BOX");
@@ -174,7 +181,7 @@ jobs:
                     if(dismiss&&await tap(dismiss))continue;
                     if(ask&&k===1){const z=web.find(n=>get(n.raw,"class")==="android.webkit.WebView");const b=z&&box(z);if(b&&b[3]-b[1]>200){const x=(b[0]+b[2])>>1;await cmd(prefix+"shell input swipe "+x+" "+(b[3]-80)+" "+x+" "+(b[1]+80)+" 400",1400);}}
                     if(k===4&&!f.length)await launch(pkg);
-                    if(k>=4&&!ask)break;
+                    if(k>=3&&!ask)break;
                   }
                   console.log("TOOLKIT_SETUP_RESULT",gptk?"install_action_or_confirmation":"not_verified");
                 }
