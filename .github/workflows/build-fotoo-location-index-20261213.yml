@@ -85,8 +85,8 @@ jobs:
                   db.execSQL("CREATE TABLE labels (lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, name TEXT NOT NULL, radius_m INTEGER NOT NULL CHECK(radius_m BETWEEN 1 AND 300), PRIMARY KEY(lat_e6,lon_e6,name)) WITHOUT ROWID");
                   db.execSQL("CREATE TABLE photo_labels (taken_utc INTEGER NOT NULL, lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(taken_utc,lat_e6,lon_e6,name)) WITHOUT ROWID");
                   db.execSQL("CREATE TABLE named_times (taken_utc INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(taken_utc,name)) WITHOUT ROWID");
-        db.execSQL("CREATE TABLE minute_labels (minute_utc INTEGER PRIMARY KEY, name TEXT, distinct_names INTEGER NOT NULL)");
-        db.setVersion(3);
+          db.execSQL("CREATE TABLE minute_labels (minute_utc INTEGER PRIMARY KEY, name TEXT, distinct_names INTEGER NOT NULL)");
+          db.setVersion(3);
                   stage="parse_rows";
                   db.beginTransaction();
                   try(SQLiteStatement p=db.compileStatement("INSERT OR IGNORE INTO points VALUES(?,?,?)");
