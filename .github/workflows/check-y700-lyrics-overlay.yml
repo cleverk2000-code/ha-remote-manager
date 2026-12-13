@@ -12,6 +12,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
+      - name: Check public lyrics metadata, never print lyric text
+        run: |
+          python3 - <<'PY'
+          import json,urllib.request,urllib.parse,concurrent.futures,re
+          questions=[{"track_name":"REDRED","artist_name":"CORTIS (코르티스)"},{"track_name":"REDRED","artist_name":"CORTIS"},{"q":"CORTIS (코르티스) REDRED"},{"q":"CORTIS REDRED"}]
+          def read(q):
+              r=urllib.request.Request("https://lrclib.net/api/search?"+urllib.parse.urlencode(q),headers={"Accept":"application/json","User-Agent":"Y700 Slideshow/2.5.2 (personal synchronized lyrics display)"})
+              try:
+                  with urllib.request.urlopen(r,timeout=12) as response:
+                      rows=[(x.get("id"),x.get("artistName"),x.get("albumName"),x.get("duration"),bool(x.get("syncedLyrics")),len(re.findall(r"\[\d+:\d+", x.get("syncedLyrics") or ""))) for x in json.load(response) if x.get("trackName","").upper()=="REDRED"]
+                      print("LRCLIB_RESULTS",q,response.status,rows,flush=True)
+              except Exception as e:
+                  print("LRCLIB_ERROR",q,type(e).__name__,getattr(e,"code",None),flush=True)
+          with concurrent.futures.ThreadPoolExecutor(4) as pool:list(pool.map(read,questions))
+          PY
       - run: python3 -m pip install --quiet websocket-client==1.8.0
       - run: npm install --no-save playwright@1.57.0 && (test -x /usr/bin/google-chrome || npx playwright install chromium)
       - env:
@@ -93,7 +108,8 @@ jobs:
               assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
               const out=await cmd("logcat -d -s Y700Lyrics:I",12000);
               const lines=out.split("\n").filter(l=>/Y700Lyrics\s*[:(]/.test(l));
-              const keep=/track changed duration_ms=\d+|lookup started|lookup matched lines=\d+|lookup no matching synced lyrics|lookup error=[A-Za-z]+|overlay attached|overlay attach failed=[A-Za-z]+|overlay visible: lyric slots=\d+ populated=\d+/;
+              const keep=/enabled=(?:true|false) show=(?:true|false) mode=(?:external|native)|track changed duration_ms=\d+|lookup started|lookup matched lines=\d+|lookup no matching synced lyrics|lookup error=[A-Za-z]+|overlay attached|overlay attach failed=[A-Za-z]+|overlay visible: lyric slots=\d+ populated=\d+/;
+              console.log("LYRIC_LOG_ROWS",lines.length,"RESULT_ROWS",out.split("\n").length);
               for(const l of lines.slice(-60)){const m=l.match(keep);if(m)console.log("LYRIC_DEVICE",l.match(/\d\d-\d\d \d\d:\d\d:\d\d\.\d+/)?.[0]||"",m[0]);}
               const w=await cmd("shell dumpsys window windows",8000);
               console.log("LYRIC_WINDOW_NOW",w.includes("Slideshow Lyrics Five Slots"));
