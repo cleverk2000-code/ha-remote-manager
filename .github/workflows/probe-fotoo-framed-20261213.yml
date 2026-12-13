@@ -93,7 +93,6 @@ jobs:
               const get=(n,k)=>(n.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
               const readText=n=>get(n,"text")||get(n,"content-desc");
               const uniq=new Set();
-              let restored=false;
               async function sample(label,compressed=false){
                 const d=await run(prefix+"shell uiautomator dump "+(compressed?"--compressed ":"")+file,19000);
                 if(!/dumped to:/.test(d)){console.log("SAMPLE",label,"DUMP_FAILED",/idle/i.test(d)?"idle":"other");return [];}
@@ -108,34 +107,26 @@ jobs:
               function coords(n){const a=get(n,"bounds").match(/\d+/g)?.map(Number);return a?.length===4?a:null;}
               async function tap(n){const p=coords(n);if(!p)return false;await run(prefix+"shell input tap "+Math.round((p[0]+p[2])/2)+" "+Math.round((p[1]+p[3])/2));await page.waitForTimeout(550);return true;}
               async function launch(pkg){const x=await run(prefix+"shell monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1",13000);console.log("LAUNCH",pkg,/Events injected: 1/.test(x));}
-              const power=await run(prefix+"shell dumpsys power | grep -E 'mWakefulness=|Display Power: state='");
-              const initiallyOff=/mWakefulness=Asleep|Display Power: state=OFF/.test(power);
+              const f0=await focusFlags("before_restore");
+              const top0=await run(prefix+"shell dumpsys activity top | grep -E 'tv_photo_time_taken|FTDecorationView' | head -20");
+              function viewState(x){
+                return x.split("\n").filter(l=>l.includes(":id/tv_photo_time_taken")).map(l=>({flags:l.match(/\{[a-f0-9]+\s+([A-Z.]{7,12})/)?.[1]||"unparsed",bounds:l.match(/\b\d+,\d+-\d+,\d+\b/)?.[0]||"unknown"}));
+              }
+              console.log("TIME_VIEW_STATE_BEFORE",JSON.stringify(viewState(top0)));
+              let restored=/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(f0);
+              if(!restored){await launch("com.bo.fotoo");restored=/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(await focusFlags("after_launch"));}
               try{
-                if(initiallyOff)await run(prefix+"shell input keyevent 224");
-                if(initial!=="com.bo.fotoo")await launch("com.bo.fotoo");
-                const front=await focusFlags("fotoo_open");
-                let nodes=await sample("initial");
-                const close=nodes.find(n=>get(n,"clickable")==="true"&&/^(close|not now|later|maybe later|skip|닫기|나중에|건너뛰기)$/i.test(readText(n).trim()));
-                if(close&&await tap(close))nodes=await sample("after_modal");
-                const start=nodes.find(n=>get(n,"clickable")==="true"&&/^(start slideshow|start|play slideshow|슬라이드쇼 시작|시작|재생)$/i.test(readText(n).trim()));
-                if(start&&await tap(start))nodes=await sample("after_start");
-                const p=nodes.find(n=>get(n,"resource-id").endsWith(":id/image"));
-                if(p&&/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(front)){
-                  if(await tap(p))await sample("after_photo_tap");
-                  const z=coords(p);
-                  if(z){let y=Math.floor((z[1]+z[3])/2);await run(prefix+"shell input swipe "+Math.floor(z[0]+(z[2]-z[0])*.8)+" "+y+" "+Math.floor(z[0]+(z[2]-z[0])*.2)+" "+y+" 350");await sample("after_swipe");}
+                if(restored){
+                  await sample("restored_untouched");
+                  const top=await run(prefix+"shell dumpsys activity top | grep -E 'tv_photo_time_taken|FTDecorationView' | head -20");
+                  console.log("TIME_VIEW_STATE_AFTER",JSON.stringify(viewState(top)));
                 }
-                await sample("compressed",true);
-                await page.waitForTimeout(5500);await sample("later");
-                const hierarchy=await run(prefix+"shell dumpsys activity top | grep -E 'tv_photo_time_taken|FTDecorationView' | head -15",12000);
-                console.log("VIEW_HINTS",JSON.stringify({target:hierarchy.includes("tv_photo_time_taken"),decoration:hierarchy.includes("FTDecorationView")}));
                 console.log("TIMESTAMP_RESULT",JSON.stringify({distinctReadableTimestamps:uniq.size}));
-              } finally {
-                try{await run(prefix+"shell rm -f "+file);}catch{}
-                if(initial!=="com.bo.fotoo")try{await run(prefix+"shell input keyevent 4");restored=(await focus()).includes(initial+"/");}catch{}
-                else restored=(await focus()).includes("com.bo.fotoo/");
-                if(initiallyOff)try{await run(prefix+"shell input keyevent 223");}catch{}
-                console.log("INITIAL_FOCUS_RESTORED",restored);
+              } finally{
+                await run(prefix+"shell rm -f "+file);
+                let f=await focusFlags("final");
+                if(!/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(f)){await launch("com.bo.fotoo");f=await focusFlags("final_retry");}
+                console.log("FOTOO_FRONT_VERIFIED",/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(f));
               }
             }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
           })().catch(e=>{console.error("RECONNECT_FAILED",e.message);process.exitCode=1});
