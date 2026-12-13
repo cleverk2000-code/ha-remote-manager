@@ -57,7 +57,8 @@ jobs:
           with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":after["serial"]},f)
           os.chmod("/tmp/y700-youtube-ingress.json",0o600)
           w.close()
-          PYcat > /tmp/y700-camera-diag.cjs <<'JS'
+          PY
+          cat > /tmp/y700-camera-diag.cjs <<'JS'
           const {chromium}=require(process.cwd()+"/node_modules/playwright");
           const fs=require("node:fs"),assert=require("node:assert/strict");
           (async()=>{
