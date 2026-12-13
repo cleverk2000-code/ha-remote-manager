@@ -99,13 +99,20 @@ jobs:
               const val=n=>(get(n.raw,"text")||get(n.raw,"content-desc")).replace(/&amp;/g,"&").trim();
               const rid=n=>get(n.raw,"resource-id").split(":id/").at(-1);
               const box=n=>get(n.raw,"bounds").match(/\d+/g)?.map(Number);
-              async function tap(n){const b=box(n);if(b?.length!==4||b[2]<=b[0]||b[3]<=b[1]||!await focus())return false;await cmd(prefix+"shell input tap "+(b[0]+b[2]>>1)+" "+(b[1]+b[3]>>1),1200);return true;}
+              let lastFotooDump=0;
+              async function tap(n){
+                const b=box(n);if(b?.length!==4||b[2]<=b[0]||b[3]<=b[1]||get(n.raw,"package")!=="com.bo.fotoo")return false;
+                if(Date.now()-lastFotooDump>12000){console.log("TAP_REFUSED","no_recent_fotoo_ui");return false;}
+                await cmd(prefix+"shell input tap "+(b[0]+b[2]>>1)+" "+(b[1]+b[3]>>1),1600);
+                return true;
+              }
               async function inspect(tag){
                 if(!await focus()){const d=await diagnose(tag);if(d.state==="Asleep"||d.state==="Dozing"||d.display==="OFF"||d.focus==="com.android.systemui"){await wake();await diagnose(tag+"_after_wake");}}
                 const out=await cmd(prefix+"shell uiautomator dump "+file,6300);
                 if(!/dumped to:/.test(out)){console.log("NO_DUMP",tag,/idle/i.test(out));return [];}
                 const xml=await cmd(prefix+"shell cat "+file,3000);
                 const all=xmlNodes(xml);const f=all.filter(n=>get(n.raw,"package")==="com.bo.fotoo");if(!f.length)console.log("UI_PACKAGES",tag,JSON.stringify([...new Set(all.map(n=>get(n.raw,"package")).filter(Boolean))]));
+                lastFotooDump=f.length?Date.now():0;
                 const labels=f.map(val).filter(t=>/\b(?:settings|decorations|photo details|time taken|capture time|date taken|display|time and weather)\b|설정|꾸미기|장식|사진 정보|사진 상세|촬영\s*(?:시간|일시|날짜|시각)/i.test(t)&&!/\d{4}/.test(t));
                 console.log("FOTOO_UI",tag,JSON.stringify({nodes:f.length,labels:[...new Set(labels)].slice(0,25),ids:[...new Set(f.map(rid).filter(x=>x&&!x.includes("android:")))].slice(0,55)}));
                 return f;
@@ -159,6 +166,7 @@ jobs:
                     const label=select(f,re,ids);
                     if(label){
                       const link=[label,label.p,label.p?.p].filter(Boolean).find(x=>get(x.raw,"clickable")==="true")||label;
+                      console.log("SETTING_NAV",tag,rid(link),JSON.stringify(box(link)));
                       if(await tap(link))f=await inspect(tag);
                     }
                   }
@@ -181,8 +189,8 @@ jobs:
                   }else console.log("TIME_OPTION","setting_not_found");
                   console.log("TIME_SETTING_RESULT",JSON.stringify({changed,verified}));
                   if(nav||touchedMenu)for(let j=0;j<4;j++){
-                    if(!await focus())break;
                     const screen=await inspect("return_"+j);dates(screen);
+                    if(!screen.length)break;
                     const close=screen.find(n=>rid(n)==="iv_btn_close")&&screen.some(n=>rid(n)==="premium_header")?screen.find(n=>rid(n)==="iv_btn_close"):null;
                     if(close&&await tap(close))continue;
                     const img=screen.some(n=>rid(n)==="image");
