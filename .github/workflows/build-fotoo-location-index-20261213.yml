@@ -84,11 +84,14 @@ jobs:
                   db.execSQL("CREATE TABLE points (taken_utc INTEGER NOT NULL, lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, PRIMARY KEY(taken_utc,lat_e6,lon_e6)) WITHOUT ROWID");
                   db.execSQL("CREATE TABLE labels (lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, name TEXT NOT NULL, radius_m INTEGER NOT NULL CHECK(radius_m BETWEEN 1 AND 300), PRIMARY KEY(lat_e6,lon_e6,name)) WITHOUT ROWID");
                   db.execSQL("CREATE TABLE photo_labels (taken_utc INTEGER NOT NULL, lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(taken_utc,lat_e6,lon_e6,name)) WITHOUT ROWID");
-                  db.setVersion(2);
+                  db.execSQL("CREATE TABLE named_times (taken_utc INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(taken_utc,name)) WITHOUT ROWID");
+        db.execSQL("CREATE TABLE minute_labels (minute_utc INTEGER PRIMARY KEY, name TEXT, distinct_names INTEGER NOT NULL)");
+        db.setVersion(3);
                   stage="parse_rows";
                   db.beginTransaction();
                   try(SQLiteStatement p=db.compileStatement("INSERT OR IGNORE INTO points VALUES(?,?,?)");
-                      SQLiteStatement n=db.compileStatement("INSERT OR IGNORE INTO photo_labels VALUES(?,?,?,?)")){
+                      SQLiteStatement n=db.compileStatement("INSERT OR IGNORE INTO photo_labels VALUES(?,?,?,?)");
+                    SQLiteStatement l=db.compileStatement("INSERT OR IGNORE INTO named_times VALUES(?,?)")){
                     ArrayList<String> r;
                     while((r=reader.next())!=null){
                       if(r.size()==1&&r.get(0).isEmpty())continue;
@@ -101,7 +104,9 @@ jobs:
                       }catch(RuntimeException e){badTime++;continue;}
                       String name=val(r,i[3]).trim().replaceAll("\\s+"," ");
                       if(name.length()>180||name.codePoints().anyMatch(Character::isISOControl))name="";
-                      if(!name.isEmpty())nameFields++;
+                      if(!name.isEmpty()){
+                        nameFields++;l.bindLong(1,t);l.bindString(2,name);l.executeInsert();
+                      }
                       long lat,lon;
                       try{
                         double a=Double.parseDouble(val(r,i[1])),b=Double.parseDouble(val(r,i[2]));
@@ -113,20 +118,27 @@ jobs:
                       if(!name.isEmpty()){n.bindLong(1,t);n.bindLong(2,lat);n.bindLong(3,lon);n.bindString(4,name);n.executeInsert();names++;}
                     }
                     if(csv.length()!=csvBytes||csv.lastModified()!=changed)throw new IOException("CSV still growing");
-                    db.setTransactionSuccessful();
+                    db.execSQL("INSERT INTO minute_labels SELECT (taken_utc - (taken_utc % 60 + 60) % 60), CASE WHEN count(DISTINCT name)=1 THEN min(name) ELSE NULL END, count(DISTINCT name) FROM named_times GROUP BY (taken_utc - (taken_utc % 60 + 60) % 60)");
+                  db.setTransactionSuccessful();
                   }finally{db.endTransaction();}
                 }
                 stage="verify";
                 long unique=number(db,"SELECT count(*) FROM points"), uniqueNames=number(db,"SELECT count(*) FROM photo_labels");
+                long nameTimes=number(db,"SELECT count(*) FROM named_times");
+                long minuteLabels=number(db,"SELECT count(*) FROM minute_labels WHERE distinct_names=1");
+                long conflicts=number(db,"SELECT count(*) FROM minute_labels WHERE distinct_names>1");
                 long ref=Instant.parse("2022-06-12T04:43:00Z").getEpochSecond();
                 long same=number(db,"SELECT count(*) FROM points WHERE taken_utc BETWEEN "+ref+" AND "+(ref+59));
                 long adjacent=number(db,"SELECT count(*) FROM points WHERE taken_utc BETWEEN "+(ref-300)+" AND "+(ref+359));
                 try(Cursor check=db.rawQuery("PRAGMA quick_check",null)){
                   if(!check.moveToFirst()||!"ok".equals(check.getString(0)))throw new IOException("integrity");
                 }
+                long knownName=number(db,"SELECT count(*) FROM minute_labels WHERE minute_utc="+ref+" AND distinct_names=1");
+                long nearName=number(db,"SELECT count(*) FROM minute_labels WHERE minute_utc BETWEEN "+(ref-300)+" AND "+(ref+300)+" AND distinct_names=1");
                 db.close();db=null;
+                System.out.println("FOTOO_NAME_COUNTS "+nameTimes+" "+minuteLabels+" "+conflicts+" "+knownName+" "+nearName);
                 System.out.println("FOTOO_DB_COUNTS "+rows+" "+badTime+" "+withGps+" "+noGps+" "+names+" "+nameFields+" "+namesWithoutGps+" "+unique+" "+uniqueNames+" "+same+" "+adjacent);
-                if(unique==0){System.out.println("FOTOO_DB_NO_GPS");return;}
+                if(unique==0&&nameTimes==0){System.out.println("FOTOO_DB_NO_GPS");return;}
                 stage="save";
                 if(!tmp.renameTo(new File(DIR,"fotoo-location.sqlite")))throw new IOException("save");
                 System.out.println("FOTOO_DB_READY");
@@ -276,7 +288,7 @@ jobs:
                 let complete=false;
                 for(let k=0;k<36;k++){
                   if(k>0)out=(data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
-                  const lines=out.split("\n").map(l=>l.trim()).filter(l=>/^FOTOO_(?:CSV_FOUND \d+|DB_COUNTS (?:\d+ ){10}\d+|DB_ERROR [a-z_]+(?: [A-Za-z0-9_]+)?|DB_READY|DB_NO_GPS)$/.test(l));
+                  const lines=out.split("\n").map(l=>l.trim()).filter(l=>/^FOTOO_(?:CSV_FOUND \d+|NAME_COUNTS (?:\d+ ){4}\d+|DB_COUNTS (?:\d+ ){10}\d+|DB_ERROR [a-z_]+(?: [A-Za-z0-9_]+)?|DB_READY|DB_NO_GPS)$/.test(l));
                   if(lines.some(l=>/^FOTOO_DB_(?:READY|ERROR|NO_GPS)\b/.test(l))){
                     for(const l of lines)console.log(l);
                     complete=true;break;
