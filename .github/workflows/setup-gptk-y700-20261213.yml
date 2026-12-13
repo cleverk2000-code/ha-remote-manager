@@ -131,6 +131,7 @@ jobs:
                   const tamper=f.some(n=>/\bTampermonkey\b/i.test(val(n)));
                   const remove=pick(f,/^(?:Remove|제거|삭제)$/i);
                   if(tamper&&remove){addon=true;break;}
+                  if(tamper&&f.some(n=>/^(?:Manage Extension|Manage|확장 기능 관리|관리)$/i.test(val(n)))){addon=true;break;}
                   const installed=pick(f,/Tampermonkey.*(?:has been added|added to Firefox|추가되었|추가됐|추가됨|설치되었)|(?:Added|추가됨):?\s*Tampermonkey/i);
                   if(installed){addon=true;const done=f.find(n=>get(n.raw,"resource-id").endsWith(":id/confirm_button"))||pick(f,/^(?:Okay|OK|Got it|확인|완료|알겠습니다)$/i);if(done)await tap(done);break;}
                   const permission=pick(f,/^(?:추가|Add)$/i);
@@ -153,17 +154,27 @@ jobs:
                 console.log("TAMPERMONKEY_CONFIRMED",addon);
                 if(addon){
                   await open(script);
-                  for(let k=0;k<6;k++){
+                  for(let k=0;k<7;k++){
                     const f=await inspect("toolkit_"+k);
                     const popup=f.find(n=>get(n.raw,"resource-id")==="cfr.dismiss");if(popup&&await tap(popup))continue;
+                    const urlBar=f.find(n=>get(n.raw,"resource-id")==="ADDRESSBAR_URL_BOX");
+                    const ask=urlBar&&/^moz-extension:\/\/[a-f0-9-]+\/ask\.html/i.test(val(urlBar));
+                    const web=f.filter(n=>{let x=n;while(x){if(get(x.raw,"class")==="android.webkit.WebView"||/engineView$/.test(get(x.raw,"resource-id")))return true;x=x.p;}return false;});
+                    const controls=(web.length?web:f).map(n=>({v:val(n),b:box(n),c:get(n.raw,"clickable"),id:get(n.raw,"resource-id")})).filter(x=>x.v&&x.v.length<145&&!/moz-extension:|@|\bhttps?:\/\//i.test(x.v)).slice(0,40);
+                    console.log("TOOLKIT_INSTALL_SURFACE",JSON.stringify({ask:!!ask,controls}));
                     const named=f.some(n=>/Google Photos Toolkit|google_photos_toolkit/i.test(val(n)));
                     const success=pick(f,/script (?:was )?installed|installation complete|성공적으로 설치|스크립트.*설치(?:됨|되었)/i);
                     if(named&&success){gptk=true;break;}
-                    const c=pick(f,/^(?:Install|설치|Reinstall|다시 설치|Already installed|이미 설치됨)$/i);
-                    if(named&&c){if(/reinstall|이미 설치/i.test(val(c))){gptk=true;break;}if(await tap(c)){const result=await inspect("toolkit_install_result");gptk=result.some(n=>/script.*(?:installed|설치됨)|completed|설치 완료/i.test(val(n)))||!result.some(n=>/^Install$/i.test(val(n)));break;}}
-                    const dismissed=pick(f,/^(?:Skip|Not now|나중에|건너뛰기|닫기)$/i);if(dismissed&&await tap(dismissed))continue;
-                    if(k===2)await open(script);
+                    const c=pick(f,/^(?:Install|Install script|설치|설치하기|스크립트 설치|Reinstall|다시 설치|Already installed|이미 설치됨)$/i);
+                    if(ask&&named&&c){
+                      if(/reinstall|이미 설치/i.test(val(c))){gptk=true;break;}
+                      if(await tap(c)){const result=await inspect("toolkit_install_result");gptk=result.length>0&&(result.some(n=>/script.*(?:installed|설치됨)|completed|설치 완료/i.test(val(n)))||!result.some(n=>/^moz-extension:.*ask\.html/i.test(val(n))));break;}
+                    }
+                    const dismiss=pick(f,/^(?:Skip|Not now|나중에|건너뛰기|닫기)$/i);
+                    if(dismiss&&await tap(dismiss))continue;
+                    if(ask&&k===1){const z=web.find(n=>get(n.raw,"class")==="android.webkit.WebView");const b=z&&box(z);if(b&&b[3]-b[1]>200){const x=(b[0]+b[2])>>1;await cmd(prefix+"shell input swipe "+x+" "+(b[3]-80)+" "+x+" "+(b[1]+80)+" 400",1400);}}
                     if(k===4&&!f.length)await launch(pkg);
+                    if(k>=4&&!ask)break;
                   }
                   console.log("TOOLKIT_SETUP_RESULT",gptk?"install_action_or_confirmation":"not_verified");
                 }
