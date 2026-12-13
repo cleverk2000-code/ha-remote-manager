@@ -1,0 +1,121 @@
+name: Open Photos-only Takeout on authorized Y700 20261213
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-google-photos-takeout-y700-20261213.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  reconnect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=25)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=25)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          w.close()
+          print("ATLAS_INGRESS_READY",flush=True)
+          PY
+          cat > /tmp/reconnect.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:800}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="", raw="";const decoder=new TextDecoder();
+              page.on("websocket",s=>s.on("framereceived",f=>{
+                const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                raw=(raw+p.toString("utf8")).slice(-250000); if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-250000);
+              }));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2500){
+                data="";raw="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return (data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+              }
+              async function run(line,timeout=9000){
+                const ms=line.includes("uiautomator dump")?10000:line.includes("shell cat ")?4500:line.includes("adb connect")?6500:line.includes("monkey -p")?4500:2600;
+                return await cmd(line,ms);
+              }
+              const prefix="adb -s 192.168.0.80:43021 ";
+              const connected=await run("adb connect 192.168.0.80:43021");
+              const devices=await run("adb devices -l");
+              console.log("TRANSPORT_RESULT",/already connected|connected to/.test(connected),/192\.168\.0\.80:43021\s+device\b/.test(devices));
+              const serial=await run(prefix+"shell getprop ro.serialno");
+              const model=await run(prefix+"shell getprop ro.product.model");
+              assert(serial.includes("HA1XEY3J")&&model.includes("TB320FC"),"Tablet identity not verified");
+              console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
+              const tmp="/sdcard/photos_takeout_check.xml";
+              const url="https://takeout.google.com/settings/takeout/custom/photos";
+              const wake=async()=>{await cmd(prefix+"shell input keyevent KEYCODE_WAKEUP",850);await cmd(prefix+"shell wm dismiss-keyguard",850);};
+              const get=(n,k)=>(n.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
+              let opened=false;
+              try{
+                await wake();
+                const o=await cmd(prefix+"shell am start -a android.intent.action.VIEW -d "+url+" -p com.android.chrome",5500);
+                opened=/Starting: Intent/.test(o)&&!/unable to resolve|Error:/i.test(o);
+                console.log("TAKEOUT_LAUNCH",opened);
+                if(!opened){const a=await cmd(prefix+"shell cmd package resolve-activity --brief -a android.intent.action.VIEW -d "+url,2500);console.log("BROWSER_HANDLER",JSON.stringify(a.split("\n").map(l=>l.trim()).filter(l=>/^[a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$]+$/.test(l))));}
+                else for(let i=0;i<3;i++){
+                  await wake();
+                  const dump=await cmd(prefix+"shell uiautomator dump "+tmp,6200);
+                  if(!/dumped to:/.test(dump)){console.log("TAKEOUT_DUMP_FAILED",i);continue;}
+                  const xml=await cmd(prefix+"shell cat "+tmp,3300);
+                  const ns=[...xml.matchAll(/<node\b[^>]*>/g)].map(m=>m[0]);
+                  const pkg=[...new Set(ns.map(n=>get(n,"package")).filter(Boolean))];
+                  const candidates=ns.map(n=>({t:(get(n,"text")||get(n,"content-desc")).replace(/&amp;/g,"&"),b:get(n,"bounds"),rid:get(n,"resource-id"),cl:get(n,"clickable"),checked:get(n,"checked")}));
+                  const flags={
+                    ownerEmailVisible:/cleverk2000@gmail\.com/i.test(xml),
+                    googleSignIn:candidates.some(n=>/^(?:sign in|로그인|enter your password|비밀번호 입력|이메일 또는 휴대전화)$/i.test(n.t.trim())),
+                    datasetPhotos:candidates.some(n=>/^(?:Google Photos|Google 포토)$/i.test(n.t.trim())),
+                    takeout:candidates.some(n=>/takeout|데이터 다운로드|download your data/i.test(n.t)),
+                    accountChooser:candidates.some(n=>/choose an account|계정 선택/i.test(n.t)),
+                    firstRun:candidates.some(n=>/^(?:use without an account|계정 없이 사용|accept & continue|동의 및 계속)$/i.test(n.t.trim())),
+                  };
+                  const t=candidates.filter(x=>/takeout|google photos|google 포토|next step|다음 단계|select data|포함할 데이터|deselect|선택 해제|create export|내보내기|frequency|빈도|zip|delivery method|전송 방법|album|앨범|google account|google 계정|sign in|로그인|choose an account|use without an account/i.test(x.t)).slice(0,36).map(n=>({...n,t:n.t.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig,"[account]")}));
+                  console.log("TAKEOUT_UI",i,JSON.stringify({pkg,total:ns.length,flags,controls:t}));
+                  if(flags.datasetPhotos||flags.googleSignIn||flags.accountChooser||flags.firstRun)break;
+                }
+              }finally{
+                await cmd(prefix+"shell rm -f "+tmp,1100);
+              }
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("TAKEOUT_CHECK_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/reconnect.cjs
