@@ -1,0 +1,173 @@
+name: Verify Fotoo capture-time setting 20261213 20261213
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-fotoo-time-option-20261213.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  reconnect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=25)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          entry=info["ingress_entry"]
+          assert entry.startswith("/api/hassio_ingress/")
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=25)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+          os.chmod("/tmp/y700-ingress.json",0o600)
+          w.close()
+          print("ATLAS_INGRESS_READY",flush=True)
+          PY
+          cat > /tmp/reconnect.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync("/tmp/y700-ingress.json"));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:800}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="", raw="";const decoder=new TextDecoder();
+              page.on("websocket",s=>s.on("framereceived",f=>{
+                const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                raw=(raw+p.toString("utf8")).slice(-250000); if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-250000);
+              }));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2500){
+                data="";raw="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return (data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+              }
+              async function run(line,timeout=9000){
+                const ms=line.includes("uiautomator dump")?10000:line.includes("shell cat ")?4500:line.includes("adb connect")?6500:line.includes("monkey -p")?4500:2600;
+                return await cmd(line,ms);
+              }
+              const prefix="adb -s 192.168.0.80:43021 ";
+              const connected=await run("adb connect 192.168.0.80:43021");
+              const devices=await run("adb devices -l");
+              console.log("TRANSPORT_RESULT",/already connected|connected to/.test(connected),/192\.168\.0\.80:43021\s+device\b/.test(devices));
+              const serial=await run(prefix+"shell getprop ro.serialno");
+              const model=await run(prefix+"shell getprop ro.product.model");
+              assert(serial.includes("HA1XEY3J")&&model.includes("TB320FC"),"Tablet identity not verified");
+              console.log("TABLET_AND_COMMAND_RESPONSE_VERIFIED");
+              const file="/sdcard/fotoo_option_check.xml";
+              const get=(n,k)=>(n.match(new RegExp('\\b'+k+'="([^"]*)"'))||[])[1]||"";
+              const focus=async()=>/mCurrentFocus=[^\n]*com\.bo\.fotoo\//.test(await cmd(prefix+"shell dumpsys window | grep mCurrentFocus",2000));
+              async function launch(){await cmd(prefix+"shell monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1",3900);}
+              function xmlNodes(xml){const l=[],stack=[];for(const m of xml.matchAll(/<node\b[^>]*>|<\/node>/g)){const raw=m[0];if(raw==="</node>"){stack.pop();continue;}const n={raw,p:stack.at(-1),kids:[]};if(n.p)n.p.kids.push(n);l.push(n);if(!raw.endsWith("/>"))stack.push(n);}return l;}
+              const val=n=>(get(n.raw,"text")||get(n.raw,"content-desc")).replace(/&amp;/g,"&").trim();
+              const rid=n=>get(n.raw,"resource-id").split(":id/").at(-1);
+              const box=n=>get(n.raw,"bounds").match(/\d+/g)?.map(Number);
+              async function tap(n){const b=box(n);if(b?.length!==4||b[2]<=b[0]||b[3]<=b[1]||!await focus())return false;await cmd(prefix+"shell input tap "+(b[0]+b[2]>>1)+" "+(b[1]+b[3]>>1),1200);return true;}
+              async function inspect(tag){
+                const out=await cmd(prefix+"shell uiautomator dump "+file,7500);
+                if(!/dumped to:/.test(out)){console.log("NO_DUMP",tag,/idle/i.test(out));return [];}
+                const xml=await cmd(prefix+"shell cat "+file,3000);
+                const f=xmlNodes(xml).filter(n=>get(n.raw,"package")==="com.bo.fotoo");
+                const labels=f.map(val).filter(t=>/\b(?:settings|decorations|photo details|time taken|capture time|date taken|display|time and weather)\b|설정|꾸미기|장식|사진 정보|사진 상세|촬영\s*(?:시간|일시|날짜|시각)/i.test(t)&&!/\d{4}/.test(t));
+                console.log("FOTOO_UI",tag,JSON.stringify({nodes:f.length,labels:[...new Set(labels)].slice(0,25),ids:[...new Set(f.map(rid).filter(x=>x&&!x.includes("android:")))].slice(0,55)}));
+                return f;
+              }
+              function select(f,re,id){return f.find(n=>re.test(val(n)))||f.find(n=>id?.test(rid(n)));}
+              const isSwitcher=n=>get(n.raw,"checkable")==="true"||get(n.raw,"class").endsWith("Switch");
+              const matchesTime=t=>/^(?:Time Taken|Date Taken|Capture Time|Date\/Time Taken|촬영\s*(?:날짜(?:\s*및\s*시간)?|일시|시각|시간)|撮影日時)$/i.test(t);
+              function getSwitch(n){for(let p=n,i=0;p&&i<4;p=p.p,i++){const q=[p];const matches=[];while(q.length&&q.length<90){const x=q.shift();if(isSwitcher(x))matches.push(x);q.push(...x.kids);}if(matches.length===1)return matches[0];if(matches.length>1)return null;}return null;}
+              const timeValues=new Set();
+              function dates(nodes){let a=0;for(const n of nodes){if(rid(n)!=="tv_photo_time_taken")continue;a++;const v=val(n);if(/\d{4}/.test(v)&&/\d{1,2}:\d{2}/.test(v))timeValues.add(v);}return a;}
+              let changed=false,verified=false,nav=false, touchedMenu=false;
+              try{
+                await cmd(prefix+"shell input keyevent 224",1000);
+                if(!await focus())await launch();
+                if(!await focus())await launch();
+                if(!await focus())throw Error("Fotoo did not reach foreground");
+                let f=await inspect("initial");dates(f);
+                if(timeValues.size){verified=true;console.log("TIME_OPTION","already_visible");}
+                else{
+                  let settings=select(f,/^(settings|설정|設定)$/i,/^(?:iv|tv|btn|layout|ll)_.*settings|^settings$/i);
+                  const photo=f.find(n=>rid(n)==="image");
+                  if(!settings&&photo&&await tap(photo)){touchedMenu=true;f=await inspect("menu");settings=select(f,/^(settings|설정|設定)$/i,/^(?:iv|tv|btn|layout|ll)_.*settings|^settings$/i);}
+                  if(!settings){
+                    const scroll=f.find(n=>get(n.raw,"scrollable")==="true");const b=scroll&&box(scroll);
+                    if(b?.length===4&&await focus()){const x=(b[0]+b[2])>>1;await cmd(prefix+"shell input swipe "+x+" "+Math.round(b[1]+(b[3]-b[1])*.80)+" "+x+" "+Math.round(b[1]+(b[3]-b[1])*.28)+" 380",1250);f=await inspect("menu_scrolled");settings=select(f,/^(settings|설정|設定)$/i,/^(?:iv|tv|btn|layout|ll)_.*settings|^settings$/i);}
+                  }
+                  if(settings&&await tap(settings)){nav=true;f=await inspect("settings");}
+                  for(const [tag,re,ids] of [
+                    ["decoration",/^(?:decorations?|장식(?:\s*설정)?|꾸미기|装飾)$/i,/(?:^|_)decorations?$/i],
+                    ["photo_details",/^(?:photo details|photo information|사진\s*(?:상세\s*정보|정보|상세)|写真の詳細)$/i,/(?:^|_)photo_details$/i]]){
+                    if(!nav||f.some(n=>matchesTime(val(n))))break;
+                    const link=select(f,re,ids);
+                    if(link&&await tap(link))f=await inspect(tag);
+                  }
+                  const label=f.find(n=>matchesTime(val(n)))||f.find(n=>/^(?:pref_|switch_|cb_)(?:photo_)?time_taken$/i.test(rid(n)));
+                  if(label){
+                    const sw=getSwitch(label);
+                    if(sw){
+                      const checked=get(sw.raw,"checked");
+                      console.log("TIME_OPTION_BEFORE",checked||"unknown");
+                      if(checked==="true")verified=true;
+                      if(checked==="false"&&await tap(sw)){
+                        changed=true;const after=await inspect("after_toggle");
+                        const target=after.find(n=>matchesTime(val(n)))||after.find(n=>rid(n)===rid(label));
+                        const actual=target&&getSwitch(target);
+                        verified=!!actual&&get(actual.raw,"checked")==="true";
+                      }
+                    }else console.log("TIME_OPTION","label_found_no_verified_switch");
+                  }else console.log("TIME_OPTION","setting_not_found");
+                  console.log("TIME_SETTING_RESULT",JSON.stringify({changed,verified}));
+                  if(nav||touchedMenu)for(let j=0;j<4;j++){
+                    if(!await focus())break;
+                    const screen=await inspect("return_"+j);dates(screen);
+                    const img=screen.some(n=>rid(n)==="image");
+                    const visibleMenu=screen.some(n=>/^(control_wall|tv_section_title_photo_streams|layout_stream_google_photos)$/i.test(rid(n)));
+                    if(img&&!visibleMenu)break;
+                    await cmd(prefix+"shell input keyevent 4",1250);
+                  }
+                }
+                if(!await focus())await launch();
+                for(let j=0;j<(verified?3:1);j++){
+                  const f=await inspect("slideshow_"+j);
+                  const hits=dates(f);
+                  console.log("TIME_READ_SAMPLE",JSON.stringify({hits,readable:timeValues.size}));
+                  if(timeValues.size>=2)break;
+                  if(j===0&&verified&&timeValues.size>0)await page.waitForTimeout(4500);
+                }
+                console.log("FINAL_RESULT",JSON.stringify({changed,optionConfirmedOn:verified,distinctDatesRead:timeValues.size,foreground:await focus()}));
+              }finally{
+                await cmd(prefix+"shell rm -f "+file,1100);
+                if(!await focus()){await launch();console.log("RELAUNCH_FOREGROUND",await focus());}
+              }
+            }finally{await browser.close();fs.rmSync("/tmp/y700-ingress.json",{force:true});}
+          })().catch(e=>{console.error("OPTION_CHECK_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/reconnect.cjs
