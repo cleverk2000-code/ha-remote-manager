@@ -92,10 +92,12 @@ jobs:
               const idx=lines.findIndex(l=>l.includes("package=com.iloen.melon"));
               const melon=idx<0?"":lines.slice(idx,idx+70).join("\n").split(/\n\s{0,6}\S[^\n]*MediaSessionRecord/)[0];
               const metadata=melon.split("\n").find(l=>/\bmetadata:/i.test(l))||"";
-              const state=melon.match(/PlaybackState\s*\{\s*state=(\d+)/)?.[1]||"unknown";
-              const playingTarget=/퇴사할게[여요]/.test(metadata)&&/소연|SOYEON/i.test(metadata);
+              const playline=melon.split("\n").find(l=>/state=.*PlaybackState|PlaybackState.*state=/.test(l))||"";
+              const state=playline.match(/\bstate=(?:[A-Z_]+\s*\()?(\d+)/)?.[1]||"unknown";
+              const duration=metadata.match(/duration[=: ]+(\d{3,})/i)?.[1]||null;
+              const playingTarget=/DINOSAUR/i.test(metadata)&&/AKMU|악뮤|악동뮤지션/i.test(metadata);
               const id=(playingTarget?metadata.match(/(?:android\.media\.metadata\.MEDIA_ID|mediaId|media_id)\s*[:=]\s*([A-Za-z0-9_.:-]{1,80})/i)?.[1]:null)||null;
-              console.log("MEDIA_ID_RESULT",JSON.stringify({melonSession:idx>=0,target:playingTarget,state,sessionMediaId:id,metaPresent:!!metadata}));
+              console.log("MEDIA_ID_RESULT",JSON.stringify({melonSession:idx>=0,target:playingTarget,state,sessionMediaId:id,duration,position:playline.match(/position=(\d+)/)?.[1]||null,metaPresent:!!metadata}));
             } finally{await browser.close();}
           })().catch(e=>{console.error("READ_FAILED",e.name);process.exitCode=1;});
           JS
