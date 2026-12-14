@@ -1,0 +1,103 @@
+name: Move living AQI to Xiaomi and verify retired Tuya cleanup
+on:
+  push:
+    branches: [ha-living-aqi-diagnostic-20261214]
+    paths: ['.github/workflows/ha-living-aqi-xiaomi.yml']
+permissions: {}
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          from urllib.error import HTTPError
+          from decimal import Decimal
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          def getreg():return {e["entity_id"]:e for e in ws("config/entity_registry/list")}
+          r=getreg()
+          keep="sensor.geosil_aqi_2"
+          new="sensor.geosil_aqi"
+          retired="sensor.geosil_aqi_tuya_retired"
+          source="sensor.zhimi_v6_cdc5_pm25_density"
+          entry="01M8E1EHD50XN6SNXJ67CFVNG2"
+          dead="source_fc28bd5f0ba8b18a7dda06d831e56d8b"
+          sources={"sensor.unknown_pm2_5","sensor.unknown_formaldehyde","sensor.unknown_vocs","sensor.unknown_temperature","sensor.unknown_carbon_dioxide","sensor.unknown_humidity"}
+          source_state=rest("/api/states/"+source)
+          assert source_state["attributes"]["device_class"]=="pm25" and Decimal(source_state["state"])>=0
+          assert r[source]["platform"]=="xiaomi_miot"
+          assert not set(r)&sources, "Retired sensors still registered; decline guessing"
+          device_rows=ws("config/device_registry/list")
+          kitchen={d["id"] for d in device_rows if d.get("area_id")=="jubang" and ("공기질" in str(d.get("name_by_user")) or "공기질" in str(d.get("name")))}
+          old_device=[d for d in device_rows if any(e.get("id")==dead.removeprefix("source_") and e.get("device_id")==d["id"] for e in r.values())]
+          assert not old_device
+          s=rest("/api/states")
+          orphan={x["entity_id"]:x for x in s if x["entity_id"] in sources}
+          assert all(x["state"]=="unavailable" and x.get("attributes",{}).get("friendly_name","").startswith("공기질 측정기 ") for x in orphan.values())
+          for id in orphan:
+              try: rest("/api/states/"+id,method="DELETE")
+              except json.JSONDecodeError: pass
+          assert not ({x["entity_id"] for x in rest("/api/states")}&sources)
+          out("RETIRED_TUYA_NOT_REGISTERED",True)
+          uid="source_"+r[source]["id"]
+          if r.get(keep,{}).get("unique_id")!=uid:
+              assert retired not in r and r[keep]["unique_id"]==dead and r[new]["unique_id"]==uid
+              assert r[keep]["config_entry_id"]==entry==r[new]["config_entry_id"]
+              assert r[keep]["platform"]==r[new]["platform"]=="indoor_aqi"
+              ws("config/entity_registry/update",entity_id=keep,new_entity_id=retired,disabled_by="user")
+              try:
+                  ws("config/entity_registry/update",entity_id=new,new_entity_id=keep,disabled_by=None)
+              except Exception:
+                  rr=getreg()
+                  if keep not in rr and rr.get(retired,{}).get("unique_id")==dead:
+                      ws("config/entity_registry/update",entity_id=retired,new_entity_id=keep,disabled_by=None)
+                  raise
+          out("INDOOR_AQI_RELOAD",rest("/api/config/config_entries/entry/"+entry+"/reload",{},"POST"))
+          for _ in range(20):
+              try:
+                  result=rest("/api/states/"+keep)
+              except HTTPError as ex:
+                  if ex.code!=404:raise
+                  result={}
+              if result.get("attributes",{}).get("source_entity_id")==source and str(result.get("state","")).isdigit():
+                  break
+              time.sleep(2)
+          else:raise RuntimeError("Existing AQI ID has not published Xiaomi state")
+          rr=getreg()
+          assert rr[keep]["unique_id"]==uid and rr[keep].get("disabled_by") is None
+          if rr.get(retired,{}).get("unique_id")==dead:
+              ws("config/entity_registry/remove",entity_id=retired)
+          rr=getreg()
+          assert retired not in rr and not set(rr)&sources
+          assert kitchen.issubset({d["id"] for d in ws("config/device_registry/list")})
+          out("LIVING_AQI_XIAOMI_VERIFIED",{"entity":keep,"source":source,"state":result["state"],"pm25":result["attributes"].get("pm25"),"retired_registry_absent":True,"kitchen_unchanged":True})
+          w.close()
+          PY
