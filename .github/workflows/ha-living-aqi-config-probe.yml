@@ -1,0 +1,60 @@
+name: Find the existing HA AQI configuration and retired Tuya device
+on:
+  push:
+    branches: [ha-living-aqi-diagnostic-20261214]
+    paths: ['.github/workflows/ha-living-aqi-config-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          r=ws("config/entity_registry/list")
+          ids={x["entity_id"]:x for x in r}
+          target=ids.get("sensor.unknown_pm2_5")
+          aq=ids.get("sensor.geosil_aqi_2")
+          out("MATCHES",[{k:e.get(k) for k in ("entity_id","platform","device_id","config_entry_id","name","original_name")} for e in (target,aq) if e])
+          assert aq
+          entries=ws("config_entries/get")
+          entry=next(e for e in entries if e["entry_id"]==aq["config_entry_id"])
+          out("AQ_ENTRY",{k:entry.get(k) for k in ("domain","entry_id","title","state","supports_options")})
+          if target:
+              peers=[{k:e.get(k) for k in ("entity_id","platform","config_entry_id")} for e in r if e.get("device_id")==target["device_id"]]
+              d=next((x for x in ws("config/device_registry/list") if x["id"]==target["device_id"]),None)
+              out("TUYA_SCOPE",{"peer_entities":peers,"device":{k:d.get(k) for k in ("id","name","name_by_user","manufacturer","model","config_entries")} if d else None})
+          if entry.get("supports_options"):
+              f=rest("/api/config/config_entries/options/flow",{"handler":entry["entry_id"]},"POST")
+              out("AQ_OPTIONS",{k:f.get(k) for k in ("type","step_id","data_schema","errors")})
+          w.close()
+          PY
