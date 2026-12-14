@@ -1,0 +1,109 @@
+name: Resolve HA space usage through native or read-only shell query
+on:
+  push:
+    branches: [ha-storage-audit-20261214]
+    paths: ['.github/workflows/ha-disk-categories-fallback.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          import re, datetime as dt, urllib.parse as up, posixpath
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          def sup(endpoint,method="get",data=None):
+              p=dict(endpoint=endpoint,method=method,timeout=20)
+              if data is not None:p["data"]=data
+              x=ws("supervisor/api",**p)
+              return x.get("data",x)
+          from urllib.error import HTTPError
+          got=False
+          def safe(n,d=0):
+              if isinstance(n,list):return [safe(v,d+1) for v in n[:20]]
+              if not isinstance(n,dict):return n
+              return {k:safe(v,d+1) for k,v in n.items() if k in {"children","name","key","used_bytes","total_bytes","free_bytes","available_bytes","reclaimable_bytes","size_bytes","usage","data"} and d<6}
+          for ep in ("/host/disks/default/usage","/host/disks/default/usage?max_depth=1"):
+              for mode in ("ws","http"):
+                  try:
+                      a=sup(ep) if mode=="ws" else rest("/api/hassio"+ep)
+                      x=safe(a)
+                      out("DETAIL",{"via":mode,"result":x})
+                      if x.get("children") or (x.get("data") or {}).get("children"):got=True;break
+                  except HTTPError as ex:out("DETAIL_HTTP_STATUS",ex.code)
+                  except Exception as ex:out("DETAIL_ERROR",type(ex).__name__)
+              if got:break
+          if not got:
+              try:
+                  info=sup("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress")
+                  entry=info["ingress_entry"]
+                  assert re.fullmatch(r'/api/hassio_ingress/[A-Za-z0-9_-]+',entry)
+                  try:session=ws("hassio/ingress/session",slug="core_ssh")["session"]
+                  except Exception:session=sup("/ingress/session","post",{})["session"]
+                  with open("/tmp/ha-readonly-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":entry+"/","cookie":session},f)
+                  os.chmod("/tmp/ha-readonly-ingress.json",0o600)
+              except Exception as ex:out("SHELL_UNAVAILABLE",type(ex).__name__)
+          w.close()
+          PY
+      - name: Read directory usage if native breakdown unavailable
+        run: |
+          test -f /tmp/ha-readonly-ingress.json || exit 0
+          npm install --no-save playwright && npx playwright install chromium
+          cat > /tmp/hadu.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+          const conf=JSON.parse(fs.readFileSync("/tmp/ha-readonly-ingress.json"));
+          const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+          try {
+           const context=await browser.newContext({viewport:{width:1280,height:800}});
+           await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+           const page=await context.newPage();
+           let data="";
+           page.on("websocket",socket=>socket.on("framereceived",f=>{data=(data+String(f.payload)).slice(-200000)}));
+           const response=await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:35000});assert.equal(response.status(),200);
+           const input=page.locator(".xterm-helper-textarea").first();
+           await input.waitFor({state:"attached",timeout:25000});await page.waitForTimeout(1200);await input.focus();
+           const command="for d in /config /share /media /backup /addons /addon_configs /ssl /mnt/data/docker /var/lib/docker /run/docker; do [ ! -d \"$d\" ] || du -skx \"$d\" 2>/dev/null; done; if command -v docker >/dev/null 2>&1; then docker system df --format '{{.Type}} {{.Size}} {{.Reclaimable}}' 2>/dev/null; fi; printf '\\nEND_%s\\n' 'READ_DU_8273'";
+           await page.keyboard.insertText(command);await page.keyboard.press("Enter");
+           for(let i=0;i<180&&!data.includes("END_READ_DU_8273");i++)await page.waitForTimeout(250);
+           assert(data.includes("END_READ_DU_8273"),"Read-only usage output not complete");
+           const clean=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"\n");
+           for(const l of clean.split("\n")){
+            const x=l.trim();
+            if (/^\d+\s+\/(?:config|share|media|backup|addons|addon_configs|ssl|mnt\/data\/docker|var\/lib\/docker|run\/docker)$/.test(x)||/^(?:Images|Containers|Local Volumes|Build Cache)\s+[\d.KMGTPB% (a-z)]+$/.test(x))console.log("HA_DU "+x);
+           }
+          }finally{await browser.close();fs.rmSync("/tmp/ha-readonly-ingress.json",{force:true});}
+          })().catch(e=>{console.error("HA_DU_ERROR",e.message);process.exitCode=1});
+          JS
+          node /tmp/hadu.cjs
