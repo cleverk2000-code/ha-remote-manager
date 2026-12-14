@@ -1,0 +1,66 @@
+name: Read detailed HA disk usage by category
+on:
+  push:
+    branches: [ha-storage-audit-20261214]
+    paths: ['.github/workflows/ha-disk-categories-read.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          import re, datetime as dt, urllib.parse as up, posixpath
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          def sup(endpoint,method="get",data=None):
+              p=dict(endpoint=endpoint,method=method,timeout=20)
+              if data is not None:p["data"]=data
+              x=ws("supervisor/api",**p)
+              return x.get("data",x)
+          def slim(n,depth=0):
+              if not isinstance(n,dict):return {}
+              out={k:n[k] for k in ("name","used_bytes","total_bytes","free_bytes","available_bytes","reclaimable_bytes","size_bytes") if k in n}
+              if depth<=1:
+                  c=n.get("children")
+                  if isinstance(c,dict):c=[dict(v,name=k) for k,v in c.items() if isinstance(v,dict)]
+                  if isinstance(c,list):
+                      children=[slim(x,depth+1) for x in c if isinstance(x,dict)]
+                      out["children"]=sorted(children,key=lambda x:x.get("used_bytes",x.get("size_bytes",0)),reverse=True)[:14]
+              return out
+          try:
+              d=sup("/host/disks/default/usage?max_depth=2")
+              out("HA_USAGE",slim(d))
+              if not slim(d):
+                  out("HA_KEYS",list(d))
+          except Exception as e:out("HA_USAGE_ERROR",{"type":type(e).__name__,"message":str(e)[:250]})
+          w.close()
+          PY
