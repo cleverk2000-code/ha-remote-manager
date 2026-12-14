@@ -1,0 +1,125 @@
+name: Read-only Home Assistant storage inventory
+on:
+  push:
+    branches: [ha-storage-audit-20261214]
+    paths: ['.github/workflows/ha-storage-readonly.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          import re, datetime as dt, urllib.parse as up, posixpath
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          def sup(endpoint,method="get",data=None):
+              p=dict(endpoint=endpoint,method=method,timeout=20)
+              if data is not None:p["data"]=data
+              x=ws("supervisor/api",**p)
+              return x.get("data",x)
+          try:
+              supres=sup("/backups")
+              bb=supres.get("backups",[])
+              out("REGISTERED_BACKUPS",{"count":len(bb),"items":[{k:x[k] for k in ("date","size","size_bytes","type","protected","location") if k in x and k!="location"} for x in bb[:20]]})
+          except Exception as e:out("BACKUP_METADATA_UNAVAILABLE",type(e).__name__)
+          info=sup("/addons/core_configurator/info")
+          assert info.get("state")=="started" and info.get("ingress")
+          entry=info["ingress_entry"]
+          assert re.fullmatch(r'/api/hassio_ingress/[A-Za-z0-9_-]+',entry)
+          try:session=ws("hassio/ingress/session",slug="core_configurator")["session"]
+          except Exception:session=sup("/ingress/session","post",{})["session"]
+          assert re.fullmatch(r'[A-Za-z0-9._~+/=-]{10,300}',session)
+          def dirs(path):
+              req=urllib.request.Request("https://"+u.netloc+entry+"/api/listdir?"+up.urlencode({"path":path}),headers={"Cookie":"ingress_session="+session,"Accept":"application/json"})
+              with opener.open(req,timeout=12) as r:
+                  blob=json.load(r)
+              if blob.get("error") or not isinstance(blob.get("content"),list):raise ValueError("Directory unavailable")
+              return blob["content"]
+          def sz(x):
+              try:return max(0,int(x.get("size") or 0))
+              except (TypeError,ValueError):return 0
+          def stamp(x):
+              d=x.get("modified",x.get("mtime",x.get("last_modified")))
+              try:return dt.datetime.fromtimestamp(float(d),tz=dt.timezone.utc).date().isoformat()
+              except (TypeError,ValueError,OverflowError):return str(d)[:10] if isinstance(d,str) else None
+          root=None
+          for candidate in ("/homeassistant","/config"):
+              try:
+                  listing=dirs(candidate)
+                  if any(x.get("name")=="configuration.yaml" for x in listing):
+                      root=candidate;break
+              except Exception:continue
+          assert root is not None,"Could not identify the HA configuration directory"
+          initial=listing
+          # Inventory metadata only. Do not enter credentials, Git, .storage, recorder journals,
+          # photos/media directories, or read any file contents.
+          names={str(x.get("name")):x for x in initial}
+          out("ROOT_SCOPE",{"visible_items":len(initial),"directories":sum(x.get("type")=="dir" for x in initial)})
+          known=["home-assistant_v2.db","home-assistant_v2.db-wal","home-assistant_v2.db-shm","home-assistant.log","home-assistant.log.1","home-assistant.log.fault"]
+          out("SYSTEM_SIZES",[{"class":n,"bytes":sz(names[n]),"modified":stamp(names[n])} for n in known if n in names])
+          seen=set(); files=[]; ci_dirs=[]; queue=[("",initial,0)]
+          safe_name=re.compile(r'^[A-Za-z0-9._ -]{1,150}$')
+          trail=re.compile(r'(?i)(?:\.bak(?:[._-].*)?|\.backup(?:[._-].*)?|\.old(?:[._-].*)?|\.orig|\.save|\.tmp|\.temp|\.part|\.swp|\.swo|~)$|(?:^|[._ -])(?:backup|old|archive|staging|rollback)(?:[._ -]|$)')
+          protected=re.compile(r'(?i)secrets|token|auth|credential|photo|geopense|snapshot|sqlite|\.db|identity|cloud|keyring|energy|logins')
+          roots={"www","custom_components","packages","blueprints","pyscript","python_scripts","shell","scripts","backups","backup","scratch","tmp","themes"}
+          skips={'__pycache__','.git','.storage','deps','tts','backups','backup','node_modules'}
+          visited=0;unreadable=0
+          while queue and visited<58:
+              path,rows,level=queue.pop(0)
+              if rows is None:
+                  try:rows=dirs(root+'/'+path)
+                  except Exception:unreadable+=1;continue
+              visited+=1
+              for x in rows:
+                  n=str(x.get("name",""))
+                  if not safe_name.fullmatch(n) or n in {".",".."} or n.startswith(".git"):continue
+                  f=posixpath.join(path,n)
+                  if x.get("type")=="dir":
+                      if path=="custom_components" and not n.startswith("."):ci_dirs.append(n)
+                      if n=="__pycache__":
+                          if path.startswith('custom_components/'):seen.add(f)
+                          continue
+                      if protected.search(n) or n in skips:continue
+                      if level<2 and ((not path and (n in roots or trail.search(n))) or (path and not n.startswith("."))):
+                          queue.append((f,None,level+1))
+                      if trail.search(n):files.append({"path":f,"class":"directory_review","bytes":None,"modified":stamp(x)})
+                      continue
+                  if n in known or protected.search(n):continue
+                  if trail.search(n):files.append({"path":f,"class":"copy_or_temporary_review","bytes":sz(x),"modified":stamp(x)})
+          out("FILE_CANDIDATES",{"scanned_directories":visited,"directory_errors":unreadable,"unscanned_queue":len(queue),
+            "visible_cache_dirs":len(seen),"candidate_count":len(files),"listed_file_bytes":sum(x["bytes"] or 0 for x in files),
+            "examples":sorted(files,key=lambda x:(-(x["bytes"] or 0),x["path"]))[:30]})
+          entries=ws("config_entries/get")
+          active={e["domain"] for e in entries}
+          out("CUSTOM_WITHOUT_CONFIG_ENTRY",sorted(set(ci_dirs)-active)[:25])
+          w.close()
+          PY
