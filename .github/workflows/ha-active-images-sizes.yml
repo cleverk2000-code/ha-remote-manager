@@ -1,0 +1,123 @@
+name: Compare current HA component releases and public image sizes
+on:
+  push:
+    branches: [ha-storage-audit-20261214]
+    paths: ['.github/workflows/ha-active-images-sizes.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          import re, datetime as dt, urllib.parse as up, posixpath
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          def sup(endpoint,method="get",data=None):
+              p=dict(endpoint=endpoint,method=method,timeout=20)
+              if data is not None:p["data"]=data
+              x=ws("supervisor/api",**p)
+              return x.get("data",x)
+          from concurrent.futures import ThreadPoolExecutor
+          import urllib.parse as up
+          addons=sup("/addons").get("addons",[])
+          image_rows=[]
+          def diag_managed(k,info):
+              return {x:info.get(x) for x in ("name","slug","version","image","arch","repository","state") if x in info}
+          def add_image(kind,info):
+              img=info.get("image")
+              version=info.get("version")
+              if isinstance(img,str) and isinstance(version,str):
+                  if re.fullmatch(r'[a-z0-9_./:-]{3,240}',img) and re.fullmatch(r'[A-Za-z0-9_.-]{1,70}',version):
+                      image_rows.append((kind,img,version))
+          for path,name in (("/core/info","core"),("/supervisor/info","supervisor"),("/dns/info","DNS"),("/audio/info","audio"),("/multicast/info","multicast")):
+              try:
+                  info=sup(path)
+                  out("MANAGED_METADATA",{"kind":name,**diag_managed(name,info)})
+                  if not info.get("image") and name!="core" and info.get("version"):
+                      suffix={"supervisor":"supervisor","DNS":"dns","audio":"audio","multicast":"multicast"}[name]
+                      info=dict(info,image="ghcr.io/home-assistant/amd64-hassio-"+suffix)
+                  add_image(name,info)
+              except Exception:pass
+          for a in addons:
+              slug=a.get("slug","")
+              if re.fullmatch(r"[A-Za-z0-9_]{2,100}",slug):
+                  try:
+                      info=sup("/addons/"+slug+"/info")
+                      out("INSTALLED_APP",{"kind":slug,**diag_managed(slug,info)})
+                      official={"core_ssh":"ssh","core_configurator":"configurator","core_mosquitto":"mosquitto","core_matter_server":"matter-server"}
+                      if not info.get("image") and slug in official and info.get("version"):
+                          info=dict(info,image="ghcr.io/home-assistant/amd64-addon-"+official[slug])
+                      add_image(slug,info)
+                  except Exception:pass
+          out("ACTIVE_IMAGES_METADATA",image_rows)
+          arch_alias={"amd64":"amd64","aarch64":"arm64","armv7":"arm","i386":"386"}
+          arch="amd64"
+          try:arch=arch_alias.get(sup("/core/info").get("arch"),"amd64")
+          except Exception:pass
+          accepted="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+          def public_json(url,headers=None):
+              rq=urllib.request.Request(url,headers=headers or {})
+              with opener.open(rq,timeout=12) as rr:return json.load(rr)
+          def layers(row):
+              name,img,version=row
+              if img.split("/")[0]=="ghcr.io":
+                  reg="ghcr.io"; ref=img.removeprefix("ghcr.io/")
+                  endpoint='https://ghcr.io/token?'+up.urlencode({'scope':'repository:'+ref+':pull'})
+              elif img.startswith("homeassistant/") or img.startswith("docker.io/homeassistant/"):
+                  reg="registry-1.docker.io";ref=img.removeprefix("docker.io/")
+                  endpoint='https://auth.docker.io/token?'+up.urlencode({'service':'registry.docker.io','scope':'repository:'+ref+':pull'})
+              else:return {"name":name,"status":"not_public_registry","layers":[]}
+              if not re.fullmatch(r'[a-z0-9][a-z0-9_./-]+',ref):return {"name":name,"status":"unknown_ref","layers":[]}
+              try:
+                  auth=public_json(endpoint).get("token")
+                  assert auth
+                  hdr={"Accept":accepted,"Authorization":"Bearer "+auth}
+                  uri="https://"+reg+"/v2/"+ref+"/manifests/"
+                  m=public_json(uri+version,hdr)
+                  if "manifests" in m:
+                      choices=[x for x in m["manifests"] if x.get("platform",{}).get("architecture")==arch and x.get("platform",{}).get("os")=="linux"]
+                      if not choices:return {"name":name,"status":"no_platform","layers":[]}
+                      digest=choices[0]["digest"]
+                      if not re.fullmatch(r'sha256:[a-f0-9]{64}',digest):raise ValueError()
+                      m=public_json(uri+digest,hdr)
+                  chunks=[(x["digest"],x["size"]) for x in m.get("layers",[]) if "digest" in x and isinstance(x.get("size"),int)]
+                  if not chunks:raise ValueError()
+                  return {"name":name,"status":"ok","layers":chunks}
+              except urllib.error.HTTPError as e:return {"name":name,"status":"registry_http_"+str(e.code),"layers":[]}
+              except Exception as e:return {"name":name,"status":type(e).__name__,"layers":[]}
+          with ThreadPoolExecutor(6) as pool:
+              footprint=list(pool.map(layers,image_rows))
+          unique={d:s for row in footprint for d,s in row["layers"]}
+          out("ACTIVE_COMPRESSED_LAYERS",{"unique_payload_bytes":sum(unique.values()),
+              "rows":[{"name":x["name"],"status":x["status"],"bytes":sum(s for d,s in x["layers"])} for x in footprint]})
+          w.close()
+          PY
