@@ -1,0 +1,68 @@
+name: Map Indoor AQI and remove only verified orphan states
+on:
+  push:
+    branches: [ha-living-aqi-diagnostic-20261214]
+    paths: ['.github/workflows/ha-living-aqi-map.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          r=ws("config/entity_registry/list")
+          ids={x["entity_id"]:x for x in r}
+          raw="sensor.zhimi_v6_cdc5_pm25_density"
+          old={"sensor.unknown_pm2_5","sensor.unknown_formaldehyde","sensor.unknown_vocs","sensor.unknown_temperature","sensor.unknown_carbon_dioxide","sensor.unknown_humidity"}
+          sm={x["entity_id"]:x for x in rest("/api/states")}
+          for k in sorted(old|{raw,"sensor.geosil_aqi_2"}):
+              x=sm.get(k);e=ids.get(k);a=x.get("attributes",{}) if x else {}
+              out("CHECK",{"id":k,"state":x.get("state") if x else None,"attrs":{z:a[z] for z in ("device_class","unit_of_measurement","friendly_name","source_entity_id","restored") if z in a},"registry":{z:e.get(z) for z in ("id","unique_id","platform","area_id","device_id","disabled_by","device_class","original_device_class")} if e else None})
+          for e in r:
+              if e.get("platform")=="indoor_aqi":
+                  out("AQI_MAP",{z:e.get(z) for z in ("entity_id","unique_id","original_name","disabled_by","area_id","device_class")})
+          for d in ws("config/device_registry/list"):
+              names=' '.join(str(d.get(k) or '') for k in ('name','name_by_user','model'))
+              if '공기질' in names or d.get('id')==ids.get(raw,{}).get('device_id'):
+                  out("POSSIBLE_DEVICE",{k:d.get(k) for k in ("id","name","name_by_user","model","area_id","config_entries")})
+          legacy=[x for x in old if x in sm]
+          if legacy and all(x not in ids and sm[x]['state']=='unavailable' and
+              str(sm[x].get('attributes',{}).get('friendly_name','')).startswith('공기질 측정기 ') for x in legacy):
+              for x in sorted(legacy):
+                  try:rest('/api/states/'+x,method='DELETE')
+                  except json.JSONDecodeError: pass
+              verify={x["entity_id"] for x in rest("/api/states")}
+              assert not set(legacy)&verify
+              out("ORPHAN_STATES_REMOVED",sorted(legacy))
+          w.close()
+          PY
