@@ -1,0 +1,187 @@
+name: Audit active HA images, host swap and cleanup evidence
+on:
+  push:
+    branches: [ha-storage-audit-20261214]
+    paths: ['.github/workflows/ha-system-full-audit.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def rest(path,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=20) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=40,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" "+str(r.get("error",{}).get("code"))+" "+str(r.get("error",{}).get("message",""))[:400])
+                      return r.get("result")
+          import re, datetime as dt, urllib.parse as up, posixpath
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          def sup(endpoint,method="get",data=None):
+              p=dict(endpoint=endpoint,method=method,timeout=20)
+              if data is not None:p["data"]=data
+              x=ws("supervisor/api",**p)
+              return x.get("data",x)
+          addons=sup("/addons").get("addons",[])
+          out("HA_APPS",{
+              "installed":len(addons),
+              "running":sum(a.get("state")=="started" for a in addons),
+              "terminal_candidates":[{"slug":a.get("slug"),"state":a.get("state")} for a in addons if a.get("slug") in ("core_ssh","a0d7b954_ssh")],
+          })
+          host=sup("/host/info")
+          out("HOST_DISK_FLAGS",{k:host.get(k) for k in ("disk_total","disk_used","disk_free","disk_life_time") if k in host})
+          from concurrent.futures import ThreadPoolExecutor
+          import urllib.parse as up, collections
+          image_rows=[]
+          def add_image(kind,info):
+              img=info.get("image")
+              version=info.get("version")
+              if isinstance(img,str) and isinstance(version,str):
+                  if re.fullmatch(r'[a-z0-9_./:-]{3,240}',img) and re.fullmatch(r'[A-Za-z0-9_.-]{1,70}',version):
+                      image_rows.append((kind,img,version))
+          for path,name in (("/core/info","core"),("/supervisor/info","supervisor"),("/dns/info","DNS"),("/audio/info","audio"),("/multicast/info","multicast")):
+              try:add_image(name,sup(path))
+              except Exception:pass
+          for a in addons:
+              slug=a.get("slug","")
+              if re.fullmatch(r"[A-Za-z0-9_]{2,100}",slug):
+                  try:add_image(slug,sup("/addons/"+slug+"/info"))
+                  except Exception:pass
+          out("ACTIVE_IMAGES_METADATA",image_rows)
+          arch_alias={"amd64":"amd64","aarch64":"arm64","armv7":"arm","i386":"386"}
+          arch="amd64"
+          try:arch=arch_alias.get(sup("/core/info").get("arch"),"amd64")
+          except Exception:pass
+          accepted="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+          def public_json(url,headers=None):
+              rq=urllib.request.Request(url,headers=headers or {})
+              with opener.open(rq,timeout=12) as rr:return json.load(rr)
+          def layers(row):
+              name,img,version=row
+              if img.split("/")[0]=="ghcr.io":
+                  reg="ghcr.io"; ref=img.removeprefix("ghcr.io/")
+                  endpoint='https://ghcr.io/token?'+up.urlencode({'scope':'repository:'+ref+':pull'})
+              elif img.startswith("homeassistant/") or img.startswith("docker.io/homeassistant/"):
+                  reg="registry-1.docker.io";ref=img.removeprefix("docker.io/")
+                  endpoint='https://auth.docker.io/token?'+up.urlencode({'service':'registry.docker.io','scope':'repository:'+ref+':pull'})
+              else:return {"name":name,"status":"not_public_registry","layers":[]}
+              if not re.fullmatch(r'[a-z0-9][a-z0-9_./-]+',ref):return {"name":name,"status":"unknown_ref","layers":[]}
+              try:
+                  auth=public_json(endpoint).get("token")
+                  assert auth
+                  hdr={"Accept":accepted,"Authorization":"Bearer "+auth}
+                  uri="https://"+reg+"/v2/"+ref+"/manifests/"
+                  m=public_json(uri+version,hdr)
+                  if "manifests" in m:
+                      choices=[x for x in m["manifests"] if x.get("platform",{}).get("architecture")==arch and x.get("platform",{}).get("os")=="linux"]
+                      if not choices:return {"name":name,"status":"no_platform","layers":[]}
+                      digest=choices[0]["digest"]
+                      if not re.fullmatch(r'sha256:[a-f0-9]{64}',digest):raise ValueError()
+                      m=public_json(uri+digest,hdr)
+                  chunks=[(x["digest"],x["size"]) for x in m.get("layers",[]) if "digest" in x and isinstance(x.get("size"),int)]
+                  if not chunks:raise ValueError()
+                  return {"name":name,"status":"ok","layers":chunks}
+              except urllib.error.HTTPError as e:return {"name":name,"status":"registry_http_"+str(e.code),"layers":[]}
+              except Exception as e:return {"name":name,"status":type(e).__name__,"layers":[]}
+          with ThreadPoolExecutor(6) as pool:
+              footprint=list(pool.map(layers,image_rows))
+          unique={d:s for row in footprint for d,s in row["layers"]}
+          out("ACTIVE_COMPRESSED_LAYERS",{"unique_payload_bytes":sum(unique.values()),
+              "rows":[{"name":x["name"],"status":x["status"],"bytes":sum(s for d,s in x["layers"])} for x in footprint]})
+          try:
+              resolution=sup("/resolution/info")
+              out("STORAGE_ISSUES",[{"type":x.get("type"),"context":x.get("context")} for x in resolution.get("issues",[]) if re.search(r'disk|space|docker|image|storage',str(x.get("type",""))+" "+str(x.get("context","")),re.I)])
+          except Exception as e:out("STORAGE_ISSUES_UNKNOWN",type(e).__name__)
+          for path in ("/api/hassio/supervisor/logs/latest","/api/hassio/supervisor/logs"):
+              try:
+                  req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token,"Accept":"text/plain"})
+                  with opener.open(req,timeout=12) as rr:
+                      t=rr.read(900_000).decode("utf-8","replace")
+                  if t.startswith("{") or t.startswith("<!"):continue
+                  t=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',t)
+                  lines=t.splitlines()
+                  if not lines:continue
+                  times=[m.group(0) for l in lines if (m:=re.search(r'\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d',l))]
+                  patterns={
+                      "image_cleanup":r'(?:remov|delet|clean|prun)\w*[^.\n]{0,100}(?:image|layer|cache)',
+                      "local_app_event":r'(?:build|uninstall|remov|err)\w*[^\n]{0,140}(?:local[_ /-]|local image)',
+                      "cleanup_error":r'(?:error|warn|fail|unable)[^\n]{0,180}(?:remov|clean|prun|no space|in use|disk full)',
+                      "no_space_error":r'no space left on device|disk full|disk space critically low'}
+                  out("FILTERED_SUPERVISOR_LOG",{"line_count":len(lines),"first_seen":times[0] if times else None,"last_seen":times[-1] if times else None,
+                     "matches":{k:sum(re.search(p,l,re.I) is not None for l in lines) for k,p in patterns.items()}})
+                  break
+              except Exception as e:out("LOG_ROUTE_UNAVAILABLE",{"route":path.split("/")[-1],"type":type(e).__name__,"status":getattr(e,"code",None)})
+          selected=False
+          for slug in ("core_ssh","a0d7b954_ssh"):
+              try:
+                  info=sup("/addons/"+slug+"/info")
+                  if info.get("state")!="started" or not info.get("ingress"):continue
+                  path=info["ingress_entry"];assert re.fullmatch(r'/api/hassio_ingress/[A-Za-z0-9_-]+',path)
+                  try:session=ws("hassio/ingress/session",slug=slug)["session"]
+                  except Exception:session=sup("/ingress/session","post",{})["session"]
+                  with open("/tmp/ha-system-readonly.json","w") as f:
+                      json.dump({"origin":"https://"+u.netloc,"path":path+"/","cookie":session},f)
+                  os.chmod("/tmp/ha-system-readonly.json",0o600)
+                  selected=True
+                  break
+              except Exception:continue
+          out("TERMINAL_AVAILABLE",selected)
+          w.close()
+          PY
+      - run: |
+          test -f /tmp/ha-system-readonly.json || exit 0
+          npm install --no-save playwright && npx playwright install chromium
+          cat > /tmp/hasys.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+          const conf=JSON.parse(fs.readFileSync("/tmp/ha-system-readonly.json"));
+          const browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
+          try {
+           const context=await browser.newContext({viewport:{width:1500,height:900}});
+           await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+           const page=await context.newPage();
+           let data="";
+           page.on("websocket",socket=>socket.on("framereceived",f=>{data=(data+String(f.payload)).slice(-220000)}));
+           const response=await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:35000});assert.equal(response.status(),200);
+           const input=page.locator(".xterm-helper-textarea").first();
+           await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1200);await input.focus();
+           const command="x=$( (if [ -r /proc/swaps ]; then awk 'NR>1 {p=$1; sub(/^.*\\//,\"\",p); if(p ~ /^[A-Za-z0-9_.-]+$/) {print \"SWP\",p,$2,$3,$4}}' /proc/swaps; fi; awk '/^SwapTotal:/ {print \"SWAPTOTAL\",$2}' /proc/meminfo; if [ -S /var/run/docker.sock ]; then echo socket=yes; else echo socket=no; fi) | base64 | tr -d '\\n'); printf '\\nHASTOR_%s%s%s\\n' 'X_BEGIN_' \"$x\" '_END_X'";
+           await page.keyboard.insertText(command);await page.keyboard.press("Enter");
+           let match=null;
+           for(let i=0;i<180&&!match;i++){
+              await page.waitForTimeout(250);
+              match=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").match(/HASTOR_X_BEGIN_([A-Za-z0-9+/=]+)_END_X/);
+           }
+           assert(match,"Read-only usage marker not received");
+           for(const l of Buffer.from(match[1],"base64").toString("utf-8").split("\n")){
+             if (/^SWP [A-Za-z0-9_.-]+ (?:file|partition) \d+ \d+$|^SWAPTOTAL \d+$|^socket=(yes|no)$/.test(l))console.log("HOST_SWAP "+l);
+           }
+          }finally{await browser.close();fs.rmSync("/tmp/ha-system-readonly.json",{force:true});}
+          })().catch(e=>{console.error("SYS_DETAIL_ERROR",e.message);process.exitCode=1});
+          JS
+          node /tmp/hasys.cjs
