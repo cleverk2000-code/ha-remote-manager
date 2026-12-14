@@ -1,0 +1,109 @@
+name: Diagnose living room AQI using read-only HA queries
+on:
+  push:
+    branches: [ha-living-aqi-diagnostic-20261214]
+    paths: ['.github/workflows/ha-living-aqi-read.yml']
+permissions: {}
+jobs:
+  diagnose:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Read AQI state, registry, dashboard, and recent history
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -m pip install --break-system-packages --disable-pip-version-check -q websocket-client
+          python3 -u - <<'PY'
+          import os, json, urllib.request as ur, urllib.parse as up, datetime as dt, re
+          from collections import Counter
+          import websocket
+          
+          p=up.urlsplit(os.environ["HA_URL"].strip())
+          assert p.scheme=="https" and p.hostname and p.path in ("","/") and not (p.username or p.password or p.query or p.fragment)
+          token=os.environ["HA_TOKEN"].strip()
+          assert token
+          base="https://"+p.netloc
+          class NoRedirect(ur.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=ur.build_opener(NoRedirect())
+          def get(path):
+              req=ur.Request(base+path,headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=22) as f:return json.load(f)
+          def report(label,payload):
+              print(label,json.dumps(payload,ensure_ascii=False,separators=(',',':')),flush=True)
+          data=get('/api/states')
+          def joined(x):
+              return ' '.join(str(x.get(k) or '') for k in ('entity_id','name','original_name'))+' '+str(x.get('attributes',{}).get('friendly_name',''))
+          def isaq(s):return bool(re.search(r'(?i)(?:\baqi\b|_aqi|air.?quality|caqi|공기질|공기.품질)',s))
+          def living(s):return bool(re.search(r'(?i)거실|geosil|living',s))
+          def sens(s):return bool(re.search(r'(?i)pm.?2.?5|pm.?10|필터 수명|습도|온도|filter.?life|공기.청정기|purifier',s))
+          smap={x['entity_id']:x for x in data}
+          srows=[]
+          for x in data:
+              k=joined(x)
+              if isaq(k) or living(k) and sens(k):
+                  a=x.get('attributes',{})
+                  srows.append(dict(id=x['entity_id'],name=a.get('friendly_name'),value=x['state'],changed=x.get('last_changed'),updated=x.get('last_updated'),
+                        meta={k:a[k] for k in ('device_class','unit_of_measurement','restored','source','source_entity_id') if k in a}))
+          report('STATES',srows)
+          reg=[]
+          cfg=[]
+          try:
+              ws=websocket.create_connection('wss://'+p.netloc+'/api/websocket',timeout=16,suppress_origin=True,redirect_limit=0)
+              assert json.loads(ws.recv())['type']=='auth_required'
+              ws.send(json.dumps({'type':'auth','access_token':token}))
+              assert json.loads(ws.recv())['type']=='auth_ok'
+              serial=0
+              def command(t,**k):
+                  global serial
+                  serial+=1;i=serial
+                  ws.send(json.dumps(dict(id=i,type=t,**k)))
+                  while True:
+                      r=json.loads(ws.recv())
+                      if r.get('id')==i and r.get('type')=='result':return r.get('result') if r.get('success') else None
+              allreg=command('config/entity_registry/list') or []
+              selected=[x for x in allreg if isaq(joined(x)) or living(joined(x)) and sens(joined(x))]
+              device_ids={x.get('device_id') for x in selected if living(joined(x)) and x.get('device_id')}
+              selected=[x for x in allreg if x in selected or x.get('device_id') in device_ids and (isaq(joined(x)) or sens(joined(x)))]
+              reg=[{k:x.get(k) for k in ('entity_id','name','original_name','platform','disabled_by','hidden_by','device_id','config_entry_id')} for x in selected]
+              report('REGISTRY',reg)
+              entries=command('config_entries/get') or []
+              cfg=[{k:x.get(k) for k in ('entry_id','title','domain','state','disabled_by')} for x in entries if x.get('entry_id') in {e.get('config_entry_id') for e in reg}]
+              report('INTEGRATIONS',cfg)
+              cards=[]
+              def walk(x,context,path):
+                  if isinstance(x,dict):
+                      title=x.get('title')
+                      if isinstance(title,str) and living(title):context='living'
+                      v=x.get('entity')
+                      if isinstance(v,str) and (isaq(v) or isaq(str(x.get('name','')))):
+                          cards.append({'dashboard':path,'entity':v,'name':x.get('name'),'section':context})
+                      for k,v in x.items():
+                          if k!='entity':walk(v,context,path)
+                  elif isinstance(x,list):
+                      for v in x:walk(v,context,path)
+              for dash in [None,*[x.get('url_path') for x in (command('lovelace/dashboards/list') or [])][:12]]:
+                  d=(command('lovelace/config',url_path=dash) if dash else command('lovelace/config'))
+                  if isinstance(d,dict):walk(d,None,dash or 'default')
+              report('DASHBOARD_AQI',cards[:40])
+              ws.close()
+          except Exception as e:
+              report('WS_ERROR',type(e).__name__)
+          try:
+              selected=[x['id'] for x in srows if isaq(x['id']+' '+str(x['name'])) or (living(x['id']+' '+str(x['name'])) and re.search('(?i)pm.?2.?5',x['id']+' '+str(x['name'])))]
+          
+              selected=list(dict.fromkeys(selected))[:20]
+              since=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=2)).isoformat()
+              q=up.urlencode({'filter_entity_id':','.join(selected),'minimal_response':'true','no_attributes':'true'})
+              hist=get('/api/history/period/'+up.quote(since,safe='')+'?'+q) if selected else []
+              out=[]
+              for h in hist:
+                  if not h:continue
+                  result=[{'state':x.get('state'),'ts':x.get('last_changed') or x.get('last_updated')} for x in h]
+                  switches=[result[i] for i in range(1,len(result)) if (result[i]['state'] in ('unavailable','unknown'))!=(result[i-1]['state'] in ('unavailable','unknown'))]
+                  out.append(dict(id=h[0].get('entity_id'),changes=len(result),latest=result[-5:],availability=switches[-8:]))
+              report('HISTORY',out)
+          except Exception as e:report('HISTORY_ERROR',type(e).__name__)
+          PY
