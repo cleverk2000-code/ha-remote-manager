@@ -1,0 +1,37 @@
+name: Confirm historical living AQI input
+on:
+  push:
+    branches: [ha-living-aqi-diagnostic-20261214]
+    paths: ['.github/workflows/ha-living-aqi-source.yml']
+permissions: {}
+jobs:
+  source:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,urllib.request as u,urllib.parse as p
+          origin=p.urlsplit(os.environ['HA_URL'].strip())
+          assert origin.scheme=='https' and origin.hostname and origin.path in ('','/') and not(origin.username or origin.password or origin.query or origin.fragment)
+          class NoRedirect(u.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=u.build_opener(NoRedirect())
+          def get(path):
+              req=u.Request('https://'+origin.netloc+path,headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip()})
+              with opener.open(req,timeout=25) as r:return json.load(r)
+          for s in get('/api/states'):
+              id=s['entity_id']
+              if (id.startswith('sensor.zhimi_v6_cdc5_') and ('pm' in id or 'aq' in id)) or id in {'sensor.geosil_aqi_2','sensor.unknown_pm2_5'}:
+                  a=s['attributes']
+                  print('AQ_INPUT_NOW',json.dumps({'id':id,'value':s['state'],'name':a.get('friendly_name'),'source':a.get('source_entity_id'),'ts':s.get('last_updated')},ensure_ascii=False))
+          start=p.quote('2026-12-12T04:24:00+00:00',safe='')
+          query=p.urlencode({'filter_entity_id':'sensor.geosil_aqi_2,sensor.unknown_pm2_5,sensor.zhimi_v6_cdc5_pm25_density','end_time':'2026-12-12T04:36:00+00:00'})
+          for seq in get('/api/history/period/'+start+'?'+query):
+              for s in seq:
+                  a=s.get('attributes',{})
+                  print('AQ_INPUT_HISTORY',json.dumps({'id':s['entity_id'],'value':s['state'],'source':a.get('source_entity_id'),'ts':s.get('last_changed') or s.get('last_updated')},ensure_ascii=False))
+          PY
