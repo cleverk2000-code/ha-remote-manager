@@ -1,0 +1,46 @@
+name: Inspect CO2 measurement hardware
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/inspect-co2-proxy-20261215.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=22,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def get(t):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":t}))
+              while True:
+                  m=json.loads(w.recv())
+                  if m.get("id")==i:
+                      assert m["success"],m.get("error")
+                      return m["result"]
+          devices={d["id"]:d for d in get("config/device_registry/list")}
+          entities={e["entity_id"]:e for e in get("config/entity_registry/list")}
+          for s in get("get_states"):
+              eid=s["entity_id"]; attrs=s["attributes"]
+              if attrs.get("device_class")!="carbon_dioxide" and eid!="sensor.jubang_gonggijilceugjeonggi_isanhwatanso":
+                  continue
+              er=entities.get(eid,{})
+              d=devices.get(er.get("device_id"),{})
+              print("CO2",json.dumps({"entity_id":eid,"name":attrs.get("friendly_name"),"entity_platform":er.get("platform"),"device":{k:d.get(k) for k in ("manufacturer","model","model_id","hw_version","sw_version","name","name_by_user")},"device_integrations":sorted({e.get("platform") or "" for e in entities.values() if d.get("id") and e.get("device_id")==d["id"]}),"has_esphome":any(isinstance(x,list) and x[0]=="esphome" for x in d.get("identifiers",[]))},ensure_ascii=False))
+          w.close()
+          PY
