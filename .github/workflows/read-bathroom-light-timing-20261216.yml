@@ -1,0 +1,64 @@
+name: Read bathroom light timing
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-bathroom-light-timing-20261216.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit,urlencode,quote
+          from datetime import datetime,timezone,timedelta
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(p):
+           with op.open(urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"}),timeout=18) as x:return json.load(x)
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=12,suppress_origin=True,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          counter=0
+          def req(t,**kw):
+           global counter
+           counter+=1
+           w.send(json.dumps(dict(id=counter,type=t,domain="automation",item_id="1795960755275",**kw)))
+           while True:
+            m=json.loads(w.recv())
+            if m.get("id")==counter:
+             if not m.get("success"):raise RuntimeError(m.get("error",{}).get("code"))
+             return m.get("result")
+          for x in req("trace/list"):
+           run=x["run_id"]; t=req("trace/get",run_id=run)
+           steps=[]
+           for p,v in t.get("trace",{}).items():
+            for row in v:
+             steps.append([p,row.get("timestamp"),row.get("result",{}).get("params",{}).get("service")])
+           out("TRACE",[t.get("timestamp"),steps])
+          w.close()
+          beg="2026-12-15T23:00:00+00:00"
+          ids=["binary_sensor.anbang_hwajangsilmosyeonsenseo_presence","light.anbanghwajangsiljeondeung_switch","light.anbanghwajangsiljeondeung_switch_2"]
+          for seq in get("/api/history/period/"+quote(beg,safe="")+"?"+urlencode({"filter_entity_id":",".join(ids),"no_attributes":""})):
+           if seq:out("H",[seq[0]["entity_id"],[[x["last_changed"],x["state"]] for x in seq]])
+          cfg=get("/api/config/automation/config/1795960755275")
+          def scan(x,p=""):
+           if isinstance(x,list):
+            for i,y in enumerate(x):scan(y,p+"/"+str(i))
+           elif isinstance(x,dict):
+            for k,y in x.items():
+             if k in ("delay","action","service") and isinstance(y,(dict,str)) and (k=="delay" or "light.turn_on" in str(y)):out("CFG",[p,k,y])
+             if isinstance(y,(dict,list)):scan(y,p+"/"+k)
+          scan(cfg)
+          PY
