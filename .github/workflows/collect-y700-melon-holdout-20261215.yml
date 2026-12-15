@@ -1,0 +1,71 @@
+name: Collect live Melon responses for the frozen holdout
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/collect-y700-melon-holdout-20261215.yml']
+permissions: {}
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          python -m pip -q install beautifulsoup4
+          python3 -u - <<'PY'
+          import concurrent.futures,html,json,os,re,sys,time,urllib.parse,urllib.request,urllib.error
+          from bs4 import BeautifulSoup
+          cases=json.loads("[[\"q0-voice\",\"악동무지션 이백퍼센트\"],[\"q0-label\",\"AKMU 200%\"],[\"q1-voice\",\"테일러 스위프트 카디건\"],[\"q1-label\",\"Taylor Swift cardigan\"],[\"q2-voice\",\"검정치마 에브리씽\"],[\"q2-label\",\"검정치마 EVERYTHING\"],[\"q3-voice\",\"영카이 블루\"],[\"q3-label\",\"yung kai blue\"],[\"q4-voice\",\"뉴진스 디또\"],[\"q4-label\",\"NewJeans Ditto\"],[\"q5-voice\",\"웨이브투어스 홈식\"],[\"q5-label\",\"wave to earth homesick\"],[\"q6-voice\",\"미닛 배드\"],[\"q6-label\",\"Minit BAD\"],[\"q7-voice\",\"테일러스위프트 배드 블러드\"],[\"q7-label\",\"Taylor Swift Bad Blood\"],[\"q8-voice\",\"아이디얼스 마이 에브리띵\"],[\"q8-label\",\"ID:Earth My Everything\"],[\"q9-voice\",\"딘 다이 포 유\"],[\"q9-label\",\"DEAN DIE 4 YOU\"],[\"q10-voice\",\"딘 보니 앤 클라이드\"],[\"q10-label\",\"DEAN bonnie & clyde\"],[\"q11-voice\",\"백예린 공삼일공\"],[\"q11-label\",\"백예린 0310\"],[\"q12-voice\",\"코드쿤스트 페이지 원\"],[\"q12-label\",\"코드 쿤스트 Page 1\"],[\"q13-voice\",\"예린백 아워 러브 이즈 그레이트\"],[\"q13-label\",\"백예린 Our love is great\"],[\"q14-voice\",\"볼빨간 사춘기 유 이퀄 아이\"],[\"q14-label\",\"볼빨간사춘기 You(=I)\"],[\"q15-voice\",\"왬 라스트 크리스마스 영화 버전\"],[\"q15-label\",\"WHAM! Last Christmas\"],[\"q16-voice\",\"에드시런 포토그래프\"],[\"q16-label\",\"Ed Sheeran Photograph\"],[\"q17-voice\",\"위켄드 블라인딩 라이츠 더 하이라이츠 버전\"],[\"q17-label\",\"The Weeknd Blinding Lights\"],[\"q18-voice\",\"위켄드 블라인딩 라이츠 원래 싱글\"],[\"q18-label\",\"The Weeknd Blinding Lights\"],[\"q19-voice\",\"타케우치 마리야 플라스틱 러브\"],[\"q19-label\",\"Mariya Takeuchi Plastic Love / プラスティック·ラブ\"],[\"q20-voice\",\"데이씩스 한 페이지가 될 수 있게\"],[\"q20-label\",\"DAY6 한 페이지가 될 수 있게\"],[\"q21-voice\",\"김뜻돌 일 더하기 일은 영\"],[\"q21-label\",\"김뜻돌 1+1 = 0\"],[\"q22-voice\",\"루시 다시\"],[\"q22-label\",\"LUCY 다시!\"],[\"q23-voice\",\"태연 언스페셜\"],[\"q23-label\",\"태연 Unspecial\"],[\"q24-voice\",\"소연 퇴사할게요\"],[\"q24-label\",\"소연 퇴사할게여\"]]")
+          key=(os.getenv("KAKAO_REST_API_KEY") or os.getenv("KAKAO_API_KEY") or "").strip()
+          print("KAKAO_EXISTING_CI_KEY",bool(key))
+          origins={"catalog":"https://www.melon.com","kakao":"https://dapi.kakao.com"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          client=urllib.request.build_opener(NoRedirect())
+          def query(k,q,path,params,headers=None):
+              start=time.monotonic()
+              req=urllib.request.Request(origins[k]+path+"?"+urllib.parse.urlencode(params),headers=headers or {})
+              try:
+                  with client.open(req,timeout=5) as r:
+                      if int(r.headers.get("Content-Length") or 0)>2000000:return 413,time.monotonic()-start,b""
+                      return r.status,time.monotonic()-start,r.read(2000000)
+              except urllib.error.HTTPError as e:return e.code,time.monotonic()-start,b""
+              except Exception:return 0,time.monotonic()-start,b""
+          idpat=re.compile(r"(?<!\d)(\d{3,12})(?!\d)")
+          def norm(v):return str(v or "").strip().replace("\r"," ").replace("\n"," ")[:110]
+          def htxt(x):return norm(BeautifulSoup(str(x or ""),"html.parser").get_text(" ",strip=True))
+          def catalog(q):
+              status,t,data=query("catalog",q,"/search/total/index.htm",{"q":q},{"Referer":"https://www.melon.com/","User-Agent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"})
+              if not data:return status,round(t*1000),[]
+              soup=BeautifulSoup(data,"html.parser")
+              rows=[]
+              for tr in soup.select("tr"):
+                  id=None
+                  for tag in tr.select("input.input_check,input[name=songId],input[name=songIds],[data-song-no],[data-song-id]"):
+                      id=next((str(tag.get(a)) for a in ("data-song-no","data-song-id","value") if idpat.fullmatch(str(tag.get(a) or ""))),None)
+                      if id:break
+                  if not id:
+                      for tag in tr.select("a,button"):
+                          m=re.search(r"(?:goSongDetail|playSong|songId)[^0-9]{0,28}(\d{3,12})",str(tag.get("href",""))+" "+str(tag.get("onclick","")))
+                          if m:id=m[1];break
+                  title=next((norm(tag.get_text(" ",strip=True)) for selector in (".rank01 a",".songname12 a",".songname12",".ellipsis.rank01 a","a[href*=goSongDetail]") for tag in tr.select(selector) if tag.get_text(strip=True)),None)
+                  art=[norm(a.get_text(" ",strip=True)) for a in tr.select("a") if re.search(r"(?:goArtist|artistId)",str(a.get("href",""))+" "+str(a.get("onclick",""))) and a.get_text(strip=True)]
+                  if id and title and art and id not in {r[0] for r in rows}:rows.append([id,title,list(dict.fromkeys(art))])
+                  if len(rows)==6:break
+              return status,round(t*1000),rows
+          def kakao(q):
+              payload="site:melon.com/song/detail.htm "+q
+              status,t,data=query("kakao",q,"/v2/search/web",{"query":payload,"size":6},{"Authorization":"KakaoAK "+key})
+              rows=[]
+              if data:
+                  for d in json.loads(data).get("documents",[]):
+                      u=urllib.parse.urlsplit(d.get("url",""))
+                      i=urllib.parse.parse_qs(u.query).get("songId",[""])[0]
+                      if u.hostname in ("www.melon.com","melon.com","m2.melon.com") and u.path.endswith("/song/detail.htm") and idpat.fullmatch(i):
+                          rows.append([i,htxt(d.get("title"))])
+              return status,round(t*1000),rows
+          for case,q in cases:
+              st,ms,rows=catalog(q)
+              print("HOLDOUT",json.dumps({"case":case,"http":st,"headers_ms":ms,"rows":rows},ensure_ascii=False),flush=True)
+              if st in (401,403,429):break
+              time.sleep(.55)
+          PY
