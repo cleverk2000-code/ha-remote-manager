@@ -1,0 +1,183 @@
+name: Apply bedroom only Mushroom cards
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply-bedroom-mushroom-20261215.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0 && npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > bedroom-browser.cjs <<'JS'
+          const {chromium}=require('playwright');const fs=require('fs');const assert=require('node:assert/strict');
+          (async()=>{
+            const mode=process.argv[2],base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();
+            assert(base.protocol==='https:'&&!base.username&&!base.password&&token);
+            const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+            try{
+              const ctx=await browser.newContext({viewport:{width:390,height:844}});
+              await ctx.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+              const page=await ctx.newPage();
+              const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+              await page.goto(base.origin+'/dwains-more/home#mein_cimsil',{waitUntil:'domcontentloaded',timeout:60000});
+              const view=root.locator('.dd-area-view.block').first();
+              await view.waitFor({state:'visible',timeout:45000});
+              const expectedTags=['mushroom-light-card','mushroom-entity-card','mushroom-fan-card','mushroom-climate-card'];
+              await page.waitForFunction(tags=>tags.every(t=>customElements.get(t)),expectedTags,{timeout:15000});
+              const info=await root.evaluate(e=>{
+                const room=e.data.find(x=>x.area.area_id==='mein_cimsil');
+                const hs=e._hass;
+                const cards=e._filterUnavailableCards(room.cards).slice().sort((a,b)=>a.sort_order-b.sort_order);
+                return {selected:e.selectedArea,cards:cards.map(x=>({entity:x.entity,name:x.friendlyName||e._entityDisplayName(x.entity,(e.entitiesByAreaId.get('mein_cimsil')||[]).find(y=>y.entity_id===x.entity))||hs.states[x.entity].attributes.friendly_name})),top:room.customCardsTop.length};
+              });
+              assert.equal(info.selected,'mein_cimsil');
+              if(mode==='before'){
+                assert.equal(info.top,2);assert(info.cards.some(x=>x.entity==='climate.bestin_thermostats_2'));
+                fs.writeFileSync('bedroom-before.json',JSON.stringify(info));
+                console.log('VISIBLE_BEFORE',info.cards.map(x=>x.entity).join(' '));
+              }else{
+                assert.equal(info.top,3);assert.equal(info.cards.length,0);
+                const expected=JSON.parse(fs.readFileSync('bedroom-after.json','utf8'));
+                await view.locator(expectedTags.join(',')).last().scrollIntoViewIfNeeded({timeout:30000});
+                const found=await view.locator(expectedTags.join(',')).evaluateAll(nodes=>nodes.filter(n=>n.getBoundingClientRect().width>0).map(n=>[n.localName,n._config?.entity||n.config?.entity]));
+                assert.deepEqual(found.map(([tag,entity])=>tag+'|'+entity).sort(),expected.map(c=>c.type.replace('custom:','')+'|'+c.entity).sort());
+                assert.equal(await view.locator('hui-error-card').count(),0);
+                await page.setViewportSize({width:850,height:420});
+                assert.equal(await view.locator(expectedTags.join(',')).count(),expected.length);
+                console.log('BEDROOM_RENDER_VERIFIED',expected.length,'portrait and landscape; no device actions sent');
+              }
+            }finally{await browser.close();}
+          })().catch(e=>{console.error(String(e).slice(0,1800));process.exitCode=1});
+          JS
+          node bedroom-browser.cjs before
+          python3 -u - <<'PY'
+          import os,json,copy,urllib.request,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(data=None):
+              req=urllib.request.Request(base+"/api/dwain_addon/layout",data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=30) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(t,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":t,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      assert d.get("success"),d.get("error")
+                      return d.get("result")
+          area="mein_cimsil"
+          snap=api()
+          assert not snap.get("pending") and snap["registry"]["areas"][area]["name"]=="메인 침실"
+          initial=ws("dwains_more/configuration/get")
+          assert any("lovelace-mushroom/mushroom.js" in x["url"] for x in ws("lovelace/resources"))
+          originals=initial["area_cards"][area]
+          assert len(originals)==2 and all(c["type"]=="entities" for c in originals.values())
+          assert set(originals)=={"entities.yaml","entities20250228231601.yaml"}
+          names=json.load(open("bedroom-before.json"))
+          visible=names["cards"]
+          assert 3<=len(visible)<=20 and len({x["entity"] for x in visible})==len(visible)
+          full={k:v for k,v in originals["entities.yaml"].items() if k not in ("type","entities","state_color","title")}
+          full.update(row_span="1",row_span_lg="1",row_span_xl="1")
+          before=snap["configuration"]
+          st={s["entity_id"]:s for s in ws("get_states")}
+          def mushroom(row):
+              e=row["entity"]; domain=e.split(".")[0]; ss=st[e]; attrs=ss["attributes"]
+              d={"type":"custom:mushroom-entity-card","entity":e,"tap_action":{"action":"more-info"},"hold_action":{"action":"more-info"}}
+              if row.get("name"):d["name"]=row["name"]
+              if domain=="light":
+                  d["type"]="custom:mushroom-light-card";d["tap_action"]={"action":"toggle"}
+                  if any(m not in ("onoff","unknown") for m in (attrs.get("supported_color_modes") or [])):
+                      d.update(show_brightness_control=True,collapsible_controls=True,use_light_color=True)
+              elif domain=="fan":
+                  d["type"]="custom:mushroom-fan-card";d["tap_action"]={"action":"toggle"}
+              elif domain=="switch":
+                  d["tap_action"]={"action":"toggle"}
+              elif domain=="climate":
+                  d.update(type="custom:mushroom-climate-card",show_temperature_control=True,hvac_modes=attrs.get("hvac_modes",[]))
+              return d
+          def grid(cards,columns=2):
+              return {"type":"grid","columns":columns,"square":False,"cards":cards}
+          new={}
+          for f,c in originals.items():
+              cards=[mushroom({"entity":r} if isinstance(r,str) else r) for r in c["entities"]]
+              if f=="entities20250228231601.yaml":
+                  content={"type":"vertical-stack","cards":[cards[0],grid(cards[1:])]}
+              else:content=grid(cards)
+              new[f]={**full,**content}
+          extra="mushroom-bedroom-controls.yaml"
+          assert extra not in originals
+          shown=[]
+          for x in visible:
+              e=x["entity"]; old=before["entities"].get(e,{})
+              assert e in st and snap["registry"]["entities"][e]["area_id"]==area and not old.get("hidden_in_area")
+              shown.append(mushroom(x))
+          heat=[c for c in shown if c["type"]=="custom:mushroom-climate-card"]
+          other=[c for c in shown if c not in heat]
+          assert len(heat)==1 and other
+          new[extra]={**full,"type":"vertical-stack","cards":heat+[grid(other)]}
+          patch={x["entity"]:{"hidden_in_area":True} for x in visible}
+          def save(f,c):
+              res=ws("dwains_more/add_card",page="areas",area_id=area,filename=f.removesuffix(".yaml"),card_data=json.dumps(c,ensure_ascii=False),position=c["position"],colSpan=c["col_span"],rowSpan=c["row_span"],colSpanLg=c["col_span_lg"],rowSpanLg=c["row_span_lg"],colSpanXl=c["col_span_xl"],rowSpanXl=c["row_span_xl"])
+              assert res["card"]==c
+          def confirm_preview(revision,changes):
+              req={"revision":revision,"patch":{"entities":changes}}
+              result=api({"action":"preview",**req})
+              assert len(result["changes"])==len(changes),len(result["changes"])
+              assert all(c["scope"]=="entities" and c["key"]=="hidden_in_area" and c["id"] in changes and c["after"]==changes[c["id"]]["hidden_in_area"] for c in result["changes"])
+              return req
+          modified=[]; applied=False
+          try:
+              confirm_preview(snap["revision"],patch)
+              for f,c in new.items():
+                  modified.append(f);save(f,c)
+              cur=api()
+              assert cur["configuration"]==before
+              result=api({"action":"apply",**confirm_preview(cur["revision"],patch)})
+              applied=True;assert result.get("changed") is True
+              expected=copy.deepcopy(before)
+              for e,fields in patch.items():expected["entities"].setdefault(e,{}).update(fields)
+              assert api()["configuration"]==expected
+              after=ws("dwains_more/configuration/get")
+              assert after["area_cards"]=={**initial["area_cards"],area:new}
+              for k in ("areas","device_cards","entity_cards","entities_popup","devices","homepage_header","more_pages"):
+                  assert after.get(k)==initial.get(k),k
+              flat=[]
+              def collect(c):
+                  if c.get("entity"):flat.append(c)
+                  for v in c.get("cards",[]):collect(v)
+              for v in new.values():collect(v)
+              json.dump(flat,open("bedroom-after.json","w"),ensure_ascii=False)
+              print("BEDROOM_APPLIED",len(flat),"room-only controls; other rooms and global cards unchanged")
+          except Exception:
+              if applied:
+                  rev=api()["revision"]
+                  undo={e:{"hidden_in_area":before["entities"].get(e,{}).get("hidden_in_area",False)} for e in patch}
+                  api({"action":"apply",**confirm_preview(rev,undo)})
+              for f in reversed(modified):
+                  if f in originals:save(f,originals[f])
+                  else:ws("dwains_more/remove_card",page="areas",area_id=area,filename=f.removesuffix(".yaml"))
+              raise
+          finally:w.close()
+          PY
+          node bedroom-browser.cjs after
