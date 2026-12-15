@@ -1,0 +1,46 @@
+name: Read kitchen relight origin
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-kitchen-relight-origin-20261216.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit,urlencode,quote
+          from datetime import datetime,timezone,timedelta
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(p):
+           with op.open(urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"}),timeout=18) as x:return json.load(x)
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          beg="2026-12-15T22:11:22+00:00";end="2026-12-15T22:11:32+00:00"
+          light="light.bestin_light_1_1"
+          try:
+           rows=get("/api/logbook/"+quote(beg,safe="")+"?"+urlencode({"end_time":end,"entity":light}))
+           for x in rows:
+            out("LOGBOOK",{k:x.get(k) for k in ("when","name","state","entity_id","context_event_type","context_domain","context_entity_id","context_name","context_source","context_service","context_message","message") if k in x})
+          except Exception as e:out("LOGBOOK_UNAVAILABLE",getattr(e,"code",type(e).__name__))
+          refs=[light]+["event.jubangjomyeongseuwici_button"+s for s in ("","_2","_3","_4")]+["input_boolean.away_light_only","input_boolean.away_processing"]
+          hist=get("/api/history/period/"+quote(beg,safe="")+"?"+urlencode({"end_time":end,"filter_entity_id":",".join(refs),"no_attributes":""}))
+          for series in hist:
+           if series:out("ORIGIN_HISTORY",[series[0]["entity_id"],[[x.get("last_changed"),x["state"]] for x in series]])
+          for x in get("/api/states"):
+           if x["entity_id"]==light:out("LIGHT_FRIENDLY",x["attributes"].get("friendly_name",light))
+           if x["entity_id"].startswith("automation."):
+            ts=x["attributes"].get("last_triggered")
+            if isinstance(ts,str) and beg<=ts<=end:out("NEARBY_AUTOMATION",[x["entity_id"],x["attributes"].get("friendly_name"),ts])
+          PY
