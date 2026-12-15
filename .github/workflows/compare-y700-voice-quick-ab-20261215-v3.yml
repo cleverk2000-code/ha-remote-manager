@@ -1,0 +1,73 @@
+name: Quick Y700 read-only and public audio comparison
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/compare-y700-voice-quick-ab-20261215-v3.yml']
+permissions: {}
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/status?return_response",data=b"{}",method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+          try:
+              with op.open(req,timeout=29) as f:r=json.load(f)
+              s=r.get("service_response",r)
+              assert s.get("model")=="TB320FC" and s.get("hardware_serial")=="HA1XEY3J"
+              v=s.get("slideshow","")
+              print("ATLAS_STATUS",v if re.fullmatch(r"versionName=[0-9.]+",v) else "version unavailable")
+          except (AssertionError,urllib.error.URLError,TimeoutError) as e:
+              print("ATLAS_UNAVAILABLE",getattr(e,"code",type(e).__name__))
+          PY
+  public_audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare the same public Korean wave at two end-of-speech settings
+        run: |
+          python -m pip -q install --disable-pip-version-check 'sherpa-onnx==1.12.39' 'numpy>=2.1,<3'
+          mkdir audio && cd audio
+          BASE=https://huggingface.co/k2-fsa/sherpa-onnx-streaming-zipformer-korean-2024-06-16/resolve/ba6078bca4daf3f0dd37f79d0ab505af71df14a6
+          for f in encoder-epoch-99-avg-1.int8.onnx decoder-epoch-99-avg-1.int8.onnx joiner-epoch-99-avg-1.int8.onnx tokens.txt test_wavs/0.wav; do
+            curl -fsSL --retry 1 --max-time 45 "$BASE/$f" -o "${f##*/}" &
+          done
+          wait
+          python -u - <<'PY'
+          import wave, time, json, unicodedata
+          import numpy as np
+          import sherpa_onnx
+          with wave.open("0.wav","rb") as w:
+              assert w.getnchannels()==1 and w.getsampwidth()==2
+              sr=w.getframerate()
+              assert sr in (16000,8000,44100,48000)
+              samples=np.frombuffer(w.readframes(w.getnframes()),dtype="<i2").astype(np.float32)/32768
+          reference="걔는 괜찮은 척하려구 애 쓰는 거 같았다"
+          step=sr//50
+          def norm(s):return "".join(c for c in unicodedata.normalize("NFC",s) if c.isalnum())
+          audio=np.concatenate([samples,np.zeros(sr*2,dtype=np.float32)])
+          for end in [1.2,0.6]:
+              asr=sherpa_onnx.OnlineRecognizer.from_transducer(encoder="encoder-epoch-99-avg-1.int8.onnx",decoder="decoder-epoch-99-avg-1.int8.onnx",joiner="joiner-epoch-99-avg-1.int8.onnx",tokens="tokens.txt",num_threads=2,sample_rate=16000,enable_endpoint_detection=True,rule1_min_trailing_silence=2.4,rule2_min_trailing_silence=end,rule3_min_utterance_length=20)
+              stream=asr.create_stream()
+              started=time.perf_counter()
+              for i in range(0,len(audio),step):
+                  stream.accept_waveform(sr,audio[i:i+step])
+                  while asr.is_ready(stream):asr.decode_stream(stream)
+                  if asr.is_endpoint(stream):
+                      got=asr.get_result(stream)
+                      print("AUDIO_BENCH",json.dumps(dict(setting=end,audio_seconds=round(len(samples)/sr,3),endpoint_at=round((i+step)/sr,3),compute_seconds=round(time.perf_counter()-started,3),normalized_exact=norm(got)==norm(reference),result=got),ensure_ascii=False))
+                      break
+              else:raise RuntimeError("No endpoint in bounded WAV")
+          PY
