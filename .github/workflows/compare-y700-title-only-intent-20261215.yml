@@ -1,0 +1,74 @@
+name: Compare title-only catalog traces without playback
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/compare-y700-title-only-intent-20261215.yml']
+permissions: {}
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: |
+          python -m pip -q install beautifulsoup4
+          python3 -u - <<'PY'
+          import concurrent.futures,html,json,os,re,sys,time,urllib.parse,urllib.request,urllib.error
+          from bs4 import BeautifulSoup
+          cases=json.loads("[[\"t01\",\"200%\"],[\"t02\",\"cardigan\"],[\"t03\",\"EVERYTHING\"],[\"t04\",\"Blue\"],[\"t05\",\"Ditto\"],[\"t06\",\"homesick\"],[\"t07\",\"Antifreeze\"],[\"t08\",\"Hello\"],[\"t09\",\"Love wins all\"],[\"t10\",\"좋은 날\"],[\"t11\",\"퇴사할게여\"],[\"t12\",\"DINOSAUR\"],[\"t13\",\"Last Christmas\"],[\"t14\",\"Blinding Lights\"],[\"t15\",\"한 페이지가 될 수 있게\"],[\"t16\",\"0310\"],[\"t17\",\"Unspecial\"],[\"t18\",\"뚜루차협424 별시계찹쌀벌레\"]]")
+          key=(os.getenv("KAKAO_REST_API_KEY") or os.getenv("KAKAO_API_KEY") or "").strip()
+          print("KAKAO_EXISTING_CI_KEY",bool(key))
+          origins={"catalog":"https://www.melon.com","kakao":"https://dapi.kakao.com"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          client=urllib.request.build_opener(NoRedirect())
+          def query(k,q,path,params,headers=None):
+              start=time.monotonic()
+              req=urllib.request.Request(origins[k]+path+"?"+urllib.parse.urlencode(params),headers=headers or {})
+              try:
+                  with client.open(req,timeout=5) as r:
+                      if int(r.headers.get("Content-Length") or 0)>2000000:return 413,time.monotonic()-start,b""
+                      return r.status,time.monotonic()-start,r.read(2000000)
+              except urllib.error.HTTPError as e:return e.code,time.monotonic()-start,b""
+              except Exception:return 0,time.monotonic()-start,b""
+          idpat=re.compile(r"(?<!\d)(\d{3,12})(?!\d)")
+          def norm(v):return str(v or "").strip().replace("\r"," ").replace("\n"," ")[:110]
+          def htxt(x):return norm(BeautifulSoup(str(x or ""),"html.parser").get_text(" ",strip=True))
+          def catalog(q):
+              status,t,data=query("catalog",q,"/search/total/index.htm",{"q":q},{"Referer":"https://www.melon.com/","User-Agent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"})
+              if not data:return status,round(t*1000),[]
+              soup=BeautifulSoup(data,"html.parser")
+              rows=[]
+              for tr in soup.select("tr"):
+                  id=None
+                  for tag in tr.select("input.input_check,input[name=songId],input[name=songIds],[data-song-no],[data-song-id]"):
+                      id=next((str(tag.get(a)) for a in ("data-song-no","data-song-id","value") if idpat.fullmatch(str(tag.get(a) or ""))),None)
+                      if id:break
+                  if not id:
+                      for tag in tr.select("a,button"):
+                          m=re.search(r"(?:goSongDetail|playSong|songId)[^0-9]{0,28}(\d{3,12})",str(tag.get("href",""))+" "+str(tag.get("onclick","")))
+                          if m:id=m[1];break
+                  title=next((norm(tag.get_text(" ",strip=True)) for selector in (".rank01 a",".songname12 a",".songname12",".ellipsis.rank01 a","a[href*=goSongDetail]") for tag in tr.select(selector) if tag.get_text(strip=True)),None)
+                  art=[norm(a.get_text(" ",strip=True)) for a in tr.select("a") if re.search(r"(?:goArtist|artistId)",str(a.get("href",""))+" "+str(a.get("onclick",""))) and a.get_text(strip=True)]
+                  if id and title and art and id not in {r[0] for r in rows}:rows.append([id,title,list(dict.fromkeys(art))])
+                  if len(rows)==18:break
+              return status,round(t*1000),rows
+          def kakao(q):
+              payload="site:melon.com/song/detail.htm "+q
+              status,t,data=query("kakao",q,"/v2/search/web",{"query":payload,"size":6},{"Authorization":"KakaoAK "+key})
+              rows=[]
+              if data:
+                  for d in json.loads(data).get("documents",[]):
+                      u=urllib.parse.urlsplit(d.get("url",""))
+                      i=urllib.parse.parse_qs(u.query).get("songId",[""])[0]
+                      if u.hostname in ("www.melon.com","melon.com","m2.melon.com") and u.path.endswith("/song/detail.htm") and idpat.fullmatch(i):
+                          rows.append([i,htxt(d.get("title"))])
+              return status,round(t*1000),rows
+          for provider,fn in [("catalog",catalog)]:
+              if provider=="kakao" and not key:continue
+              stop=False
+              for case,q in cases:
+                  st,ms,rows=fn(q)
+                  print("LIVE_SEARCH",json.dumps({"case":case,"provider":provider,"http":st,"headers_ms":ms,"rows":rows},ensure_ascii=False),flush=True)
+                  if st in (401,403,429):break
+                  time.sleep(.55)
+          PY
