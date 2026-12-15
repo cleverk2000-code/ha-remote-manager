@@ -1,0 +1,137 @@
+name: Install official Stack In Card locally and group bedroom
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply-bedroom-stack-in-card-local-20261215.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0 && npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,copy,urllib.request,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(data=None):
+              req=urllib.request.Request(base+"/api/dwain_addon/layout",data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=30) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=75,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          i=0
+          def ws(t,**kw):
+              global i
+              i+=1
+              w.send(json.dumps({"id":i,"type":t,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==i:
+                      assert d.get("success"),d.get("error")
+                      return d.get("result")
+          area="mein_cimsil"
+          target="custom-cards/stack-in-card"
+          name1="entities.yaml"; name2="entities20250228231601.yaml"; name3="mushroom-bedroom-controls.yaml"
+          before=ws("dwains_more/configuration/get")
+          olds=before["area_cards"][area]
+          assert set(olds)=={name1,name2,name3}
+          assert [olds[x]["type"] for x in (name1,name2,name3)]==["grid","vertical-stack","vertical-stack"]
+          old_layout=api()["configuration"]
+          import base64,hashlib
+          source="https://github.com/custom-cards/stack-in-card/releases/download/0.2.0/stack-in-card.js"
+          with urllib.request.urlopen(source,timeout=30) as resp:
+              assert urlsplit(resp.geturl()).hostname in ("github.com","release-assets.githubusercontent.com","objects.githubusercontent.com")
+              payload=resp.read(131073)
+          assert 1000<len(payload)<131073 and "stack-in-card" in payload.decode("utf-8")
+          local_module="data:text/javascript;base64,"+base64.b64encode(payload).decode("ascii")
+          rr=ws("lovelace/resources")
+          assert not [x for x in rr if "stack-in-card.js" in x["url"]], "A separate existing stack-in-card resource requires inspection"
+          if not any(x["url"]==local_module and x["type"]=="module" for x in rr):
+              ws("lovelace/resources/create",url=local_module,res_type="module")
+          assert sum(x["url"]==local_module and x["type"]=="module" for x in ws("lovelace/resources"))==1
+          print("OFFICIAL_MODULE_SHA256",hashlib.sha256(payload).hexdigest())
+          print("STACK_RESOURCE_VERIFIED")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          def toggle(c,kind):
+              e=c["entity"]; a=states[e]["attributes"]
+              n=c.get("name") or ("안방 공기청정기" if kind=="fan" else a["friendly_name"])
+              if kind=="light" and c.get("show_brightness_control"):
+                  return {**c,"name":n,"secondary_info":"none"}
+              return {"type":"custom:mushroom-template-card","entity":e,"primary":n,"icon":"mdi:air-purifier" if kind=="fan" else "mdi:lightbulb-outline","color":"{{ 'cyan' if is_state('"+e+"','on') else 'blue' }}","features_position":"inline","features":[{"type":"toggle"}],"tap_action":{"action":"more-info"},"icon_tap_action":{"action":"toggle"}}
+          def stack(old,title,cards):
+              spacing={k:v for k,v in old.items() if k.startswith(("col_span","row_span")) or k=="position"}
+              return {**spacing,"type":"custom:stack-in-card","title":title,"mode":"vertical","keep":{"background":False,"margin":False,"box_shadow":False,"border_radius":False},"cards":cards}
+          assert len(olds[name1]["cards"])==7 and all(c["entity"].startswith("light.") for c in olds[name1]["cards"])
+          air,air_grid=olds[name2]["cards"]
+          assert air["entity"].startswith("fan.") and len(air_grid["cards"])==4
+          short={"sensor.mein_cimsil_aqi":"AQI","sensor.zhimi_mb5_ada5_relative_humidity":"습도","sensor.zhimi_mb5_ada5_temperature":"온도","sensor.zhimi_mb5_ada5_pm25_density":"PM2.5"}
+          assert {c["entity"] for c in air_grid["cards"]}==set(short)
+          values={"type":"entities","show_header_toggle":False,"entities":[{"entity":c["entity"],"name":short[c["entity"]]} for c in air_grid["cards"]]}
+          new={**olds,name1:stack(olds[name1],"안방 조명",[toggle(c,"light") for c in olds[name1]["cards"]]),name2:stack(olds[name2],"공기질",[toggle(air,"fan"),values])}
+          def save(f,c):
+              res=ws("dwains_more/add_card",page="areas",area_id=area,filename=f.removesuffix(".yaml"),card_data=json.dumps(c,ensure_ascii=False),position=c["position"],colSpan=c["col_span"],rowSpan=c["row_span"],colSpanLg=c["col_span_lg"],rowSpanLg=c["row_span_lg"],colSpanXl=c["col_span_xl"],rowSpanXl=c["row_span_xl"])
+              assert res["card"]==c
+          done=[]
+          try:
+              assert ws("dwains_more/configuration/get")["area_cards"]==before["area_cards"]
+              for f in (name1,name2):
+                  done.append(f);save(f,new[f])
+              after=ws("dwains_more/configuration/get")
+              assert after=={**before,"area_cards":{**before["area_cards"],area:new}}
+              assert api()["configuration"]==old_layout
+              print("STACK_APPLIED",area,len(new[name1]["cards"]),"lights; purifier and 4 sensors; climate and other rooms unchanged")
+          except Exception:
+              for f in reversed(done):save(f,olds[f])
+              raise
+          finally:w.close()
+          PY
+          cat > bedroom-stack-check.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+            const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();
+            assert(base.protocol==='https:'&&!base.username&&!base.password&&token);
+            const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+            try{
+              const ctx=await browser.newContext({viewport:{width:390,height:844}});
+              await ctx.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+              const page=await ctx.newPage();
+              const rt=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+              await page.goto(base.origin+'/dwains-more/home#mein_cimsil',{waitUntil:'domcontentloaded',timeout:60000});
+              const view=rt.locator('#mein_cimsil.block');await view.waitFor({state:'visible',timeout:45000});
+              const groups=view.locator('stack-in-card');
+              for(const f of ['entities.yaml','entities20250228231601.yaml','mushroom-bedroom-controls.yaml']){
+                await view.locator('[data-room-card-id="card:'+f+'"]').evaluate(e=>e.scrollIntoView({block:'center'}));
+                await page.waitForTimeout(400);
+              }
+              await groups.nth(1).waitFor({state:'visible',timeout:25000});
+              await view.locator('mushroom-climate-card').waitFor({state:'visible',timeout:25000});
+              assert.equal(await groups.count(),2);
+              const a=groups.nth(0),b=groups.nth(1);
+              assert.equal(await a.locator('mushroom-light-card,mushroom-template-card').count(),7);
+              assert.equal(await b.locator('mushroom-template-card').count(),1);
+              assert.equal(await b.locator('hui-entities-card').count(),1);
+              assert.equal(await view.locator('hui-error-card').count(),0);
+              assert.equal(await a.locator('hui-toggle-card-feature').count(),await a.locator('mushroom-template-card').count());
+              assert.equal(await b.locator('hui-toggle-card-feature').count(),1);
+              await page.setViewportSize({width:850,height:420});
+              assert.equal(await groups.count(),2);
+              console.log('STACK_RENDER_VERIFIED room only, two grouped cards, controls and climate, portrait and landscape');
+            }finally{await browser.close();}
+          })().catch(e=>{console.error(String(e).slice(0,1400));process.exitCode=1});
+          JS
+          node bedroom-stack-check.cjs
