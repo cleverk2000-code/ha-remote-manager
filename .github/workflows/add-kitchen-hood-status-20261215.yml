@@ -1,0 +1,136 @@
+name: Add kitchen hood ventilation status
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/add-kitchen-hood-status-20261215.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p,data=None,method=None):
+              req=urllib.request.Request("https://"+u.netloc+p,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method=method)
+              try:
+                  with op.open(req,timeout=25) as r:
+                      raw=r.read().decode()
+                      return raw if p=="/api/template" else (json.loads(raw) if raw else None)
+              except urllib.error.HTTPError as ex:
+                  raise RuntimeError((p,ex.code)) from None
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1;ws.send(json.dumps(dict(id=n,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==n:
+                      assert r.get("success"),(typ,r.get("error",{}).get("code"))
+                      return r.get("result")
+          def registry():return {x["entity_id"]:x for x in call("config/entity_registry/list")}
+          def state(e):return api("/api/states/"+e)["state"]
+          def wait_state(e):
+              for i in range(15):
+                  try:return state(e)
+                  except RuntimeError:time.sleep(1)
+              raise RuntimeError(("state not found",e))
+          hood="sensor.jubang_jubanghudeu_power"; real="fan.bestin_ventilation"
+          bpath="/api/config/automation/config/"
+          originals={i:api(bpath+i) for i in ("1794020223508","1794581479489")}
+          assert hood in json.dumps(originals["1794020223508"]) and real in json.dumps(originals["1794020223508"])
+          assert api("/api/states/"+hood)["attributes"]["unit_of_measurement"]=="W"
+          assert state(real) in ("on","off")
+          reg=registry(); device=reg[hood]["device_id"]; assert device
+          switches=[e for e,v in reg.items() if e.startswith("switch.") and v.get("device_id")==device and not v.get("disabled_by")]
+          assert len(switches)==1,("ambiguous plug",switches)
+          plug=switches[0]; assert state(plug) in ("on","off")
+          areas=call("config/area_registry/list")
+          area,=[a["area_id"] for a in areas if a["name"].strip()=="주방"]
+          print("TARGETS",hood,real,plug,area)
+          latch="input_boolean.kitchen_hood_ventilation_demand"
+          newfan="fan.kitchen_hood_ventilation_status"
+          aid="1797314496001"; auto_path=bpath+aid
+          assert latch not in reg and newfan not in reg
+          assert not any(str(x["attributes"].get("id"))==aid for x in api("/api/states"))
+          assert api("/api/config/core/check_config",{}).get("result")=="valid"
+          p="states('"+hood+"') | float(-1)"
+          high="{{ ("+p+") >= 30 }}"
+          low="{{ 0 <= ("+p+") <= 3 }}"
+          available="{{ ("+p+") >= 0 and states('"+real+"') in ['on','off'] and states('"+latch+"') in ['on','off'] }}"
+          tpl="{{ is_state('"+latch+"','on') and is_state('"+real+"','on') }}"
+          def check(t,expected):
+              assert api("/api/template",{"template":t}).strip().lower()==str(expected).lower()
+          for watt,h,l in [(30,True,False),(3,False,True),(3.1,False,False),(29.9,False,False),(-1,False,False)]:
+              check(high.replace(p,str(watt)),h);check(low.replace(p,str(watt)),l)
+          def cond(expr):return {"condition":"template","value_template":expr}
+          def set_latch(v):return {"action":"input_boolean.turn_"+v,"target":{"entity_id":latch}}
+          cfg={"id":aid,"alias":"주방 후드 연동 환기 표시 상태","description":"표시 전용. 30W 이상 켜짐, 3W 이하 10초 후 꺼짐, 중간값은 유지. 물리 기기 제어 없음.","mode":"restart","triggers":[{"trigger":"template","value_template":high,"id":"high"},{"trigger":"template","value_template":low,"for":"00:00:10","id":"low"},{"trigger":"homeassistant","event":"start","id":"boot"}],"conditions":[],"actions":[{"choose":[{"conditions":[cond(high)],"sequence":[set_latch("on")]},{"conditions":[cond(low)],"sequence":[{"if":[cond("{{ trigger is not defined or trigger.id | default('') != 'low' }}")],"then":[{"wait_template":"{{ not (0 <= ("+p+") <= 3) }}","timeout":"00:00:10","continue_on_timeout":True},cond("{{ not wait.completed }}")]},cond(low),set_latch("off")]}]}]}
+          flow="/api/config/config_entries/flow"
+          helper_id=entry_id=None
+          auto_created=hidden=False
+          previous=reg[plug].get("hidden_by")
+          try:
+              helper=call("input_boolean/create",name="Kitchen Hood Ventilation Demand")
+              helper_id=helper["id"]
+              assert helper_id==latch.split(".")[1]
+              wait_state(latch)
+              call("config/entity_registry/update",entity_id=latch,hidden_by="user")
+              try:
+                  watts=float(state(hood))
+              except ValueError:watts=-1
+              if watts>=30:api("/api/services/input_boolean/turn_on",{"entity_id":latch})
+              api(auto_path,cfg)
+              auto_created=True
+              assert api(auto_path)==cfg
+              first=api(flow,{"handler":"template","show_advanced_options":True})
+              assert first["type"]=="menu" and "fan" in first["menu_options"]
+              fpath=flow+"/"+first["flow_id"]
+              form=api(fpath,{"next_step_id":"fan"})
+              assert form["type"]=="form" and form["step_id"]=="fan"
+              fields={x.get("name") for x in form.get("data_schema",[]) if isinstance(x,dict)}
+              assert {"name","state","turn_on","turn_off"}.issubset(fields),("fan fields",fields)
+              data={"name":"Kitchen Hood Ventilation Status","state":tpl,"turn_on":[{"delay":"00:00:00"}],"turn_off":[{"delay":"00:00:00"}]}
+              if "additional_options" in fields:data["additional_options"]={"availability":available}
+              else:data["state"]="{% if "+available[3:-3]+" %}"+tpl+"{% else %}{{ none }}{% endif %}"
+              done=api(fpath,data)
+              assert done["type"]=="create_entry",("fan flow",done.get("errors"))
+              entry_id=done["result"]["entry_id"]
+              wait_state(newfan)
+              call("config/entity_registry/update",entity_id=newfan,name="주방 후드 연동 환기",area_id=area,icon="mdi:fan")
+              if previous is None:
+                  call("config/entity_registry/update",entity_id=plug,hidden_by="user")
+                  hidden=True
+              live=registry()
+              assert live[newfan]["area_id"]==area and live[newfan]["name"]=="주방 후드 연동 환기"
+              assert live[plug]["hidden_by"] and live[plug]["disabled_by"] is None
+              assert all(api(bpath+i)==old for i,old in originals.items())
+              assert api("/api/config/core/check_config",{}).get("result")=="valid"
+              print("VERIFIED",newfan,state(newfan),plug,state(plug),hood,state(hood),real,state(real))
+          except Exception:
+              if hidden:call("config/entity_registry/update",entity_id=plug,hidden_by=previous)
+              if entry_id:api("/api/config/config_entries/entry/"+entry_id,method="DELETE")
+              if auto_created:api(auto_path,method="DELETE")
+              if helper_id:call("input_boolean/delete",input_boolean_id=helper_id)
+              raise
+          finally:
+              ws.close()
+          PY
