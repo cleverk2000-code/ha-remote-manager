@@ -1,0 +1,68 @@
+name: Install signed Slideshow 2.7.8 on Y700
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/install-y700-fotoo-country-2-7-8.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Install and verify version without changing app settings
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=220) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          def status():
+              s=call("status",{})
+              assert s["model"]=="TB320FC" and s["hardware_serial"]=="HA1XEY3J","Wrong tablet; refusing installation"
+              return s.get("slideshow")
+          deadline=time.monotonic()+11*60
+          announced=False
+          while time.monotonic()<deadline:
+              try:
+                  before=status()
+              except (urllib.error.URLError,TimeoutError) as e:
+                  print("ATLAS_STATUS_RETRY",getattr(e,"code",type(e).__name__),flush=True)
+                  time.sleep(25)
+                  continue
+              if not announced:
+                  print("SLIDESHOW_BEFORE",before,flush=True)
+                  announced=True
+              if before=="versionName=2.7.8":
+                  print("APK_INSTALLED_VERIFIED 2.7.8",flush=True)
+                  break
+              assert before=="versionName=2.7.7","Unexpected installed version; not overwriting"
+              try:
+                  result=call("install_apk",{"version":"2.7.8","confirm":True})
+                  assert result.get("installed") is True
+                  if status()=="versionName=2.7.8":
+                      print("APK_INSTALLED_VERIFIED 2.7.8",flush=True)
+                      break
+              except (urllib.error.URLError,TimeoutError) as e:
+                  code=getattr(e,"code",None)
+                  if code in (401,403,404): raise
+                  print("WAIT_FOR_SIGNED_APK_OR_INSTALL",code or type(e).__name__,flush=True)
+              time.sleep(25)
+          else:
+              raise RuntimeError("Y700 installation not confirmed before deadline")
+          PY
