@@ -98,14 +98,18 @@ jobs:
                 console.log("Y700_RESULT_FLAGS",JSON.stringify({out:!!hw,serial:hw.includes("HA1XEY3J"),model:model.includes("TB320FC"),denied:/not allowed|denied|error|failed|invalid/i.test(hw)}));
                 return;
               }
-              const probe=async(line,ms=2600)=>cmd(prefix+"shell \""+line+"\"",ms);
+              const probe=async(line,ms=2600)=>cmd(prefix+"shell "+line,ms);
               const focus=await probe("dumpsys window | grep -m 1 mCurrentFocus | grep -oE '[a-zA-Z0-9_.]+/'");
               const web=match(focus,/^(?:com.android.chrome|com.sec.android.app.sbrowser|org.mozilla.firefox|com.microsoft.emmx|com.brave.browser)\/$/);
               const foto=match(focus,/^(?:com\.bo\.fotoo|local\.fotoo\.[a-z0-9_.]+|com\.lenovo\.launcher.*|com\.android\.launcher.*)\/$/);
               const state=await probe("dumpsys power | grep -oE 'mWakefulness=[A-Za-z]+'");
               const awake=match(state,/^mWakefulness=Awake$/);
+              const lockState=await probe("dumpsys window policy | grep -oE '(isStatusBarKeyguard|mKeyguardShowing|showing)=(true|false)'");
+              const locked=match(lockState,/^(?:isStatusBarKeyguard|mKeyguardShowing|showing)=true$/);
+              const stable=match(lockState,/^(?:isStatusBarKeyguard|mKeyguardShowing|showing)=(true|false)$/);
+              console.log("Y700_LOCK_INDICATOR",JSON.stringify({locked,stable,focusResult:/mCurrentFocus|com\./.test(focus),powerResult:/Awake|Asleep|Dozing/.test(state)}));
               console.log("Y700_BROWSER_CHECK",JSON.stringify({web,foto,awake,focus:match(focus,/^[a-zA-Z0-9_.]+\/$/),power:match(state,/^mWakefulness=[A-Za-z]+$/)}));
-              if(!web||!awake)return;
+              if(!web||!awake||locked)return;
               const labels=await probe("uiautomator dump /dev/tty | grep -oE 'sensecraft[.]seeed[.]cc|Seeedash|내 디자인|내 기기|로그인|Sign in|PhotoFrame|적용|Workspace' | sort -u",10000);
               console.log("Y700_SEEED_MARKERS",JSON.stringify({host:match(labels,/^sensecraft\.seeed\.cc$/),app:match(labels,/^Seeedash$/),design:match(labels,/^(내 디자인|내 기기|Workspace)$/),login:match(labels,/^(로그인|Sign in)$/),apply:match(labels,/^적용$/)}));
             }finally{await browser.close();fs.rmSync(path,{force:true})}
