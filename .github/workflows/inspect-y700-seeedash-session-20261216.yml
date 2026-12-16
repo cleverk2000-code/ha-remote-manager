@@ -33,6 +33,11 @@ jobs:
               with opener.open(req,timeout=220) as response:
                   result=json.load(response)
               return result.get("service_response",result)
+          try:
+              d=call("status",{})
+              print("ATLAS_STATUS",json.dumps({k:v for k,v in d.items() if k in ("connected","success","available","online","paired") and isinstance(v,bool)}),flush=True)
+          except Exception as e:
+              print("ATLAS_STATUS_UNAVAILABLE",type(e).__name__,flush=True)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
           assert json.loads(w.recv())["type"]=="auth_required"
           w.send(json.dumps({"type":"auth","access_token":token}))
@@ -89,7 +94,11 @@ jobs:
               let ready=findReady(await cmd("devices -l",8000));
               if(!ready){
                 const mdns=await cmd("mdns services",4200);
-                const entry=mdns.split("\n").find(l=>l.includes("adb-HA1XEY3J")&&l.includes("_adb-tls-connect"));
+                const daemon=await cmd("mdns check",4200);
+                console.log("ATLAS_MDNS_CHECK",/mdns daemon version|openscreen|mdns discovery daemon/i.test(daemon));
+                const services=mdns.split("\n").filter(l=>/_adb-tls-connect/i.test(l));
+                console.log("ATLAS_MDNS_ADVERTISED_COUNT",services.length);
+                const entry=services.find(l=>/HA1XEY3J/i.test(l))||services.find(l=>/\b192\.168\.0\.34:\d{1,5}\b/.test(l));
                 const addr=entry?.match(/\b192\.168\.\d{1,3}\.\d{1,3}:\d{1,5}\b/)?.[0];
                 console.log("Y700_MDNS_ANNOUNCED",!!addr);
                 if(addr){
