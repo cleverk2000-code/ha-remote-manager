@@ -1,0 +1,166 @@
+name: Check whether Y700 screenshot transport works without exporting screen contents
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-y700-screenshot-transport-20261217.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright@1.57.0 && (test -x /usr/bin/google-chrome || npx playwright install chromium)
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=30) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          try:
+              d=call("status",{})
+              print("Y700_STATUS_MATCH",d.get("hardware_serial")=="HA1XEY3J" and d.get("model")=="TB320FC",flush=True)
+          except Exception as e:
+              print("ATLAS_STATUS_UNAVAILABLE",type(e).__name__,flush=True)
+          assert d.get("hardware_serial")=="HA1XEY3J" and d.get("model")=="TB320FC"
+          serial=d["serial"]
+          assert re.fullmatch(r"(?:192\.168\.0\.34:[0-9]{1,5}|adb-HA1XEY3J[\w.-]+|HA1XEY3J)",serial)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1
+              w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=30)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":serial},f)
+          os.chmod("/tmp/y700-youtube-ingress.json",0o600)
+          pframe=ws("supervisor/api",endpoint="/addons/local_photoframe/info",method="get",timeout=30)
+          pframe=pframe.get("data",pframe)
+          ep=pframe["ingress_entry"].rstrip("/")+"/"
+          assert pframe["state"]=="started" and re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+          try:psess=ws("hassio/ingress/session",slug="local_photoframe")["session"]
+          except RuntimeError:
+              ps=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              psess=ps.get("data",ps)["session"]
+          def metadata(suffix,body=None,token=None):
+              heads={"Cookie":"ingress_session="+psess}
+              if token is not None:heads.update({"Content-Type":"application/json","X-PhotoFrame-Request":token})
+              req=urllib.request.Request("https://"+u.netloc+ep+"api/"+suffix,data=None if body is None else json.dumps(body).encode(),headers=heads,method="GET" if body is None else "POST")
+              with opener.open(req,timeout=35) as stream:return json.load(stream)
+          safe=metadata("state")
+          sd=safe.get("seeed",{})
+          active=metadata("seeed-playlist-check",{"refresh":False},safe["session"])
+          from datetime import datetime
+          pid=str(sd.get("page_id",""))
+          current=bool(re.fullmatch(r"[A-Za-z0-9_-]{4,64}",pid) and str(sd.get("device_id"))=="20246434"
+                       and sd.get("enabled") and not sd.get("busy") and active.get("own_latest")
+                       and active.get("own_asset_matches") and active.get("own_e6")
+                       and datetime.fromisoformat(sd["last_sent"])>=datetime.fromisoformat("2026-12-17T06:27:32+09:00"))
+          print("Y700_EXPECTED_PAGE",json.dumps({"ready":current,"already_active":bool(active.get("active_latest")), "same_device":active.get("device_matches") is True}),flush=True)
+          assert current and active.get("device_matches") is True
+          with open("/tmp/y700-youtube-ingress.json","r+") as f:
+              conf=json.load(f)
+              conf["expectedPage"]=pid
+              f.seek(0)
+              json.dump(conf,f)
+              f.truncate()
+          routes=[]
+          try:
+              with opener.open("https://sensecraft.seeed.cc/hmi/assets/index-DZjty7kJ.js",timeout=12) as stream:
+                  src=stream.read(12000000).decode()
+              for it in re.finditer(r'["\x60\x27]((?:/hmi)?/?workspace/(?:pages?|designs?)(?:/[:$\{\}\w-]+){0,3})["\x60\x27]',src):
+                  val=it.group(1)
+                  if val not in routes:routes.append(val)
+          except Exception:pass
+          print("Y700_PUBLIC_ROUTE_PATTERNS",json.dumps(routes[:16]),flush=True)
+          w.close()
+          PY
+          cat > /tmp/y700-camera-diag.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"),assert=require("node:assert/strict");
+          (async()=>{
+            const path="/tmp/y700-youtube-ingress.json",conf=JSON.parse(fs.readFileSync(path));
+
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
+            try{
+              const context=await browser.newContext({viewport:{width:1400,height:900}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="", raw="";const decoder=new TextDecoder();
+              page.on("websocket",s=>s.on("framereceived",f=>{
+                const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                raw=(raw+p.toString("utf8")).slice(-4500000); if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-4500000);
+              }));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2500){
+                data="";raw="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return (data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+              }
+              const prefix="adb -s "+conf.serial+" ";
+              const hw=await cmd(prefix+"shell getprop ro.serialno");
+              const model=await cmd(prefix+"shell getprop ro.product.model");
+              const match=(s,r)=>s.split("\n").some(l=>r.test(l.trim()));
+              const verified=match(hw,/^HA1XEY3J$/)&&match(model,/^(?:Lenovo )?TB320FC$/i);
+              console.log("Y700_VERIFIED",verified);
+              if(!verified){
+                console.log("Y700_RESULT_FLAGS",JSON.stringify({out:!!hw,serial:hw.includes("HA1XEY3J"),model:model.includes("TB320FC"),denied:/not allowed|denied|error|failed|invalid/i.test(hw)}));
+                return;
+              }
+              const probe=async(line,ms=2600)=>cmd(prefix+"shell "+line,ms);
+              const capturePower=()=>probe("dumpsys power | grep -oE 'mWakefulness=[A-Za-z]+'",1800);
+              const isAwake=p=>match(p,/^mWakefulness=Awake$/);
+              let state=await capturePower();
+              if(!isAwake(state)){
+                await probe("input keyevent KEYCODE_WAKEUP",1300);
+                state=await capturePower();
+              }
+              const readLock=()=>probe("dumpsys window policy | grep -oE '(isStatusBarKeyguard|mKeyguardShowing|showing)=(true|false)'",2100);
+              const isLocked=s=>match(s,/^(?:isStatusBarKeyguard|mKeyguardShowing|showing)=true$/);
+              const isKnown=s=>match(s,/^(?:isStatusBarKeyguard|mKeyguardShowing|showing)=(true|false)$/);
+              const before=await readLock();
+              if(!isAwake(state)||!isKnown(before))return;
+              if(isLocked(before))await probe("wm dismiss-keyguard",1700);
+              const after=await readLock();
+              if(!isKnown(after)||isLocked(after))return;
+              const focus=await probe("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | grep -oE '[a-zA-Z0-9._]+/' | sort -u",2700);
+              const browser=match(focus,/^(com[.]android[.]chrome|com[.]sec[.]android[.]app[.]sbrowser|cc[.]seeed[.]seeedash)\/$/);
+              console.log("Y700_SCREEN_META_SAFE",JSON.stringify({verifiedApp:browser}));
+              if(!browser)return;
+              const out=await cmd(prefix+"exec-out screencap -p | wc -c",9000);
+              const n=out.split("\\n").map(s=>s.trim()).filter(s=>/^\\d{1,8}$/.test(s)).map(Number).filter(n=>n>64&&n<90000000);
+              console.log("Y700_SCREEN_META_BYTES",JSON.stringify({available:n.length>0,bytes:n[0]??null}));
+            }finally{await browser.close();fs.rmSync(path,{force:true})}
+          })().catch(e=>{console.error("Y700_CHECK_FAILED",e.name);process.exitCode=1});
+          JS
+          node /tmp/y700-camera-diag.cjs
