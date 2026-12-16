@@ -64,6 +64,45 @@ jobs:
               session=r.get("data",r)["session"]
           with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":serial},f)
           os.chmod("/tmp/y700-youtube-ingress.json",0o600)
+          pframe=ws("supervisor/api",endpoint="/addons/local_photoframe/info",method="get",timeout=30)
+          pframe=pframe.get("data",pframe)
+          ep=pframe["ingress_entry"].rstrip("/")+"/"
+          assert pframe["state"]=="started" and re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+          try:psess=ws("hassio/ingress/session",slug="local_photoframe")["session"]
+          except RuntimeError:
+              ps=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              psess=ps.get("data",ps)["session"]
+          def metadata(suffix,body=None,token=None):
+              heads={"Cookie":"ingress_session="+psess}
+              if token is not None:heads.update({"Content-Type":"application/json","X-PhotoFrame-Request":token})
+              req=urllib.request.Request("https://"+u.netloc+ep+"api/"+suffix,data=None if body is None else json.dumps(body).encode(),headers=heads,method="GET" if body is None else "POST")
+              with opener.open(req,timeout=35) as stream:return json.load(stream)
+          safe=metadata("state")
+          sd=safe.get("seeed",{})
+          active=metadata("seeed-playlist-check",{"refresh":False},safe["session"])
+          from datetime import datetime
+          pid=str(sd.get("page_id",""))
+          current=bool(re.fullmatch(r"[A-Za-z0-9_-]{4,64}",pid) and str(sd.get("device_id"))=="20246434"
+                       and sd.get("enabled") and not sd.get("busy") and active.get("own_latest")
+                       and active.get("own_asset_matches") and active.get("own_e6")
+                       and datetime.fromisoformat(sd["last_sent"])>=datetime.fromisoformat("2026-12-17T06:27:32+09:00"))
+          print("Y700_EXPECTED_PAGE",json.dumps({"ready":current,"already_active":bool(active.get("active_latest")), "same_device":active.get("device_matches") is True}),flush=True)
+          assert current and active.get("device_matches") is True
+          with open("/tmp/y700-youtube-ingress.json","r+") as f:
+              conf=json.load(f)
+              conf["expectedPage"]=pid
+              f.seek(0)
+              json.dump(conf,f)
+              f.truncate()
+          routes=[]
+          try:
+              with opener.open("https://sensecraft.seeed.cc/hmi/assets/index-DZjty7kJ.js",timeout=12) as stream:
+                  src=stream.read(12000000).decode()
+              for it in re.finditer(r'["\x60\x27]((?:/hmi)?/?workspace/(?:pages?|designs?)(?:/[:$\{\}\w-]+){0,3})["\x60\x27]',src):
+                  val=it.group(1)
+                  if val not in routes:routes.append(val)
+          except Exception:pass
+          print("Y700_PUBLIC_ROUTE_PATTERNS",json.dumps(routes[:16]),flush=True)
           w.close()
           PY
           cat > /tmp/y700-camera-diag.cjs <<'JS'
@@ -119,11 +158,18 @@ jobs:
               const browserPkgs=["com.android.chrome/","com.sec.android.app.sbrowser/","org.mozilla.firefox/","com.microsoft.emmx/","com.brave.browser/","com.android.browser/","com.chrome.beta/","com.kiwibrowser.browser/","com.opera.browser/","com.mi.globalbrowser/","com.vivaldi.browser/"];
               const n=browserPkgs.findIndex(k=>match(focus,new RegExp("^"+k.replaceAll(".","\\.")+"$")));
               console.log("Y700_BROWSER_CHECK",JSON.stringify({web:n>=0,knownChooser:match(focus,/^android\/$/),awake:true,focus:match(focus,/^[a-zA-Z0-9_.]+\/$/), browserIndex:n}));
-              const allow="sensecraft[.]seeed[.]cc|Seeedash|내 디자인|내 기기|내 페이지|My Designs|My Devices|My Pages|로그인|Sign In|Sign in|Log in|PhotoFrame [0-9a-f]{12}|PhotoFrame|적용|Apply|Workspace|Device Management|디자인|전자액자|E1002|20246434|Confirm";
-              const labels=await probe("uiautomator dump /dev/tty | grep -oE '"+allow+"' | sort -u",12500);
-              const has=(re)=>match(labels,re);
-              // Never export identifiers of server pages, URLs, or content.
-              console.log("Y700_SEEED_MARKERS",JSON.stringify({host:has(/^sensecraft\.seeed\.cc$/),chrome:n>=0,app:has(/^Seeedash$/),design:has(/^(내 디자인|내 페이지|Workspace|My Designs|My Pages)$/),devices:has(/^(내 기기|My Devices|Device Management)$/),login:has(/^(로그인|Sign In|Sign in|Log in)$/),apply:has(/^(적용|Apply)$/),frameTag:has(/^PhotoFrame [0-9a-f]{12}$/),frame:has(/^PhotoFrame$/),targetLabel:has(/^전자액자$/),targetId:has(/^20246434$/),targetModel:has(/^E1002$/),empty:!has(new RegExp("^("+allow+")$"))}));
+              const allow="sensecraft[.]seeed[.]cc|Seeedash|내 디자인|내 기기|내 페이지|My Designs|My Devices|My Pages|로그인|Sign In|Sign in|Log in|PhotoFrame [0-9a-f]{12}|PhotoFrame|적용|Apply|Workspace|Device Management|디자인|전자액자|E1002|20246434|Confirm|Device Settings|기기 설정|페이지|My Photos|내 사진";
+              console.log("Y700_UI_READY",JSON.stringify({authenticatedTargetPageKnown:typeof conf.expectedPage==="string"&&/^[A-Za-z0-9_-]{4,64}$/.test(conf.expectedPage)}));
+              if(n<0)return;
+              const p="/data/local/tmp/photoframe-seeeddash-ui.xml";
+              const labels=await probe("uiautomator dump "+p+" | grep -oE 'UI hierchary dumped|could not get idle state|null root node|ERROR|Error'",11000);
+              const flags={dumped:match(labels,/^UI hierchary dumped$/i),error:match(labels,/^(could not get idle state|null root node|ERROR|Error)$/i)};
+              console.log("Y700_DUMP_STATE",JSON.stringify(flags));
+              try{
+                const raw=await probe("cat "+p+" | grep -oE '"+allow+"|UNAVAILABLE_MATCH' | sort -u",2800);
+                const has=(re)=>match(raw,re);
+                console.log("Y700_SEEED_MARKERS",JSON.stringify({host:has(/^sensecraft\.seeed\.cc$/),app:has(/^Seeedash$/),design:has(/^(내 디자인|내 페이지|Workspace|My Designs|My Pages)$/),devices:has(/^(내 기기|My Devices|Device Management)$/),login:has(/^(로그인|Sign In|Sign in|Log in)$/),apply:has(/^(적용|Apply)$/),frameTag:has(/^PhotoFrame [0-9a-f]{12}$/),frame:has(/^PhotoFrame$/),targetLabel:has(/^전자액자$/),targetId:has(/^20246434$/),targetModel:has(/^E1002$/),targetSettings:has(/^(기기 설정|Device Settings)$/),photos:has(/^(내 사진|My Photos)$/),empty:!has(new RegExp("^("+allow+")$"))}));
+              }finally{await probe("rm -f "+p,700)}
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("Y700_CHECK_FAILED",e.name);process.exitCode=1});
           JS
