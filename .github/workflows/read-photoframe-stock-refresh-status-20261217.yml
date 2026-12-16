@@ -1,0 +1,85 @@
+name: Check stock screen automatic delivery readback
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-photoframe-stock-refresh-status-20261217.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json, os, re, sys, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              try:
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started"
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      sess=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:
+                      sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                  op=urllib.request.build_opener(NoRedirect())
+                  req=urllib.request.Request(origin+ep+"api/state",headers={"Cookie":"ingress_session="+sess})
+                  with op.open(req,timeout=20) as response:
+                      d=json.load(response)
+                  se=d.get("seeed",{})
+                  fw=d.get("frame_weather",d.get("weather_status",{}))
+                  print("FRAME_SAFE",json.dumps({"version":info.get("version"),"mode":d.get("published_mode"),"published_at":d.get("published_at"),"last_sent":se.get("last_sent"),"key_set":bool(se.get("key_set")),"enabled":bool(se.get("enabled")),"art_count":len(d.get("artwork",[])),"weather":{k:v for k,v in fw.items() if k in ("date","label","am","pm","high","low") and (isinstance(v,bool) or (isinstance(v,str) and (re.fullmatch(r"[0-9-]+",v) or v in ("오늘 날씨","※내일날씨"))))}},ensure_ascii=False),flush=True)
+                  for endpoint,body in (("seeed-diagnose",{}),("seeed-playlist-check",{"refresh":False})):
+                      req=urllib.request.Request(origin+ep+"api/"+endpoint,data=json.dumps(body).encode(),headers={"Cookie":"ingress_session="+sess,"Content-Type":"application/json","X-PhotoFrame-Request":d["session"]},method="POST")
+                      try:
+                          with op.open(req,timeout=40) as res: j=json.load(res)
+                          if endpoint=="seeed-playlist-check":
+                              from collections import Counter
+                              def red(v,key=""):
+                                  if isinstance(v,bool) or v is None: return v
+                                  if isinstance(v,int) and (key in ("dither","http","code","count","pages","refresh_interval","online_status") or key.endswith("_count")): return v
+                                  if isinstance(v,str) and (v in ("800x480","match","mismatch","matched","missing","true","false","skipped","confirmed","blocked","online","offline","sleeping") or key in ("last_seen","last_online_time") and re.fullmatch(r"[0-9TZ.+: -]{1,35}",v)): return v
+                                  if isinstance(v,dict): return {name:red(value,name) for name,value in v.items() if not re.search(r"key|url|secret|token|name|mac|address",name,re.I)}
+                                  if isinstance(v,list): return [red(value,key) for value in v[:12]]
+                                  return None
+                              print("PLAYLIST_SAFE",json.dumps(red(j),ensure_ascii=False),flush=True)
+                          else:
+                              print("DEVICE_SAFE",json.dumps({k:v for k,v in j.items() if k in ("device_match","online_status","online","is_online","last_seen","last_online_time","refresh_interval","last_sync_time","last_refresh_time")},ensure_ascii=False),flush=True)
+                      except urllib.error.HTTPError as e:
+                          print("SAFE_QUERY_UNAVAILABLE",endpoint,e.code,flush=True)
+              finally:
+                  sock.close()
+          main()
+          PY
