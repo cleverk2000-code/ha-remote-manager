@@ -1,3 +1,4 @@
+# Scheduled read-only device status check, 2026-12-17 KST.
 name: Check stock screen automatic delivery readback
 on:
   push:
