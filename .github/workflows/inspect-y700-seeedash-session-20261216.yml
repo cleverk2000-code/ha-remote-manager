@@ -99,19 +99,31 @@ jobs:
                 return;
               }
               const probe=async(line,ms=2600)=>cmd(prefix+"shell "+line,ms);
-              const focus=await probe("dumpsys window | grep -m 1 mCurrentFocus | grep -oE '[a-zA-Z0-9_.]+/'");
-              const web=match(focus,/^(?:com.android.chrome|com.sec.android.app.sbrowser|org.mozilla.firefox|com.microsoft.emmx|com.brave.browser)\/$/);
-              const foto=match(focus,/^(?:com\.bo\.fotoo|local\.fotoo\.[a-z0-9_.]+|com\.lenovo\.launcher.*|com\.android\.launcher.*)\/$/);
-              const state=await probe("dumpsys power | grep -oE 'mWakefulness=[A-Za-z]+'");
-              const awake=match(state,/^mWakefulness=Awake$/);
-              const lockState=await probe("dumpsys window policy | grep -oE '(isStatusBarKeyguard|mKeyguardShowing|showing)=(true|false)'");
+              const capturePower=()=>probe("dumpsys power | grep -oE 'mWakefulness=[A-Za-z]+'",1800);
+              const isAwake=p=>match(p,/^mWakefulness=Awake$/);
+              let state=await capturePower();
+              if(!isAwake(state)){
+                await probe("input keyevent KEYCODE_WAKEUP",1300);
+                state=await capturePower();
+              }
+              const lockState=await probe("dumpsys window policy | grep -oE '(isStatusBarKeyguard|mKeyguardShowing|showing)=(true|false)'",2400);
               const locked=match(lockState,/^(?:isStatusBarKeyguard|mKeyguardShowing|showing)=true$/);
               const stable=match(lockState,/^(?:isStatusBarKeyguard|mKeyguardShowing|showing)=(true|false)$/);
-              console.log("Y700_LOCK_INDICATOR",JSON.stringify({locked,stable,focusResult:/mCurrentFocus|com\./.test(focus),powerResult:/Awake|Asleep|Dozing/.test(state)}));
-              console.log("Y700_BROWSER_CHECK",JSON.stringify({web,foto,awake,focus:match(focus,/^[a-zA-Z0-9_.]+\/$/),power:match(state,/^mWakefulness=[A-Za-z]+$/)}));
-              if(!web||!awake||locked)return;
-              const labels=await probe("uiautomator dump /dev/tty | grep -oE 'sensecraft[.]seeed[.]cc|Seeedash|내 디자인|내 기기|로그인|Sign in|PhotoFrame|적용|Workspace' | sort -u",10000);
-              console.log("Y700_SEEED_MARKERS",JSON.stringify({host:match(labels,/^sensecraft\.seeed\.cc$/),app:match(labels,/^Seeedash$/),design:match(labels,/^(내 디자인|내 기기|Workspace)$/),login:match(labels,/^(로그인|Sign in)$/),apply:match(labels,/^적용$/)}));
+              console.log("Y700_LOCK_INDICATOR",JSON.stringify({locked,stable,awake:isAwake(state)}));
+              if(!isAwake(state)||locked||!stable)return;
+              const launch=await probe("am start -a android.intent.action.VIEW -d https://sensecraft.seeed.cc/hmi/ -c android.intent.category.BROWSABLE",3200);
+              const browserStart=!/unable to resolve|exception|failed|error/i.test(launch)&&/Starting: Intent/.test(launch);
+              console.log("Y700_BROWSER_START",JSON.stringify({ok:browserStart}));
+              if(!browserStart)return;
+              const focus=await probe("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | grep -oE '[a-zA-Z0-9._]+/' | sort -u",2000);
+              const browserPkgs=["com.android.chrome/","com.sec.android.app.sbrowser/","org.mozilla.firefox/","com.microsoft.emmx/","com.brave.browser/","com.android.browser/","com.chrome.beta/","com.kiwibrowser.browser/","com.opera.browser/","com.mi.globalbrowser/","com.vivaldi.browser/"];
+              const n=browserPkgs.findIndex(k=>match(focus,new RegExp("^"+k.replaceAll(".","\\.")+"$")));
+              console.log("Y700_BROWSER_CHECK",JSON.stringify({web:n>=0,knownChooser:match(focus,/^android\/$/),awake:true,focus:match(focus,/^[a-zA-Z0-9_.]+\/$/), browserIndex:n}));
+              const allow="sensecraft[.]seeed[.]cc|Seeedash|내 디자인|내 기기|내 페이지|My Designs|My Devices|My Pages|로그인|Sign In|Sign in|Log in|PhotoFrame [0-9a-f]{12}|PhotoFrame|적용|Apply|Workspace|Device Management|디자인|전자액자|E1002|20246434|Confirm";
+              const labels=await probe("uiautomator dump /dev/tty | grep -oE '"+allow+"' | sort -u",12500);
+              const has=(re)=>match(labels,re);
+              // Never export identifiers of server pages, URLs, or content.
+              console.log("Y700_SEEED_MARKERS",JSON.stringify({host:has(/^sensecraft\.seeed\.cc$/),chrome:n>=0,app:has(/^Seeedash$/),design:has(/^(내 디자인|내 페이지|Workspace|My Designs|My Pages)$/),devices:has(/^(내 기기|My Devices|Device Management)$/),login:has(/^(로그인|Sign In|Sign in|Log in)$/),apply:has(/^(적용|Apply)$/),frameTag:has(/^PhotoFrame [0-9a-f]{12}$/),frame:has(/^PhotoFrame$/),targetLabel:has(/^전자액자$/),targetId:has(/^20246434$/),targetModel:has(/^E1002$/),empty:!has(new RegExp("^("+allow+")$"))}));
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("Y700_CHECK_FAILED",e.name);process.exitCode=1});
           JS
