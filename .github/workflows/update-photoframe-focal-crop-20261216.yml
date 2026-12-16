@@ -30,7 +30,7 @@ jobs:
                       assert hashlib.sha1(("blob "+str(len(data))).encode()+b"\0"+data).hexdigest()==EXPECTED_FILES[path]
                       if path.endswith(".py"):
                           compile(data,path,"exec")
-                      else:
+                      elif path == "config.yaml":
                           cfg=yaml.safe_load(data)
                           assert cfg["slug"]=="photoframe" and cfg["version"]=="0.1.1" and cfg["ingress"] is True and cfg["ports"]=={"8100/tcp":None}
                       member=tarfile.TarInfo(path)
