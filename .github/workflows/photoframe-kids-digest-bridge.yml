@@ -94,7 +94,12 @@ jobs:
                       png=app("api/preview.png",raw=True)
                       assert png[:8]==b"\x89PNG\r\n\x1a\n" and struct.unpack(">II",png[16:24])==(800,480)
                       return hashlib.sha256(png).hexdigest()
-                  if action=="export":
+                  if action=="policy":
+                      assert not data
+                      value=app("api/kids-digest")
+                      safe={k:v for k,v in value.items() if k in ("ready","has_updates","pending_count","last_sync_at","status") and (type(v) in (bool,int) or isinstance(v,str) and (v in ("ready","not_configured","unavailable","empty","no_changes","pending","disabled") or re.fullmatch(r"20[0-9TZ:.+-]{8,36}",v)))}
+                      print("KIDS_POLICY_SAFE",json.dumps(safe),flush=True)
+                  elif action=="export":
                       assert set(data)=={"public_key_pem","challenge"} and key(data["public_key_pem"]) and re.fullmatch(r"[a-f0-9]{32}",data["challenge"])
                       envelope_public=app("api/kids-digest/export",data)
                       envelope(envelope_public)
