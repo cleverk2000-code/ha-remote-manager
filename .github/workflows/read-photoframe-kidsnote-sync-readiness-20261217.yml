@@ -1,0 +1,85 @@
+name: Read PhotoFrame Kidsnote schedule readiness without syncing
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-photoframe-kidsnote-sync-readiness-20261217.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json, os, re, sys, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              try:
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started"
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      sess=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:
+                      sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                  op=urllib.request.build_opener(NoRedirect())
+                  req=urllib.request.Request(origin+ep+"api/state",headers={"Cookie":"ingress_session="+sess})
+                  with op.open(req,timeout=20) as response:
+                      d=json.load(response)
+                  from datetime import datetime,timedelta
+                  from zoneinfo import ZoneInfo
+                  cfg=d.get("settings",{})
+                  sync=d.get("sync",{})
+                  kst=ZoneInfo("Asia/Seoul")
+                  day=datetime.now(kst).date()
+                  safe={}
+                  for k,e in (("button","button.kr_kidsnote_kit_sync_now"),("status","sensor.kr_kidsnote_kit_backup_status")):
+                      req=urllib.request.Request(origin+"/api/states/"+e,headers={"Authorization":"Bearer "+token})
+                      try:
+                          with op.open(req,timeout=15) as response: q=json.load(response)
+                          at=q.get("attributes",{}).get("last_success_at")
+                          stamp=None
+                          if k=="status" and isinstance(at,str):
+                              try: stamp=datetime.fromisoformat(at.replace("Z","+00:00")).astimezone(kst).isoformat()
+                              except ValueError: pass
+                          safe[k]={"present":True,"available":q.get("state") not in ("unknown","unavailable"),"saved_success":stamp}
+                      except urllib.error.HTTPError as ex:
+                          safe[k]={"present":False,"code":ex.code}
+                  tm=cfg.get("sync_time","")
+                  print("SYNC_READINESS",json.dumps({"on":cfg.get("sync_enabled") is True,"time":tm if re.fullmatch(r"[0-9]{2}:[0-9]{2}",tm) else None,"window":cfg.get("sync_window"),"button_matches":cfg.get("sync_button")=="button.kr_kidsnote_kit_sync_now","status_matches":cfg.get("sync_sensor")=="sensor.kr_kidsnote_kit_backup_status","providers":safe}),flush=True)
+              finally:
+                  sock.close()
+          main()
+          PY
