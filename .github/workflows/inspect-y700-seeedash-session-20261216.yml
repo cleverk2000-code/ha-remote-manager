@@ -107,6 +107,12 @@ jobs:
                   console.log("Y700_RECONNECT_ACCEPTED",/connected to|already connected/.test(rep));
                   const active=await cmd("devices -l",7000);
                   ready=findReady(active)||active.split("\n").map(l=>l.trim().split(/\s+/)).find(([endpoint,status])=>endpoint===addr&&status==="device")?.[0];
+                  if(!ready){
+                    conf.serial=addr;
+                    const policy=await cmd("shell getprop ro.serialno",6500);
+                    if(policy.includes("HA1XEY3J")) ready=addr;
+                    else conf.serial="";
+                  }
                 }
               }
               console.log("Y700_ADB_READY",!!ready);
