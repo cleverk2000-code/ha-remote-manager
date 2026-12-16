@@ -67,7 +67,7 @@ jobs:
                                                  origin=origin, subprotocols=["tty"])
               print("TERMINAL_CONNECTED", flush=True)
               try:
-                  term.send_binary(json.dumps({"AuthToken":auth, "columns":180, "rows":24}).encode())
+                  term.send_binary(json.dumps({"AuthToken":auth, "columns":1180, "rows":24}).encode())
                   def send(line):
                       assert len(line) <= 900 and "\r" not in line and "\n" not in line
                       term.send_binary(b"0" + line.encode("ascii") + b"\r")
@@ -108,9 +108,21 @@ jobs:
                     ("search",base+"/search?q=garden&query%5Bterm%5D%5Bis_public_domain%5D=true&limit=12&fields="+fields),
                     ("original_batch",base+"?ids=20684%2C27992%2C28560&fields="+(fields+",description,short_description,subject_titles").replace(",","%2C")),
                     ("iiif", "https://www.artic.edu/iiif/2/2d484387-2509-5e8e-2c43-22f9981972eb/full/843,/0/default.jpg")]
+                  probes = [probes[5], probes[4], probes[3]]
                   for name,url in probes:
+                      try:
+                          test=urllib.request.Request(url,headers={'User-Agent':'PhotoFrame-HA/1.0'})
+                          with op.open(test,timeout=10) as source:
+                              print("AIC_PROBE_RUNNER",name,source.status,len(source.read(1800001)),flush=True)
+                      except urllib.error.HTTPError as exc:
+                          print("AIC_PROBE_RUNNER",name,exc.code,flush=True)
+                      except Exception as exc:
+                          print("AIC_PROBE_RUNNER",name,type(exc).__name__,flush=True)
                       cmd="curl -q -sS --connect-timeout 5 --max-time 10 --max-filesize 1800000 -A PhotoFrame-HA/1.0 -o /dev/null -w '%{http_code} %{size_download} %{content_type}' "+shlex.quote(url)+"; printf ' return:%s' $?"
-                      result=local(cmd)
+                      try:result=local(cmd)
+                      except RuntimeError:
+                          print("AIC_PROBE",name,"read_error",flush=True)
+                          continue
                       match=re.fullmatch(r"(\d{3}) (\d+) (.*?) return:(\d+)",result)
                       assert match,"Invalid response structure"
                       code,n,mime,err=match.groups()
