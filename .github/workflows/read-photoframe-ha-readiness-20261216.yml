@@ -1,0 +1,47 @@
+name: Read PhotoFrame HA readiness
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-photoframe-ha-readiness-20261216.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,websocket,re
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ['HA_URL'].strip()); token=os.environ['HA_TOKEN'].strip()
+          assert token and u.scheme=='https' and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ('','/')
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**k):return None
+          def get(path):
+           op=urllib.request.build_opener(NoRedirect())
+           with op.open(urllib.request.Request('https://'+u.netloc+path,headers={'Authorization':'Bearer '+token,'Accept':'application/json'}),timeout=15) as resp:return json.load(resp)
+          cfg=get('/api/config')
+          print('CORE_STATUS',json.dumps({k:cfg.get(k) for k in ['version','state','safe_mode']}))
+          for p in ['/api/hassio/supervisor/info','/api/hassio/os/info']:
+           try:
+            v=get(p); d=v.get('data',{})
+            print('HA_PROBE',p,json.dumps({k:d[k] for k in ['version','healthy','supported'] if k in d}))
+           except Exception as e:
+            print('HA_PROBE',p,getattr(e,'code',type(e).__name__))
+          w=websocket.create_connection('wss://'+u.netloc+'/api/websocket',timeout=15,redirect_limit=0)
+          assert json.loads(w.recv())['type']=='auth_required'
+          w.send(json.dumps({'type':'auth','access_token':token}))
+          assert json.loads(w.recv())['type']=='auth_ok'
+          w.send(json.dumps({'id':1,'type':'config/entity_registry/list'}))
+          r=json.loads(w.recv())
+          assert r.get('success'),r.get('error',{}).get('code','unknown')
+          for x in r['result']:
+           eid=x.get('entity_id',''); pl=x.get('platform','')
+           if not (eid.startswith('weather.') or ((eid.startswith(('button.','sensor.','binary_sensor.'))) and ('kidsnote' in eid or 'kidsnote' in pl))):continue
+           print('ENTITY',json.dumps({'entity_id':eid,'platform':pl,'disabled':bool(x.get('disabled_by')),'original_name':x.get('original_name') if eid.startswith('button.') else None},ensure_ascii=False))
+          w.close()
+          PY
