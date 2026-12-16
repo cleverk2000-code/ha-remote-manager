@@ -1,0 +1,87 @@
+name: Read PhotoFrame 0.1.8 counters and mode without writing
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-018-status.yml']
+permissions:
+  contents: read
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0 PyYAML==6.0.3
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import base64, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          import websocket, yaml
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              before = supervisor("/addons/" + slug + "/info")
+              print("INSTALL_CURRENT",before["version"],before["state"],flush=True)
+              op=urllib.request.build_opener(NoRedirect())
+              try:
+                  after=before
+                  if after["state"] == "started":
+                      app_path=after["ingress_entry"].rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",app_path)
+                      try:
+                          app_session=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError:
+                          app_session=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",app_session)
+                      def admin(suffix):
+                          req=urllib.request.Request(origin+app_path+suffix,headers={"Cookie":"ingress_session="+app_session})
+                          with op.open(req,timeout=20) as response:
+                              assert response.status==200
+                              return response.read(500000)
+                      status=json.loads(admin("api/state"))
+                      rows=status.get("artwork",[])
+                      slots=status.get("slot_times",[])
+                      art_state=status.get("art_status",{})
+                      print("ARTWORK_DAY",status.get("art_day"),"SLOTS",len(slots),"SELECTED",len(rows),
+                        "DISTINCT", len(set(str(x.get("id")) for x in rows)),"CHICAGO",sum(str(x.get("source_url","")).startswith("https://www.artic.edu/artworks/") for x in rows),
+                        "CANDIDATES",len(status["candidates"]),"PUBLISHED",status.get("published_mode"),
+                        "CLOUD_TEST",status.get("cloud_test"),"WORKING",status.get("working"),flush=True)
+                      print("AIC_STATUS",{key:art_state.get(key) for key in ("search","batch","archive","live","cloud_requested","cloud_response","cloud_result","cloud_candidates","cloud_accepted","cloud_crops")},flush=True)
+              finally:
+                  sock.close()
+          
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as exc:
+                  print("FAILED",type(exc).__name__,str(exc) if isinstance(exc,(AssertionError,RuntimeError)) else "",flush=True)
+                  sys.exit(1)
+          PY
