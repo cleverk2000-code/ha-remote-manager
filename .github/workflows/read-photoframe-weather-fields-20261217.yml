@@ -1,0 +1,51 @@
+name: Read only the PhotoFrame HA forecast field coverage
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-photoframe-weather-fields-20261217.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error
+          from urllib.parse import urlsplit,urlencode,quote
+          from datetime import datetime,timezone,timedelta
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(p):
+           with op.open(urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"}),timeout=18) as x:return json.load(x)
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          zone=timezone(timedelta(hours=9))
+          today=datetime.now(zone).date()
+          entity="weather.forecast_jib"
+          state=get("/api/states/"+entity)
+          out("WEATHER_PROVIDER",{"available":state.get("state") not in ("unavailable","unknown"),"features":state.get("attributes",{}).get("supported_features")})
+          out("HA_UNITS", {k:state.get("attributes",{}).get(k) for k in ("temperature_unit","wind_speed_unit")})
+          for kind in ("daily","hourly"):
+           try:
+            p=urllib.request.Request(base+"/api/services/weather/get_forecasts?return_response",data=json.dumps({"entity_id":entity,"type":kind}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+            with op.open(p,timeout=18) as res:
+             j=json.load(res)
+            rows=j.get("service_response",j).get(entity,{}).get("forecast",[])
+            times=[(datetime.fromisoformat(z["datetime"].replace("Z","+00:00")).astimezone(zone),z) for z in rows if z.get("datetime")]
+            fields=("temperature","humidity","relative_humidity","wind_speed","apparent_temperature","feels_like","precipitation_probability","precipitation")
+            for when in (today,today+timedelta(days=1)):
+             subset=[z for t,z in times if t.date()==when]
+             stats={k:sum(type(z.get(k)) in (float,int) for z in subset) for k in fields}
+             out("WEATHER_FIELDS",{"type":kind,"day":"today" if when==today else "tomorrow","samples":len(subset),"fields":stats})
+            times=[t for t,z in times]
+            out("WEATHER_COVERAGE",{"type":kind,"count":len(times),"today_am":sum(t.date()==today and t.hour<12 for t in times),"today_pm":sum(t.date()==today and 12<=t.hour<19 for t in times),"today_late":sum(t.date()==today and t.hour>=19 for t in times),"tomorrow":sum(t.date()==today+timedelta(days=1) for t in times)})
+           except urllib.error.HTTPError as e:
+            out("WEATHER_UNAVAILABLE",{"type":kind,"status":e.code})
+          PY
