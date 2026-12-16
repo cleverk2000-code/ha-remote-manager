@@ -74,7 +74,7 @@ jobs:
                           if k=="status" and isinstance(at,str):
                               try: stamp=datetime.fromisoformat(at.replace("Z","+00:00")).astimezone(kst).isoformat()
                               except ValueError: pass
-                          safe[k]={"present":True,"available":q.get("state") not in ("unknown","unavailable"),"saved_success":stamp}
+                          safe[k]={"present":True,"state_class":q.get("state") if q.get("state") in ("unknown","unavailable") else "known","saved_success":stamp}
                       except urllib.error.HTTPError as ex:
                           safe[k]={"present":False,"code":ex.code}
                   tm=cfg.get("sync_time","")
