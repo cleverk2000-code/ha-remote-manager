@@ -1,3 +1,4 @@
+# Repeat readback after final summary, 2026-12-17 06:43 KST.
 # Scheduled read-only device status check, 2026-12-17 KST.
 name: Check stock screen automatic delivery readback
 on:
