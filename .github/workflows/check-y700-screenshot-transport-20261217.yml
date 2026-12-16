@@ -154,9 +154,9 @@ jobs:
               const after=await readLock();
               if(!isKnown(after)||isLocked(after))return;
               const focus=await probe("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | grep -oE '[a-zA-Z0-9._]+/' | sort -u",2700);
-              const browser=match(focus,/^(com[.]android[.]chrome|com[.]sec[.]android[.]app[.]sbrowser|cc[.]seeed[.]seeedash)\/$/);
-              console.log("Y700_SCREEN_META_SAFE",JSON.stringify({verifiedApp:browser}));
-              if(!browser)return;
+              const isAllowedForeground=match(focus,/^(com[.]android[.]chrome|com[.]sec[.]android[.]app[.]sbrowser|cc[.]seeed[.]seeedash)\/$/);
+              console.log("Y700_SCREEN_META_SAFE",JSON.stringify({verifiedApp:isAllowedForeground}));
+              if(!isAllowedForeground)return;
               const out=await cmd(prefix+"exec-out screencap -p | wc -c",9000);
               const n=Array.from(out.matchAll(/^\s*(\d{1,8})\s*$/gm),m=>Number(m[1])).filter(v=>v>64&&v<90000000);
               console.log("Y700_SCREEN_META_BYTES",JSON.stringify({available:n.length>0,bytes:n[0]??null}));
