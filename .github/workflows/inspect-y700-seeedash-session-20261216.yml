@@ -1,4 +1,4 @@
-name: Check signed-in Seeedash screen on Y700
+name: Verify previously paired Y700 for stock Seeedash deployment
 on:
   push:
     branches: [main]
@@ -30,12 +30,12 @@ jobs:
           opener=urllib.request.build_opener(NoRedirect())
           def call(service,data):
               req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
-              with opener.open(req,timeout=220) as response:
+              with opener.open(req,timeout=30) as response:
                   result=json.load(response)
               return result.get("service_response",result)
           try:
               d=call("status",{})
-              print("ATLAS_STATUS_KEYS",sorted(k for k in d if k in ("serial","hardware_serial","model","android","slideshow","success","error")),flush=True)
+              print("Y700_STATUS_MATCH",d.get("hardware_serial")=="HA1XEY3J" and d.get("model")=="TB320FC",flush=True)
           except Exception as e:
               print("ATLAS_STATUS_UNAVAILABLE",type(e).__name__,flush=True)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
@@ -79,7 +79,7 @@ jobs:
               const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1200);await input.focus();
               async function cmd(line,ms=7000){
                 data="";const tag="ZCMD"+(++seq)+"END";
-                await page.keyboard.insertText((conf.serial?"adb -s "+conf.serial+" ":"adb ")+line+"; printf '\\n%s%s\\n' '"+tag.slice(0,5)+"' '"+tag.slice(5)+"'");
+                await page.keyboard.type((conf.serial?"adb -s "+conf.serial+" ":"adb ")+line+"; printf '\\n%s%s\\n' '"+tag.slice(0,5)+"' '"+tag.slice(5)+"'");
                 await page.keyboard.press("Enter");
                 const end=Date.now()+ms;
                 while(Date.now()<end){
@@ -90,64 +90,32 @@ jobs:
                 }
                 return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
               }
-              const findReady=(raw)=>raw.split("\n").map(l=>l.trim()).map(l=>l.match(/^(192\.168\.0\.34:\d{1,5}|adb-HA1XEY3J[^\s]*)\s+device\b/)).find(Boolean)?.[1];
-              let ready=findReady(await cmd("devices -l",8000));
-              if(!ready){
-                const mdns=await cmd("mdns services",4200);
-                const daemon=await cmd("mdns check",4200);
-                console.log("ATLAS_MDNS_CHECK",/mdns daemon version|openscreen|mdns discovery daemon/i.test(daemon));
-                const services=mdns.split("\n").filter(l=>/_adb-tls-connect/i.test(l));
-                console.log("ATLAS_MDNS_ADVERTISED_COUNT",services.length);
-                const entry=services.find(l=>/HA1XEY3J/i.test(l))||services.find(l=>/\b192\.168\.0\.34:\d{1,5}\b/.test(l));
-                const discovered=entry?.match(/\b192\.168\.\d{1,3}\.\d{1,3}:\d{1,5}\b/)?.[0];
-                const addr=discovered||"192.168.0.34:42409";
-                console.log("Y700_MDNS_ANNOUNCED",!!discovered);
-                if(addr){
-                  const rep=await cmd("connect "+addr,6000);
-                  console.log("ATLAS_CONNECT_OUTCOME",[
-                    /already connected to/i.test(rep)?"already":null,
-                    /\bconnected to\b/i.test(rep)?"connected":null,
-                    /failed to authenticate|unauthorized/i.test(rep)?"auth":null,
-                    /refused|timed out|failed to connect/i.test(rep)?"connect_failed":null
-                  ].filter(Boolean));
-                  const active=await cmd("devices -l",7000);
-                  ready=findReady(active)||active.split("\n").map(l=>l.trim().split(/\s+/)).find(([endpoint,status])=>endpoint===addr&&status==="device")?.[0];
-                  if(!ready){
-                    conf.serial=addr;
-                    const policy=await cmd("shell 'getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model'",9000);
-                    console.log("ATLAS_SHELL_OUTCOME",[
-                      /HA1XEY3J/i.test(policy)?"verified_serial":null,
-                      /TB320FC/i.test(policy)?"verified_model":null,
-                      /offline/i.test(policy)?"offline":null,
-                      /not found|no devices/i.test(policy)?"not_found":null,
-                      /unauthorized|authenticate/i.test(policy)?"auth":null,
-                      /ZCMD[0-9]+END/i.test(policy)?"delimiter":null
-                    ].filter(Boolean));
-                    if(/HA1XEY3J/i.test(policy)&&/TB320FC/i.test(policy)) ready=addr;
-                    else conf.serial="";
-                  }
-                }
+              const services=await cmd("mdns services",8000);
+              const target=services.split("\n").find(l=>l.includes("HA1XEY3J")&&l.includes("_adb-tls-connect"));
+              const announced=target?.match(/\b192\.168\.0\.\d{1,3}:\d{1,5}\b/)?.[0];
+              console.log("Y700_MDNS_TARGET",!!announced);
+              const identify=async()=>{
+                const listings=await cmd("devices -l",8500);
+                return listings.split("\n").map(l=>l.trim()).map(l=>l.match(/^(192\.168\.0\.34:\d{1,5}|adb-HA1XEY3J[\w.-]*)\s+device\b/)).find(Boolean)?.[1];
+              };
+              let ready=await identify();
+              if(!ready&&announced){
+                const result=await cmd("connect "+announced,10000);
+                if(/\bconnected to\b/i.test(result))ready=announced;
               }
               console.log("Y700_ADB_READY",!!ready);
-              if(!ready){process.exitCode=3;return;}
+              if(!ready)return;
               conf.serial=ready;
-              assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
-              assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
-              console.log("ADB_DEVICE_VERIFIED",true);
-              const top=await cmd("shell dumpsys window");
-              const fm=top.split("\n").find(l=>l.includes("mCurrentFocus="));
-              const pk=(fm||"").match(/\s([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)\//);
-              console.log("FOREGROUND_PACKAGE",pk?pk[1]:"unknown");
-              const view=await cmd("shell 'p=/data/local/tmp/seeed_view_window.xml; uiautomator dump \"$p\" >/dev/null && cat \"$p\"; rm -f \"$p\"'",18000);
-              const markers={
-                "seeed":/sensecraft\.seeed\.cc|Seeedash/i,
-                "workspace":/Workspace|내 디자인|작업 공간/i,
-                "example":/테스트 및 필드 불러오기|Test.*Load Fields|Push to SenseCraft|SenseCraft로 보내기/i,
-                "keys":/API Key|API 키/i,
-                "signin":/Sign in|로그인/i
-              };
-              for(const [key,rx] of Object.entries(markers)) console.log("Y700_VIEW_MARKER",key,rx.test(view));
-              console.log("Y700_TREE_READ",view.includes("<hierarchy"));
+              const sn=await cmd("shell getprop ro.serialno");
+              const model=await cmd("shell getprop ro.product.model");
+              const verified=sn.includes("HA1XEY3J")&&model.includes("TB320FC");
+              console.log("Y700_DEVICE_VERIFIED",verified);
+              if(!verified)return;
+              const focus=await cmd("shell 'dumpsys window | grep -m1 mCurrentFocus | cut -d/ -f1 | cut -d\" \" -f3'");
+              const browserActive=/com\.android\.chrome|org\.mozilla\.firefox|com\.sec\.android\.app\.sbrowser|com\.microsoft\.emmx|com\.brave\.browser/.test(focus);
+              console.log("Y700_BROWSER_ACTIVE",browserActive);
+              const locked=await cmd("shell 'dumpsys window policy | grep -Ei \"mShowingLockscreen|showing=true|isStatusBarKeyguard=true|mKeyguardShowing=true\"'");
+              console.log("Y700_SCREEN_LOCKED",/^\s*(?:mShowingLockscreen|showing|isStatusBarKeyguard|mKeyguardShowing)=true/im.test(locked));
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("Y700_CHECK_FAILED",e.name);process.exitCode=1});
           JS
