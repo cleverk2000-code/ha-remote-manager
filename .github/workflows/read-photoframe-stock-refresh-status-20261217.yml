@@ -58,6 +58,8 @@ jobs:
                   req=urllib.request.Request(origin+ep+"api/state",headers={"Cookie":"ingress_session="+sess})
                   with op.open(req,timeout=20) as response:
                       d=json.load(response)
+                  cfg=d.get("settings",{})
+                  print("CLOUD_SAFE",json.dumps({"account_set":bool(cfg.get("cloud_account")),"token_set":bool(cfg.get("token_set")),"art_enabled":bool(cfg.get("cloud_art")),"words_enabled":bool(cfg.get("cloud_words")),"kids_enabled":bool(cfg.get("cloud_kids")),"prior_test_failed":bool(d.get("status_errors",{}).get("cloud_test"))}),flush=True)
                   se=d.get("seeed",{})
                   fw=d.get("frame_weather",d.get("weather_status",{}))
                   print("FRAME_SAFE",json.dumps({"version":info.get("version"),"mode":d.get("published_mode"),"published_at":d.get("published_at"),"last_sent":se.get("last_sent"),"key_set":bool(se.get("key_set")),"enabled":bool(se.get("enabled")),"art_count":len(d.get("artwork",[])),"weather":{k:v for k,v in fw.items() if k in ("date","label","am","pm","high","low") and (isinstance(v,bool) or (isinstance(v,str) and (re.fullmatch(r"[0-9-]+",v) or v in ("오늘 날씨","※내일날씨"))))}},ensure_ascii=False),flush=True)
