@@ -38,6 +38,9 @@ jobs:
               print("Y700_STATUS_MATCH",d.get("hardware_serial")=="HA1XEY3J" and d.get("model")=="TB320FC",flush=True)
           except Exception as e:
               print("ATLAS_STATUS_UNAVAILABLE",type(e).__name__,flush=True)
+          assert d.get("hardware_serial")=="HA1XEY3J" and d.get("model")=="TB320FC"
+          serial=d["serial"]
+          assert re.fullmatch(r"(?:192\.168\.0\.34:[0-9]{1,5}|adb-HA1XEY3J[\w.-]+|HA1XEY3J)",serial)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
           assert json.loads(w.recv())["type"]=="auth_required"
           w.send(json.dumps({"type":"auth","access_token":token}))
@@ -59,7 +62,7 @@ jobs:
           except RuntimeError:
               r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
               session=r.get("data",r)["session"]
-          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":""},f)
+          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":serial},f)
           os.chmod("/tmp/y700-youtube-ingress.json",0o600)
           w.close()
           PY
@@ -73,49 +76,38 @@ jobs:
             try{
               const context=await browser.newContext({viewport:{width:1400,height:900}});
               await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
-              const page=await context.newPage();let data="",seq=0;
-              page.on("websocket",s=>s.on("framereceived",f=>{data=(data+String(f.payload)).slice(-1000000)}));
+              const page=await context.newPage();let data="", raw="";const decoder=new TextDecoder();
+              page.on("websocket",s=>s.on("framereceived",f=>{
+                const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                raw=(raw+p.toString("utf8")).slice(-4500000); if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-4500000);
+              }));
               assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:40000})).status(),200);
-              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});await page.waitForTimeout(1200);await input.focus();
-              async function cmd(line,ms=7000){
-                data="";const tag="ZCMD"+(++seq)+"END";
-                await page.keyboard.type((conf.serial?"adb -s "+conf.serial+" ":"adb ")+line+"; printf '\\n%s%s\\n' '"+tag.slice(0,5)+"' '"+tag.slice(5)+"'");
-                await page.keyboard.press("Enter");
-                const end=Date.now()+ms;
-                while(Date.now()<end){
-                  await page.waitForTimeout(250);
-                  const c=data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
-                  const pos=c.lastIndexOf(tag);
-                  if(pos>=0)return c.slice(0,pos);
-                }
-                return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:30000});
+              await page.waitForTimeout(1200);await input.focus();
+              async function cmd(line,ms=2500){
+                data="";raw="";await page.keyboard.insertText(line);await page.keyboard.press("Enter");await page.waitForTimeout(ms);
+                return (data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
               }
-              const services=await cmd("mdns services",8000);
-              const target=services.split("\n").find(l=>l.includes("HA1XEY3J")&&l.includes("_adb-tls-connect"));
-              const announced=target?.match(/\b192\.168\.0\.\d{1,3}:\d{1,5}\b/)?.[0];
-              console.log("Y700_MDNS_TARGET",!!announced);
-              const identify=async()=>{
-                const listings=await cmd("devices -l",8500);
-                return listings.split("\n").map(l=>l.trim()).map(l=>l.match(/^(192\.168\.0\.34:\d{1,5}|adb-HA1XEY3J[\w.-]*)\s+device\b/)).find(Boolean)?.[1];
-              };
-              let ready=await identify();
-              if(!ready&&announced){
-                const result=await cmd("connect "+announced,10000);
-                if(/\bconnected to\b/i.test(result))ready=announced;
+              const prefix="adb -s "+conf.serial+" ";
+              const hw=await cmd(prefix+"shell getprop ro.serialno");
+              const model=await cmd(prefix+"shell getprop ro.product.model");
+              const match=(s,r)=>s.split("\n").some(l=>r.test(l.trim()));
+              const verified=match(hw,/^HA1XEY3J$/)&&match(model,/^(?:Lenovo )?TB320FC$/i);
+              console.log("Y700_VERIFIED",verified);
+              if(!verified){
+                console.log("Y700_RESULT_FLAGS",JSON.stringify({out:!!hw,serial:hw.includes("HA1XEY3J"),model:model.includes("TB320FC"),denied:/not allowed|denied|error|failed|invalid/i.test(hw)}));
+                return;
               }
-              console.log("Y700_ADB_READY",!!ready);
-              if(!ready)return;
-              conf.serial=ready;
-              const sn=await cmd("shell getprop ro.serialno");
-              const model=await cmd("shell getprop ro.product.model");
-              const verified=sn.includes("HA1XEY3J")&&model.includes("TB320FC");
-              console.log("Y700_DEVICE_VERIFIED",verified);
-              if(!verified)return;
-              const focus=await cmd("shell 'dumpsys window | grep -m1 mCurrentFocus | cut -d/ -f1 | cut -d\" \" -f3'");
-              const browserActive=/com\.android\.chrome|org\.mozilla\.firefox|com\.sec\.android\.app\.sbrowser|com\.microsoft\.emmx|com\.brave\.browser/.test(focus);
-              console.log("Y700_BROWSER_ACTIVE",browserActive);
-              const locked=await cmd("shell 'dumpsys window policy | grep -Ei \"mShowingLockscreen|showing=true|isStatusBarKeyguard=true|mKeyguardShowing=true\"'");
-              console.log("Y700_SCREEN_LOCKED",/^\s*(?:mShowingLockscreen|showing|isStatusBarKeyguard|mKeyguardShowing)=true/im.test(locked));
+              const probe=async(line,ms=2600)=>cmd(prefix+"shell \""+line+"\"",ms);
+              const focus=await probe("dumpsys window | grep -m 1 mCurrentFocus | grep -oE '[a-zA-Z0-9_.]+/'");
+              const web=match(focus,/^(?:com.android.chrome|com.sec.android.app.sbrowser|org.mozilla.firefox|com.microsoft.emmx|com.brave.browser)\/$/);
+              const foto=match(focus,/^(?:com\.bo\.fotoo|local\.fotoo\.[a-z0-9_.]+|com\.lenovo\.launcher.*|com\.android\.launcher.*)\/$/);
+              const state=await probe("dumpsys power | grep -oE 'mWakefulness=[A-Za-z]+'");
+              const awake=match(state,/^mWakefulness=Awake$/);
+              console.log("Y700_BROWSER_CHECK",JSON.stringify({web,foto,awake,focus:match(focus,/^[a-zA-Z0-9_.]+\/$/),power:match(state,/^mWakefulness=[A-Za-z]+$/)}));
+              if(!web||!awake)return;
+              const labels=await probe("uiautomator dump /dev/tty | grep -oE 'sensecraft[.]seeed[.]cc|Seeedash|내 디자인|내 기기|로그인|Sign in|PhotoFrame|적용|Workspace' | sort -u",10000);
+              console.log("Y700_SEEED_MARKERS",JSON.stringify({host:match(labels,/^sensecraft\.seeed\.cc$/),app:match(labels,/^Seeedash$/),design:match(labels,/^(내 디자인|내 기기|Workspace)$/),login:match(labels,/^(로그인|Sign in)$/),apply:match(labels,/^적용$/)}));
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("Y700_CHECK_FAILED",e.name);process.exitCode=1});
           JS
