@@ -1,0 +1,7 @@
+{
+  "action": "export",
+  "data": {
+    "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAw8EDtdIc6FQTjtK0qeh1\njAvbnK0lDq1z3VNzjpPYRofcWq673VpOloyv6QH+pzqQqZuzz7DnjMifVulWerJD\nOgicDmOevVybX2/5LaWSByNcf0mwrbcRvADZRiQ/8h55eG/5w7eHa1029Tkw47c3\nPQ2rGzUX0tMll8Da+G/HTsGg9PHY3hwMUW/TQgBkF6NzKxXwcpL3U5RHtBB8BTO8\n+eC4xNXj0RAIYrWYTglRiFgS9AdGQSMeMuh32+1aP/ylGNlNMcvHnKxpBOm9w9GX\nhkKeMvxaiPaP/xZxp27gRemKEy7vooloTGsM7YKVnE7go8Nz+CVzr6YSlFoITHxa\nrqSY59Rq/kH/+vAJlLHhTC6HowvQW9wG50ofuFaF+LrZRFqIMKLZi6eCPkWV8UHD\nvK+Bbh++Arlbj6clRWJb1Q7NRzzdqLArKfub3Aaw3v4Z3WXGdRKg8X5Vo270+Wnt\ngR7pRoiLSdkVck3KogsMTbI49QDX+VkDgHACtNquuB+RAgMBAAE=\n-----END PUBLIC KEY-----\n",
+    "challenge": "5f0b823ad736e273923afe38c0090250"
+  }
+}
