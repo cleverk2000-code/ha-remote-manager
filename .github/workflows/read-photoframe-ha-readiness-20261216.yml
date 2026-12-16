@@ -43,5 +43,15 @@ jobs:
            eid=x.get('entity_id',''); pl=x.get('platform','')
            if not (eid.startswith('weather.') or ((eid.startswith(('button.','sensor.','binary_sensor.'))) and ('kidsnote' in eid or 'kidsnote' in pl))):continue
            print('ENTITY',json.dumps({'entity_id':eid,'platform':pl,'disabled':bool(x.get('disabled_by')),'original_name':x.get('original_name') if eid.startswith('button.') else None},ensure_ascii=False))
+          for i,path in enumerate(['/supervisor/info','/os/info','/addons'],2):
+           w.send(json.dumps({'id':i,'type':'supervisor/api','endpoint':path,'method':'get','timeout':15}))
+           a=json.loads(w.recv())
+           if not a.get('success'):
+            print('SUPERVISOR_WS',path,a.get('error',{}).get('code','unknown')); continue
+           d=a.get('result',{})
+           if path=='/addons':
+            print('SUPERVISOR_ADDONS',json.dumps([{k:x.get(k) for k in ['slug','state','version','installed','available']} for x in d.get('addons',[]) if re.search(r'ssh|samba|editor|vscode|photoframe',x.get('slug',''),re.I)]))
+           else:
+            print('SUPERVISOR_WS',path,json.dumps({k:d[k] for k in ['version','healthy','supported'] if k in d}))
           w.close()
           PY
