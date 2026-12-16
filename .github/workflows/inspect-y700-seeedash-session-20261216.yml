@@ -177,24 +177,13 @@ jobs:
               console.log("Y700_UI_READY",JSON.stringify({authenticatedTargetPageKnown:typeof conf.expectedPage==="string"&&/^[A-Za-z0-9_-]{4,64}$/.test(conf.expectedPage)}));
               if(n<0&&existing!=="cc.seeed.seeedash")return;
               const p="/data/local/tmp/photoframe-seeeddash-ui.xml";
-              const control="적용|Apply|Apply to Device|기기에 적용|장치에 적용|전자액자|E1002|reTerminal E1002|확인|Confirm|취소|Cancel|다음|Next|Deploy|Deploy to Device|배포|PhotoFrame [0-9a-f]{12}";
-              try{
-                const o="/tmp/photoframe-seeeddash-ui-status.txt";
-                const safeDump=await cmd("timeout 17 "+prefix+"shell uiautomator dump "+p+" > "+o+" 2>&1; printf 'PF_DUMP_RC=%s\\n' \"$?\"; grep -ioE 'hierchary dumped|hierarchy dumped|could not get idle state|null root node|permission denial|permission denied|killed|device offline|no devices|unable to|not found|securityexception' "+o+" | sort -u; rm -f "+o,20500);
-                const confirmed=safeDump.split("\n").map(l=>l.trim().match(/^PF_DUMP_RC=(\d{1,3})$/)).filter(Boolean).map(m=>Number(m[1]));
-                const fd=await probe("wc -c "+p+" 2>/dev/null | grep -oE '^[[:space:]]*[0-9]+'",2000);
-                const dumpByteCounts=fd.split("\n").map(l=>l.trim().match(/^(\d{1,8})$/)).filter(Boolean).map(m=>Number(m[1]));
-                console.log("Y700_DUMP_STATE",JSON.stringify({exit:confirmed[0]??null,bytes:dumpByteCounts[0]??null,dumped:/^(?:hierchary|hierarchy) dumped$/im.test(safeDump),idle:/^could not get idle state$/im.test(safeDump),nullRoot:/^null root node$/im.test(safeDump),denied:/^permission deni(?:ed|al)$/im.test(safeDump),killed:/^killed$/im.test(safeDump),notFound:/^not found$/im.test(safeDump)}));
-                const raw=await probe("cat "+p+" | grep -oE '"+allow+"|UNAVAILABLE_MATCH' | sort -u",1700);
-                const has=(re)=>match(raw,re);
-                const nodes=await probe("cat "+p+" | sed -e 's/></>\\n</g' | sed -nE 's#.*(text|content-desc)=\"("+control+")\"[^>]*clickable=\"(true|false)\"[^>]*bounds=\"(\\[[0-9]+,[0-9]+\\]\\[[0-9]+,[0-9]+\\])\".*#PF_NODE \\2|\\3|\\4#p'",2000);
-                const rows=nodes.split("\n").map(l=>l.trim().match(/^PF_NODE (.+)\|(true|false)\|\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/)).filter(Boolean).map(m=>({tag:/^PhotoFrame [0-9a-f]{12}$/.test(m[1])?"Exact PhotoFrame prefix":m[1],clickable:m[2]==="true",box:m.slice(3).map(Number)}));
-                const counts={apply:rows.filter(x=>/^(적용|Apply|Apply to Device|기기에 적용|장치에 적용)$/.test(x.tag)).length,
-                  target:rows.filter(x=>/^(전자액자|E1002|reTerminal E1002)$/.test(x.tag)).length,
-                  content:rows.filter(x=>x.tag==="Exact PhotoFrame prefix").length};
-                console.log("Y700_UI_NODE_COUNTS",JSON.stringify(counts));
-                console.log("Y700_SEEED_MARKERS",JSON.stringify({host:has(/^sensecraft\.seeed\.cc$/),exactPagePath:has(new RegExp("^workspace/page/"+conf.expectedPage+"$")),app:has(/^Seeedash$/),design:has(/^(내 디자인|내 페이지|Workspace|My Designs|My Pages)$/),devices:has(/^(내 기기|My Devices|Device Management)$/),login:has(/^(로그인|Sign In|Sign in|Log in)$/),apply:has(/^(적용|Apply)$/),frameTag:has(/^PhotoFrame [0-9a-f]{12}$/),frame:has(/^PhotoFrame$/),targetLabel:has(/^전자액자$/),targetId:has(/^20246434$/),targetModel:has(/^E1002$/),targetSettings:has(/^(기기 설정|Device Settings)$/),photos:has(/^(내 사진|My Photos)$/),empty:!has(new RegExp("^("+allow+")$"))}));
-              }finally{await probe("rm -f "+p,500)}
+              if(n!==0)return;
+              const ok=await cmd("if command -v curl >/dev/null && command -v mktemp >/dev/null; then printf '%s\\n' PF_CDP_TOOLS_OK; fi; if command -v python3 >/dev/null; then printf '%s\\n' PF_CDP_PYTHON_OK; fi; if command -v node >/dev/null; then printf '%s\\n' PF_CDP_NODE_OK; fi",2500);
+              console.log("Y700_CDP_TOOLS",JSON.stringify({curl:match(ok,/^PF_CDP_TOOLS_OK$/),python:match(ok,/^PF_CDP_PYTHON_OK$/),node:match(ok,/^PF_CDP_NODE_OK$/)}));
+              if(!match(ok,/^PF_CDP_TOOLS_OK$/))return;
+              const q="work=$(mktemp -d /tmp/photoframe-cdp.XXXXXX); sock=\"$work/cdp.sock\"; if "+prefix+"forward \"localfilesystem:$sock\" localabstract:chrome_devtools_remote >/dev/null 2>&1; then printf '%s\\n' PF_CDP_FORWARD_OK; result=$(curl -s --noproxy '*' --max-time 6 --unix-socket \"$sock\" http://localhost/json/list); if printf '%s' \"$result\" | grep -F 'webSocketDebuggerUrl' >/dev/null; then printf '%s\\n' PF_CDP_LIST_OK; fi; if printf '%s' \"$result\" | grep -F '"+expected+"' >/dev/null; then printf '%s\\n' PF_CDP_EXACT_URL_OK; fi; "+prefix+"forward --remove \"localfilesystem:$sock\" >/dev/null 2>&1; fi; rmdir \"$work\" 2>/dev/null";
+              const result=await cmd(q,9500);
+              console.log("Y700_CDP_PROBE",JSON.stringify({localSocket:match(result,/^PF_CDP_FORWARD_OK$/),list:match(result,/^PF_CDP_LIST_OK$/),exactPage:match(result,/^PF_CDP_EXACT_URL_OK$/)}));
             }finally{await browser.close();fs.rmSync(path,{force:true})}
           })().catch(e=>{console.error("Y700_CHECK_FAILED",e.name);process.exitCode=1});
           JS
