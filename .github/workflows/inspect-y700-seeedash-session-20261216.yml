@@ -35,7 +35,7 @@ jobs:
               return result.get("service_response",result)
           try:
               d=call("status",{})
-              print("ATLAS_STATUS",json.dumps({k:v for k,v in d.items() if k in ("connected","success","available","online","paired") and isinstance(v,bool)}),flush=True)
+              print("ATLAS_STATUS_KEYS",sorted(k for k in d if k in ("serial","hardware_serial","model","android","slideshow","success","error")),flush=True)
           except Exception as e:
               print("ATLAS_STATUS_UNAVAILABLE",type(e).__name__,flush=True)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
@@ -104,13 +104,26 @@ jobs:
                 console.log("Y700_MDNS_ANNOUNCED",!!discovered);
                 if(addr){
                   const rep=await cmd("connect "+addr,6000);
-                  console.log("Y700_RECONNECT_ACCEPTED",/connected to|already connected/.test(rep));
+                  console.log("ATLAS_CONNECT_OUTCOME",[
+                    /already connected to/i.test(rep)?"already":null,
+                    /\bconnected to\b/i.test(rep)?"connected":null,
+                    /failed to authenticate|unauthorized/i.test(rep)?"auth":null,
+                    /refused|timed out|failed to connect/i.test(rep)?"connect_failed":null
+                  ].filter(Boolean));
                   const active=await cmd("devices -l",7000);
                   ready=findReady(active)||active.split("\n").map(l=>l.trim().split(/\s+/)).find(([endpoint,status])=>endpoint===addr&&status==="device")?.[0];
                   if(!ready){
                     conf.serial=addr;
-                    const policy=await cmd("shell getprop ro.serialno",6500);
-                    if(policy.includes("HA1XEY3J")) ready=addr;
+                    const policy=await cmd("shell 'getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model'",9000);
+                    console.log("ATLAS_SHELL_OUTCOME",[
+                      /HA1XEY3J/i.test(policy)?"verified_serial":null,
+                      /TB320FC/i.test(policy)?"verified_model":null,
+                      /offline/i.test(policy)?"offline":null,
+                      /not found|no devices/i.test(policy)?"not_found":null,
+                      /unauthorized|authenticate/i.test(policy)?"auth":null,
+                      /ZCMD[0-9]+END/i.test(policy)?"delimiter":null
+                    ].filter(Boolean));
+                    if(/HA1XEY3J/i.test(policy)&&/TB320FC/i.test(policy)) ready=addr;
                     else conf.serial="";
                   }
                 }
