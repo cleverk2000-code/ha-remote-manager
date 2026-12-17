@@ -27,9 +27,10 @@ jobs:
           def out(label,x):print(label,json.dumps(x,ensure_ascii=False,separators=(",",":")),flush=True)
           import re
           tz=dt.timezone(dt.timedelta(hours=9))
-          def getlog(path,n=None):
+          def getlog(path,n=None,byrange=None):
               headers={"Authorization":"Bearer "+token,"Accept":"text/x-log"}
-              if n is not None:headers["Range"]=f"entries=:-{n-1}:"
+              if byrange is not None:headers["Range"]=byrange
+              elif n is not None:headers["Range"]=f"entries=:-{n-1}:"
               with opener.open(urllib.request.Request("https://"+u.netloc+"/api/hassio"+path,headers=headers),timeout=25) as response:
                   return response.read(3500000).decode(errors="replace")
           try:
@@ -54,26 +55,36 @@ jobs:
               "HOST_BOOT":r"linux version|startup finished in|systemd.*running in system mode|reached target.*multi-user",
               "RESTORE":r"restor(?:e|ed|ing).{0,40}(backup|snapshot)|(backup|snapshot).{0,40}restor(?:e|ed|ing)"
           }
-          for b in sorted(boots,reverse=True)[:4]:
-              for kind,n in (("core",12000),("supervisor",4000),("host",4000)):
-                  route=f"/{kind}/logs/boots/{b}"
-                  try:
-                      s=getlog(route,n)
-                      times=[];hits=[]
-                      for l in s.splitlines():
-                          positions=re.findall(r"20\d\d-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?",l)
-                          if not positions:
-                              t=re.match(r"\s*(Dec 1[4-7] \d\d:\d\d:\d\d)\b",l)
-                              if t:positions=[dt.datetime.strptime("2026 "+t[1],"%Y %b %d %H:%M:%S").isoformat()]
-                          if not positions:continue
-                          value=dt.datetime.fromisoformat(positions[-1].replace(",",".").replace("Z","+00:00"))
-                          if value.tzinfo:value=value.astimezone(tz)
-                          t=value.strftime("%Y-%m-%d %H:%M:%S");times.append(t)
-                          if not ("2026-12-14 16:00"<=t<"2026-12-15 15:00"):continue
-                          l=l.lower()
-                          for name,pat in rules.items():
-                              if re.search(pat,l):hits.append([t,name])
-                      out("JOURNAL_COVERAGE",{"boot":b,"source":kind,"dated_lines":len(times),"from":min(times,default=None),"to":max(times,default=None),"hits":list(dict.fromkeys(map(tuple,hits)))[:120]})
-                  except Exception as e:
-                      out("JOURNAL_READ_ERROR",{"boot":b,"source":kind,"type":type(e).__name__,"code":getattr(e,"code",None)})
+          target="2026-12-15 11:47:00"
+          def batch(i,n=55):
+              try:
+                  s=getlog("/core/logs/boots/0",byrange=f"entries=:{i}:{n}")
+                  dates=[];hits=[]
+                  for line in s.splitlines():
+                      a=re.findall(r"20\d\d-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?",line)
+                      if not a:continue
+                      dtm=dt.datetime.fromisoformat(a[-1].replace(",",".").replace("Z","+00:00"))
+                      t=(dtm.astimezone(tz) if dtm.tzinfo else dtm).strftime("%Y-%m-%d %H:%M:%S")
+                      dates.append(t)
+                      if "2026-12-15 03:30:00"<=t<"2026-12-15 12:40:00":
+                          for key,pat in rules.items():
+                              if re.search(pat,line.lower()):hits.append([t,key])
+                  out("CORE_RANGE",{"i":i,"n":len(dates),"first":dates[0] if dates else None,"last":dates[-1] if dates else None,"hits":list(dict.fromkeys(map(tuple,hits)))[:120]})
+                  return dates[-1] if dates else None
+              except Exception as e:
+                  out("CORE_RANGE_ERROR",{"i":i,"type":type(e).__name__,"code":getattr(e,"code",None)})
+                  return None
+          first=batch(0,300)
+          if first and first<target:
+              a=0;b=12000
+              while b<=2000000:
+                  x=batch(b)
+                  if not x or x>=target:break
+                  a=b;b*=3
+              while b-a>3500:
+                  mid=(a+b)//2
+                  x=batch(mid)
+                  if not x or x>=target:b=mid
+                  else:a=mid
+              batch(max(0,a-1000),6500)
           PY
