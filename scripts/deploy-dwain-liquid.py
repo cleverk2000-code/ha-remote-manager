@@ -1,5 +1,3 @@
-/workspace/shared/dwain-liquid-deploy/scripts/deploy-dwain-liquid.py:380: SyntaxWarning: invalid escape sequence '\s'
-  const tab = candidates.find(button => /메인\s*침실|안방/.test(button.textContent))
 """Install and verify only Dwain More Liquid. Used by the private HA manager."""
 import argparse
 import hashlib
@@ -374,7 +372,7 @@ def browser_liquid_regression(card, page):
     check(after["selected"] == before["selected"] and after["max"] > 4
           and after["left"] >= after["max"] - 2,
           "A render following unchanged HA state moved or reselected the room strip.")
-    room = card.evaluate("""(element) => {
+    room = card.evaluate(r"""(element) => {
         const root = element.shadowRoot;
         const candidates = Array.from(root.querySelectorAll('.nav [role=tab][data-room]'))
             .filter(button => button.dataset.room !== '0' &&
