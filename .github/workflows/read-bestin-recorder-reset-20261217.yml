@@ -1,0 +1,97 @@
+name: Trace December BESTIN Recorder interruption
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-bestin-recorder-reset-20261217.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,datetime as dt,websocket
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=30) as r:return json.load(r)
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False,separators=(",",":")),flush=True)
+          kst=dt.timezone(dt.timedelta(hours=9));now=dt.datetime.now(kst)
+          states=[s for s in get("/api/states") if s["entity_id"].startswith("sensor.") and "bestin" in s["entity_id"] and "energy" in s["entity_id"]]
+          out("NOW",now.isoformat())
+          for s in states:
+              out("SENSOR",{"id":s["entity_id"],"state":s["state"],"attributes":{k:s["attributes"].get(k) for k in ("unit_of_measurement","state_class","device_class")},"last_changed":s.get("last_changed")})
+          ids=[s["entity_id"] for s in states if "total" in s["entity_id"] or s["attributes"].get("state_class") in ("total","total_increasing")]
+          assert ids,"no total sensors"
+          ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(ws.recv())["type"]=="auth_required"
+          ws.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(ws.recv())["type"]=="auth_ok"
+          seq=0
+          def call(typ,**kw):
+              global seq
+              seq+=1;ws.send(json.dumps(dict(id=seq,type=typ,**kw)))
+              while True:
+                  r=json.loads(ws.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):out("WS_ERROR",{"type":typ,"error":r.get("error")});return None
+                      return r.get("result")
+          lo=dt.datetime(2026,12,15,2,tzinfo=kst)
+          hi=dt.datetime(2026,12,15,13,tzinfo=kst)
+          def hour(t):
+              return dt.datetime.fromtimestamp(t/1000,kst).strftime("%H:%M") if isinstance(t,(int,float)) else (t or "")[11:16]
+          def fmt(x):
+              return x.astimezone(dt.timezone.utc).isoformat()
+          def detail(ts,idlist,period):
+              return call("recorder/statistics_during_period",start_time=(ts-dt.timedelta(hours=3)).isoformat(),end_time=(ts+dt.timedelta(hours=8)).isoformat(),statistic_ids=idlist,period=period,types=["sum","state","mean"])
+          meta=call("recorder/list_statistic_ids") or []
+          extra={}
+          for m in meta:
+              v=m.get("statistic_id","")
+              if v.startswith("sensor.") and "bestin" not in v and m.get("has_mean"):
+                  for k in ("temperature","humidity","pm25","carbon_dioxide","power"):
+                      if k in v and k not in extra:
+                          extra[k]=v
+          for key,series in (detail(lo+dt.timedelta(hours=3),ids+list(extra.values()),"hour") or {}).items():
+              kind=next((k for k,v in extra.items() if v==key),key)
+              out("RESET_HOUR_COVERAGE",{"group":kind,"recorded":[hour(x["start"]) for x in series]})
+          query=urllib.parse.urlencode({"filter_entity_id":",".join(ids),"end_time":fmt(hi),"no_attributes":"true"})
+          try:
+              hist=get("/api/history/period/"+urllib.parse.quote(fmt(lo),safe="")+"?"+query)
+              for group in hist:
+                  if not group:continue
+                  points=[]
+                  for x in group:
+                      t=dt.datetime.fromisoformat(x["last_changed"].replace("Z","+00:00"))
+                      if t>=lo:
+                          points.append([t.astimezone(kst).strftime("%H:%M"),x.get("state")])
+                  out("RESET_HISTORY",{"id":group[0].get("entity_id"),"points":points[:60]})
+          except Exception as exc:out("RESET_HISTORY_ERROR",type(exc).__name__)
+          for path in ["/api/error_log","/api/hassio/core/logs"]:
+              try:
+                  import re
+                  req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+                  with opener.open(req,timeout=18) as response: log=response.read(2000000).decode(errors="replace")
+                  categories={"recorder_corrupt":r"(corrupt|malformed|unrecoverable)","recorder_database_recreated":r"(recreat|new database|renam|repair)","recorder_sql_error":r"(sqlite|sqlalchemy|database is locked|database disk image|database or disk is full)","recorder_recovery":r"(recover|retry|restart|connect|shutdown)","bestin_disconnect":r"(disconnect|timeout|unavailable|reset)","home_assistant_start_stop":r"(starting home assistant|stopping home assistant|home assistant core|restart|shutting down)"}
+                  hits=[]
+                  for line in log.splitlines():
+                      t=re.match(r"((?:2026-)?12-15 [0-2]\d:\d\d:\d\d)",line.lstrip())
+                      if not t:continue
+                      low=line.lower()
+                      for typ,pat in categories.items():
+                          component=("recorder" in low or "sqlite" in low) if typ.startswith("recorder") else "bestin" in low if typ.startswith("bestin") else True
+                          if component and re.search(pat,low):hits.append([t[1],typ])
+                  dates=sorted(set(re.findall(r"2026-12-\d\d",log)))
+                  out("RESET_LOG_CATEGORIES",{"path":path,"date_coverage":dates,"hits":hits[:100]})
+              except Exception as exc:out("RESET_LOG_ERROR",{"path":path,"kind":type(exc).__name__,"status":getattr(exc,"code",None)})
+          ws.close()
+          PY
