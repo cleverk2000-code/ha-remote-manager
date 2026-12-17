@@ -1,0 +1,56 @@
+name: Diagnose remaining Kidsnote tabs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-kidsnote-tab-more.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read tab timing without logging archive contents
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          o=os.environ["HA_URL"].rstrip("/")
+          hdr={"Authorization":"Bearer "+os.environ["HA_TOKEN"]}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          http=urllib.request.build_opener(NoRedirect())
+          prefix="/api/kr_kidsnote_kit"
+          def measure(label,path,limit=23):
+              t=time.monotonic()
+              row={"tab":label}
+              try:
+                  with http.open(urllib.request.Request(o+prefix+path,headers=hdr),timeout=limit) as r:
+                      row["http"]=r.status
+                      row["ttfb_s"]=round(time.monotonic()-t,2)
+                      d=json.loads(r.read(2*1024*1024+1))
+                      if label.startswith(("schedules","medications","return_homes")):
+                          row.update(count=d.get("total"),date_filter=bool(d.get("date_range")))
+                      if label=="calendar":
+                          row["valid_calendar"]=isinstance(d,dict) and "month" in d
+              except urllib.error.HTTPError as e:
+                  row["http"]=e.code
+              except Exception as e:
+                  row["error"]=type(e).__name__
+              row["elapsed_s"]=round(time.monotonic()-t,2)
+              print("KN_TAB",json.dumps(row,sort_keys=True),flush=True)
+              return row
+          def catalog(name):
+              path="/catalog?kind="+name+"&scope=recent&page=1"
+              a=measure(name,path)
+              if a.get("http")==200 and a.get("elapsed_s",0)>1.5:
+                  measure(name+"_repeat",path,9)
+          measure("stats","/stats?days=90",28)
+          for name in ("schedules","medications","return_homes"):
+              catalog(name)
+          measure("calendar","/calendar",28)
+          PY
