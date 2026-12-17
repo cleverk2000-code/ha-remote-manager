@@ -78,6 +78,9 @@ def active_plan(path):
           "Set sha256 to the SHA-256 of dist/dwain-more-liquid.js.")
     check(re.fullmatch(r"(main|v?[0-9]+\.[0-9]+\.[0-9]+)", plan.get("version", "")),
           "Set version to main or an actual published semantic release.")
+    check(plan.get("operation", "install") in {"install", "update"},
+          "Set operation to install or update.")
+    check(isinstance(plan.get("browser_qa", False), bool), "Set browser_qa to true or false.")
     return plan
 
 
@@ -265,6 +268,9 @@ def deploy(ha, plan, apply):
     check(not entries or installed,
           "An existing Liquid resource is not owned by the exact installed HACS package; stopping.")
     matching = bool(entries and asset_matches(ha, entries[0], plan["sha256"]))
+    if plan.get("operation") == "update":
+        check(installed and len(entries) == 1 and target is not None and initial_config == CONFIG,
+              "Update requires the previously verified Liquid repository, single module and dashboard.")
     if not apply:
         print("LIQUID_PLAN_OK hacs_repository=%s bundle_matches=%s dashboard_ready=%s" %
               (bool(rec), matching, bool(target and initial_config == CONFIG)))
@@ -275,13 +281,22 @@ def deploy(ha, plan, apply):
         rec = repository(ha, service)
         check(rec is not None, "HACS did not accept the public repository; no dashboard created.")
     check(rec.get("category") == "plugin", "The registered HACS repository is not a Dashboard plugin.")
-    check(bool(rec.get("can_download", rec.get("can_install"))) or installed and matching,
-          "HACS says this public Dashboard package cannot be downloaded.")
     if not (installed and matching):
-        # Check the public pin again immediately before the HA-side download.
+        repo_id = str(rec["id"])
+        if installed:
+            # Main-only packages do not always force a metadata refresh during
+            # install. Refresh only the exact installed Liquid repository.
+            ha.call(service + "/repository/refresh", repository=repo_id)
+            rec = repository(ha, service)
+            check(rec and str(rec["id"]) == repo_id and rec.get("installed")
+                  and rec.get("category") == "plugin",
+                  "The exact installed Liquid repository did not read back after refresh.")
+        check(bool(rec.get("can_download", rec.get("can_install"))),
+              "The store says this public Dashboard package cannot be downloaded.")
+        # Recheck the pin immediately before any asset bytes are downloaded.
         verify_public_release(plan)
         ha.call("hacs/repository/download" if service == "hacs" else "marketplace/repository/install",
-                repository=str(rec["id"]), version=plan["version"])
+                repository=repo_id, version=plan["version"])
     rec = repository(ha, service)
     check(rec and rec.get("installed"), "HACS did not report the exact repository installed.")
     entries = [r for r in ha.call("lovelace/resources") if same_prefix(r)]
@@ -307,7 +322,78 @@ def deploy(ha, plan, apply):
     print("LIQUID_PANEL_OK path=/dwain-more-liquid/home existing_panels_and_resources_unchanged=true")
 
 
-def browser_verify(ha):
+def browser_liquid_regression(card, page):
+    """Verify the navigation repaint and grouped room status, not device actions."""
+    card.locator('#slide-0 .dwain-insights').wait_for(state="attached", timeout=30000)
+    insights = card.locator('#slide-0 dwain-liquid-insights[data-provider="dwains"][data-energy="ready"]')
+    try:
+        insights.wait_for(state="visible", timeout=35000)
+    except Exception:
+        state = card.locator("#slide-0 .dwain-insights").evaluate("""node => {
+            const el = node.querySelector('dwain-liquid-insights');
+            return {mounted: !!el, provider: el?.dataset.provider || '', energy: el?.dataset.energy || ''};
+        }""")
+        print("LIQUID_INSIGHTS_DIAGNOSTIC", json.dumps(state, sort_keys=True))
+        raise
+    check(insights.locator(".meter-row").count() == 4, "Expected four original energy rows.")
+    insights.locator("button.summary").click(timeout=12000)
+    detail = insights.locator("dialog[open]")
+    detail.wait_for(state="visible", timeout=12000)
+    check(detail.locator('[data-period="day"]').count() == 1
+          and detail.locator('[data-period="month"]').count() == 1,
+          "Expected the original daily and monthly views.")
+    page.keyboard.press("Escape")
+    detail.wait_for(state="hidden", timeout=12000)
+    print("LIQUID_INSIGHTS_OK dwains_provider=true meters=4 details=true")
+    card.locator('.nav [role="tab"][aria-selected="true"]').wait_for(
+        state="visible", timeout=30000
+    )
+    before = card.evaluate("""(element) => {
+        const root = element.shadowRoot, nav = root.querySelector('.nav');
+        const selected = nav.querySelector('[role=tab][aria-selected=true]')?.dataset.room;
+        nav.scrollTo({left: nav.scrollWidth, behavior: 'instant'});
+        return {selected, left: nav.scrollLeft, max: nav.scrollWidth - nav.clientWidth};
+    }""")
+    check(before["max"] > 4 and before["left"] >= before["max"] - 2,
+          "Portrait room-strip viewport was not actually scrolled right.")
+    check(card.evaluate("""(element) => {
+        const hass = element.hass ?? element.h;
+        if (!hass?.connection) return false;
+        // Re-render locally with the current state; do not call an HA service.
+        element.hass = {...hass};
+        return true;
+    }"""), "No current authenticated HA state available for the repaint regression check.")
+    page.wait_for_timeout(450)
+    after = card.evaluate("""(element) => {
+        const nav = element.shadowRoot.querySelector('.nav');
+        const selected = nav.querySelector('[role=tab][aria-selected=true]')?.dataset.room;
+        return {selected, left: nav.scrollLeft, max: nav.scrollWidth - nav.clientWidth};
+    }""")
+    check(after["selected"] == before["selected"] and after["max"] > 4
+          and after["left"] >= after["max"] - 2,
+          "A render following unchanged HA state moved or reselected the room strip.")
+    room = card.evaluate("""(element) => {
+        const root = element.shadowRoot;
+        const tab = Array.from(root.querySelectorAll('.nav [role=tab][data-room]'))
+            .find(button => button.dataset.room !== '0' &&
+                 root.querySelector('#slide-' + button.dataset.room + ' .groups .group'));
+        return tab?.dataset.room ?? null;
+    }""")
+    check(room and room.isdigit(), "No room with grouped entities was rendered.")
+    # Click a navigation-only tab, never tiles/devices.
+    card.locator('.nav [role="tab"][data-room="' + room + '"]').click(timeout=15000)
+    card.locator('.nav [role="tab"][data-room="' + room
+                 + '"][aria-selected="true"]').wait_for(state="visible", timeout=10000)
+    card.locator('#slide-' + room + ' .groups .group').first.wait_for(
+        state="visible", timeout=10000
+    )
+    check(bool(card.locator(".status").inner_text(timeout=10000).strip()),
+          "Selected room did not render grouped status.")
+    print("LIQUID_BROWSER_REGRESSION_OK nav_scroll_stable=true "
+          "room_group_and_status=true home_insights_container=true")
+
+
+def browser_verify(ha, regression=False):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as runner:
         browser = runner.chromium.launch(headless=True)
@@ -351,6 +437,8 @@ def browser_verify(ha):
                           "Liquid custom element had an empty or unusable viewport.")
                     check(box["x"] >= -1 and box["x"] + box["width"] <= size["width"] + 1,
                           "Liquid overflowed the actual " + kind + " viewport.")
+                    if regression and kind == "portrait":
+                        browser_liquid_regression(card, page)
                     print("LIQUID_BROWSER_OK orientation=" + kind
                           + " loaded=true interactive_devices_untouched=true")
                 finally:
@@ -375,7 +463,7 @@ def main():
         deploy(ha, plan, apply=args.apply)
         if args.browser:
             check(args.apply, "Browser verification requires explicit --apply.")
-            browser_verify(ha)
+            browser_verify(ha, regression=plan.get("browser_qa", False))
     finally:
         ha.close()
 
