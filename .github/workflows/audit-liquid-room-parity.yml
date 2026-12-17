@@ -1,0 +1,51 @@
+name: Audit Liquid room parity
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-liquid-room-parity.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > audit.cjs <<'EOF'
+          const {chromium}=require('playwright');
+          (async()=>{
+          const origin=new URL(process.env.HA_URL).origin, token=process.env.HA_TOKEN.trim();
+          if(!origin.startsWith('https://')||!token)throw Error('HA credentials not available');
+          const b=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try{
+          const c=await b.newContext({viewport:{width:850,height:850}});
+          await c.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin,token});
+          const d=await c.newPage(),li=await c.newPage();
+          await Promise.all([d.goto(origin+'/dwains-more/home',{waitUntil:'domcontentloaded'}),li.goto(origin+'/dwain-more-liquid/home',{waitUntil:'domcontentloaded'})]);
+          const base=d.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first(), liquid=li.locator('dwain-more-liquid');
+          await base.waitFor({state:'visible',timeout:45000});await liquid.waitFor({state:'visible',timeout:45000});
+          await base.locator('.dd-more-room-card').first().waitFor({state:'visible',timeout:45000});
+          await li.waitForFunction(()=>{const deep=(n)=>n.querySelector('dwain-more-liquid')||Array.from(n.querySelectorAll('*')).map(x=>x.shadowRoot&&deep(x.shadowRoot)).find(Boolean);const e=deep(document);return e?.rooms?.length>2&&e?.dwains;},{timeout:25000}).catch(()=>{});
+          const old=await base.evaluate(e=>{
+            const cfg=e.configuration;
+            const find=(x,acc,depth=0)=>{if(!x||typeof x!=='object'||depth>12)return;if(Array.isArray(x)){x.forEach(i=>find(i,acc,depth+1));return}
+              for(const [k,v] of Object.entries(x)){if(typeof v==='string'&&(['entity','input_entity','entity_id'].includes(k))&&/^[a-z_]+\.[a-z0-9_]+$/.test(v))acc.add(v);
+                if(k==='entities'&&Array.isArray(v))v.filter(j=>typeof j==='string'&&/^[a-z_]+\.[a-z0-9_]+$/.test(j)).forEach(j=>acc.add(j));
+                if(v&&typeof v==='object')find(v,acc,depth+1);}
+            };
+            return e.data.map((room,i)=>{const area=room.area.area_id,refs=new Set();find(cfg?.area_cards?.[area],refs);
+              const norm=e._filterUnavailableCards(room.cards).map(c=>c.entity).filter(Boolean);
+              const a=[...new Set([...norm,...refs])].filter(id=>id.startsWith('light.')||id.startsWith('switch.')&&/조명|전등|전기|light|lamp|jeondeung|jomyeong|mudeu/.test(id+' '+e._hass.states[id]?.attributes?.friendly_name));
+              return {area,n:i,expected:a.map(id=>{const v=cfg?.entities?.[id]||{};return {id,custom:refs.has(id),normal:norm.includes(id),hidden:!!v.hidden,hidden_in_area:!!v.hidden_in_area,disabled:!!v.disabled,registry_hidden:!!e.entitiesById?.get?.(id)?.hidden_by,has_state:!!e._hass.states[id]};})};
+            });
+          });
+          const now=await liquid.evaluate(e=>({legacy:!!e.dwains,rooms:e.rooms.map(x=>({area:x.id,ids:x.entities.map(y=>y.id)}))}));
+          const rows=old.map(o=>{const n=new Set(now.rooms.find(r=>r.area===o.area)?.ids||[]),m=o.expected.filter(x=>!n.has(x.id));return {n:o.n,old:o.expected.length,present:o.expected.length-m.length,missing:m.map(({id,...z})=>({...z,type:id.split('.')[0]}))};});
+          console.log('LIQUID_PARITY_AUDIT '+JSON.stringify({legacy:now.legacy,rooms:rows,expected:rows.reduce((s,r)=>s+r.old,0),missing:rows.reduce((s,r)=>s+r.missing.length,0)}));
+          }finally{await b.close()}
+          })().catch(e=>{console.log('LIQUID_PARITY_ERROR '+e.name);process.exit(1)});
+          EOF
+          node audit.cjs
