@@ -1,0 +1,80 @@
+# Scheduled read-only device status check, 2026-12-17 KST.
+name: Read E1002 sleep and refresh settings without touching them
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-e1002-sleep-interval-20261217.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json, os, re, sys, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              try:
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started"
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      sess=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:
+                      sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                  op=urllib.request.build_opener(NoRedirect())
+                  req=urllib.request.Request(origin+ep+"api/state",headers={"Cookie":"ingress_session="+sess})
+                  with op.open(req,timeout=20) as response:
+                      d=json.load(response)
+                  info_fields={"version":info.get("version"),"mode":d.get("published_mode"),
+                               "published_at":d.get("published_at"),"last_sent":d.get("seeed",{}).get("last_sent")}
+                  print("OWNED_AUTO_FRAME_SAFE",json.dumps(info_fields),flush=True)
+                  if info.get("version") not in ("0.1.17",):
+                      return
+                  req=urllib.request.Request(origin+ep+"api/seeed-diagnose",data=b"{}",
+                      headers={"Cookie":"ingress_session="+sess,"Content-Type":"application/json","X-PhotoFrame-Request":d["session"]},method="POST")
+                  try:
+                      with op.open(req,timeout=80) as res: result=json.load(res)
+                  except urllib.error.HTTPError as e:
+                      print("OWNED_AUTO_READ_UNAVAILABLE",e.code,flush=True);return
+                  fields=("device_match","online_status","is_online","last_seen","last_sync_time","refresh_interval","battery_saving","power_saving","last_online_time","last_heartbeat")
+                  safe={k:y for k,y in result.items() if k in fields and (y is None or type(y) in (bool,int)
+                        or isinstance(y,str) and re.fullmatch(r"[0-9A-Za-z_:+.TZ-]{1,80}",y))}
+                  print("OWNED_AUTO_DELIVERY_SAFE",json.dumps(safe),flush=True)
+              finally:
+                  sock.close()
+          main()
+          PY
