@@ -219,7 +219,13 @@ def asset_matches(ha, resource, expected):
           "HACS did not return the expected local exact bundle URL.")
     check(resource.get("type") == "module", "The HACS resource is not loaded as a module.")
     try:
-        return digest(fetch(ha.origin + url, token=ha.token)) == expected
+        query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        query.append(("liquid_verify", expected[:16]))
+        fresh = urllib.parse.urlunsplit(("", "", parsed.path, urllib.parse.urlencode(query), ""))
+        actual = digest(fetch(ha.origin + fresh, token=ha.token))
+        if actual != expected:
+            print("LIQUID_ASSET_HASH", actual[:16], "expected", expected[:16])
+        return actual == expected
     except urllib.error.HTTPError:
         return False
 
