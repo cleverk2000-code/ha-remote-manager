@@ -148,7 +148,7 @@ jobs:
           try:
               print("KN_STATE",json.dumps({"owners":{k:{"installed":v.get("installed"),"installed_version":v.get("installed_version")} for k,v in repos(h).items()},"panel":panel_version(h),"entries":[{"state":e.get("state"),"domain":e.get("domain")} for e in h.call("config_entries/get",domain=DOMAIN) if e.get("domain")==DOMAIN]},sort_keys=True),flush=True)
               try: p=stat(h)
-          except Exception: p={}
+              except Exception: p={}
               print("KN_SYNC_STATE",json.dumps({"running":p.get("running"),"state":p.get("status",{}).get("state"),"finished":p.get("status",{}).get("finished_at"),"next_run":p.get("next_run"),"cooldown":p.get("cooldown_until")},sort_keys=True),flush=True)
               t=tty_open(h)
               try:
