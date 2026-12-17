@@ -1,0 +1,41 @@
+name: Install Dwain More Liquid
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Install the reviewed HACS bundle and the separate Liquid dashboard
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/dwain-liquid-plan.json'
+permissions:
+  contents: read
+concurrency:
+  group: install-dwain-more-liquid
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install only QA and HA connection dependencies
+        run: |
+          python -m pip install --quiet websocket-client==1.8.0 playwright==1.51.0
+          python -m playwright install --with-deps chromium
+      - name: Deploy reviewed package or perform read-only audit
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          APPLY: ${{ github.event_name == 'push' || inputs.apply }}
+        run: |
+          if [ "$APPLY" = "true" ]; then
+            python -u scripts/deploy-dwain-liquid.py --apply --browser
+          else
+            python -u scripts/deploy-dwain-liquid.py
+          fi
