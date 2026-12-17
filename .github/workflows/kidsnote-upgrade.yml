@@ -1,0 +1,59 @@
+name: Kidsnote safe upgrade preflight
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kidsnote-upgrade.yml']
+permissions:
+  contents: read
+concurrency:
+  group: kidsnote-safe-upgrade
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q websocket-client==1.8.0
+      - name: Read exact integration, package and backup scheduler
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import importlib.util, json, time, urllib.error, urllib.request
+          spec=importlib.util.spec_from_file_location("deploy","scripts/deploy-dwain-liquid.py")
+          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          h=m.HA()
+          names={"redchupa/kr_kidsnote_kit","cleverk2000-code/kr_kidsnote_kit"}
+          def get(path):
+              req=urllib.request.Request(h.origin+path,headers={"Authorization":"Bearer "+h.token})
+              with m.HTTP.open(req,timeout=42) as r:
+                  return json.load(r)
+          try:
+              for svc in ("marketplace","hacs"):
+                  try:
+                      info=h.call(svc+"/info")
+                      rows=h.call(svc+"/repositories/list",categories=["integration"])
+                  except m.CommandError as err:
+                      print("KN_PREFLIGHT_STORE_ERROR",svc,err.code)
+                      continue
+                  matches=[{k:x.get(k) for k in ("id","full_name","category","installed","installed_version","version_installed","can_download","can_install","custom","version_available","default_branch","domain","pending_restart")} for x in rows if str(x.get("full_name","")).lower() in names or x.get("domain")=="kr_kidsnote_kit"]
+                  print("KN_PREFLIGHT_STORE",json.dumps({"svc":svc,"connected":bool(info.get("github_connected")),"repos":matches},sort_keys=True))
+                  break
+              try:
+                  entries=h.call("config_entries/get",domain="kr_kidsnote_kit")
+              except m.CommandError:
+                  entries=get("/api/config/config_entries/entry?domain=kr_kidsnote_kit")
+              print("KN_PREFLIGHT_ENTRY",json.dumps([{"entry_id":e.get("entry_id"),"state":e.get("state"),"version":e.get("version"),"domain":e.get("domain")} for e in entries if e.get("domain")=="kr_kidsnote_kit"]))
+              p=h.call("get_panels").get("kr-kidsnote-kit",{}).get("config",{}).get("_panel_custom",{})
+              print("KN_PREFLIGHT_PANEL",json.dumps({k:p.get(k) for k in ("name","js_url","module_url")}))
+              p=get("/api/kr_kidsnote_kit/backup/status")
+              b=p.get("status",{})
+              print("KN_PREFLIGHT_SYNC",json.dumps({"running":p.get("running"),"next_run":p.get("next_run"),"cooldown":p.get("cooldown_until"),"may_manually_trigger":p.get("can_trigger"),"now":time.time(),"state":b.get("state"),"last_success":b.get("last_success_at"),"started":b.get("started_at"),"finished":b.get("finished_at")},sort_keys=True))
+              p=get("/api/kr_kidsnote_kit/storage")
+              print("KN_PREFLIGHT_NAS",p.get("share")=="media" and p.get("share_path","").rstrip("/")=="nas_photo/Kidsnote")
+          finally:
+              h.close()
+          PY
