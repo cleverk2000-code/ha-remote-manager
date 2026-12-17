@@ -1,3 +1,5 @@
+/workspace/shared/dwain-liquid-deploy/scripts/deploy-dwain-liquid.py:380: SyntaxWarning: invalid escape sequence '\s'
+  const tab = candidates.find(button => /메인\s*침실|안방/.test(button.textContent))
 """Install and verify only Dwain More Liquid. Used by the private HA manager."""
 import argparse
 import hashlib
@@ -374,9 +376,13 @@ def browser_liquid_regression(card, page):
           "A render following unchanged HA state moved or reselected the room strip.")
     room = card.evaluate("""(element) => {
         const root = element.shadowRoot;
-        const tab = Array.from(root.querySelectorAll('.nav [role=tab][data-room]'))
-            .find(button => button.dataset.room !== '0' &&
+        const candidates = Array.from(root.querySelectorAll('.nav [role=tab][data-room]'))
+            .filter(button => button.dataset.room !== '0' &&
                  root.querySelector('#slide-' + button.dataset.room + ' .groups .group'));
+        const tab = candidates.find(button => /메인\s*침실|안방/.test(button.textContent))
+            ?? candidates.find(button => element.rooms?.[Number(button.dataset.room)]?.entities
+                ?.some(entry => ['temperature','humidity','occupancy','presence'].includes(entry.state?.attributes?.device_class)))
+            ?? candidates[0];
         return tab?.dataset.room ?? null;
     }""")
     check(room and room.isdigit(), "No room with grouped entities was rendered.")
@@ -387,8 +393,13 @@ def browser_liquid_regression(card, page):
     card.locator('#slide-' + room + ' .groups .group').first.wait_for(
         state="visible", timeout=10000
     )
-    check(bool(card.locator(".status").inner_text(timeout=10000).strip()),
-          "Selected room did not render grouped status.")
+    card.locator(".status:not([hidden]) .chip").first.wait_for(state="visible", timeout=12000)
+    check(card.evaluate("""el => {
+        const room = el.rooms?.[el.mode];
+        const bar = el.shadowRoot.querySelector('.status');
+        return !!room && !!bar && [...bar.querySelectorAll('.chip')].every(
+            chip => chip.textContent.trim() !== room.label.trim());
+    }"""), "Room title duplicated in the grouped status.")
     print("LIQUID_BROWSER_REGRESSION_OK nav_scroll_stable=true "
           "room_group_and_status=true home_insights_container=true")
 
