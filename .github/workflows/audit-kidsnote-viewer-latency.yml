@@ -1,0 +1,69 @@
+name: Read-only Kidsnote viewer latency
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-kidsnote-viewer-latency.yml']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Measure only list endpoints; never log record contents
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os, json, time, urllib.request, urllib.error
+          origin = os.environ["HA_URL"].rstrip("/")
+          token = os.environ["HA_TOKEN"]
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, url):
+                  return None
+          http = urllib.request.build_opener(NoRedirect())
+          def probe(label, path, auth=True, kind=None, timeout=32):
+              start=time.monotonic()
+              req=urllib.request.Request(origin+path,headers={"Authorization":"Bearer "+token} if auth else {})
+              try:
+                  with http.open(req,timeout=timeout) as response:
+                      ttfb=round(time.monotonic()-start,3)
+                      data=response.read(2*1024*1024+1)
+                      out={"step":label,"status":response.status,"ttfb_s":ttfb,"full_s":round(time.monotonic()-start,3),"bytes":len(data)}
+                      if kind in ("catalog","settings","api","panels","backup","entries"):
+                          obj=json.loads(data)
+                          if kind=="catalog":
+                              out.update(total=obj.get("total"),page_count=len(obj.get("items",[])),owner_count=len(obj.get("owners",[])),month_count=len(obj.get("months",[])))
+                          if kind=="settings":
+                              out["settings_present"]=isinstance(obj,dict)
+                          if kind=="panels":
+                              panel=obj.get("kr-kidsnote-kit",{})
+                              cfg=panel.get("config",{}).get("_panel_custom",{})
+                              out["panel_present"]=bool(panel)
+                              out["module_version"]=str(cfg.get("js_url","")).partition("?v=")[2] or str(cfg.get("module_url","")).partition("?v=")[2] or None
+                          if kind=="backup":
+                              out["known"]=bool(obj) 
+                          if kind=="entries":
+                              out["entry_states"]=[x.get("state") for x in obj if x.get("domain")=="kr_kidsnote_kit"] if isinstance(obj,list) else []
+                      print("KIDSNOTE_TIMING",json.dumps(out,sort_keys=True),flush=True)
+                      return out
+              except urllib.error.HTTPError as e:
+                  print("KIDSNOTE_TIMING",json.dumps({"step":label,"status":e.code,"elapsed_s":round(time.monotonic()-start,3)}),flush=True)
+              except Exception as e:
+                  print("KIDSNOTE_TIMING",json.dumps({"step":label,"error_type":type(e).__name__,"elapsed_s":round(time.monotonic()-start,3)}),flush=True)
+              return {}
+          p="/api/kr_kidsnote_kit"
+          probe("ha_baseline","/api/",kind="api")
+          probe("ha_panels","/api/panels",kind="panels")
+          probe("viewer_html",p+"/panel/index.html",True)
+          probe("viewer_js",p+"/panel/assets/viewer.js",True)
+          probe("settings",p+"/settings",kind="settings")
+          probe("backup_status",p+"/backup/status",kind="backup")
+          first=probe("reports_first",p+"/catalog?kind=reports&page=1",kind="catalog")
+          if first.get("status")==200:
+              probe("reports_repeat",p+"/catalog?kind=reports&page=1",kind="catalog")
+              if first["ttfb_s"]<20:
+                  probe("notices",p+"/catalog?kind=notices&page=1",kind="catalog")
+          PY
