@@ -11,6 +11,7 @@ on:
     paths:
       - 'deploy/dwain-liquid-plan.json'
       - '.github/workflows/deploy-dwain-liquid.yml'
+      - 'scripts/deploy-dwain-liquid.py'
 permissions:
   contents: read
 concurrency:
