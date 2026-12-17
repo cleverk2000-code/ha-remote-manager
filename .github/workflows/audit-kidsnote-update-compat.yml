@@ -1,0 +1,52 @@
+name: Read-only Kidsnote upgrade preflight
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-kidsnote-update-compat.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify existing entities and archive without running a backup
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json, os, urllib.request, urllib.error
+          origin=os.environ["HA_URL"].rstrip("/")
+          auth={"Authorization":"Bearer "+os.environ["HA_TOKEN"]}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          http=urllib.request.build_opener(NoRedirect())
+          def read(path):
+              try:
+                  with http.open(urllib.request.Request(origin+path,headers=auth),timeout=38) as res:
+                      return json.load(res),res.status
+              except urllib.error.HTTPError as e:
+                  return {},e.code
+              except Exception as e:
+                  return {},type(e).__name__
+          p="/api/kr_kidsnote_kit"
+          b,bc=read("/api/states/button.kr_kidsnote_kit_sync_now")
+          s,sc=read("/api/states/sensor.kr_kidsnote_kit_backup_status")
+          a,ac=read("/api/hassio/addons")
+          pf=[{"state":z.get("state"),"version":z.get("version")} for z in a.get("data",{}).get("addons",[])
+               if "photoframe" in (str(z.get("slug",""))+" "+str(z.get("name",""))).lower()]
+          backups,bs=read(p+"/backup/status")
+          print("KIDSNOTE_PREFLIGHT_ENTITIES",json.dumps({
+              "sync_button_code":bc,"sync_button_available":bc==200 and b.get("state")!="unavailable",
+              "backup_sensor_code":sc,"backup_sensor_available":sc==200 and s.get("state")!="unavailable",
+              "backup_status_code":bs,"photoframe_lookup_code":ac,"photoframe":pf,
+          },sort_keys=True),flush=True)
+          storage,st=read(p+"/storage")
+          print("KIDSNOTE_PREFLIGHT_STORAGE",json.dumps({
+              "storage_code":st,"same_nas_archive":storage.get("share")=="media" and storage.get("share_path","").rstrip("/")=="nas_photo/Kidsnote",
+              "under_nas_mount":storage.get("share")=="media" and storage.get("share_path","").split("/")[0]=="nas_photo",
+          },sort_keys=True),flush=True)
+          PY
