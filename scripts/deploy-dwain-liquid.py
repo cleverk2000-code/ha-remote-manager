@@ -16,7 +16,8 @@ REPO = "cleverk2000-code/Dwain-more-liquid"
 FILE = "dwain-more-liquid.js"
 SLUG = "dwain-more-liquid"
 TAG = "dwain-more-liquid"
-RESOURCE_PREFIX = "/hacsfiles/dwain-more-liquid/"
+RESOURCE_PREFIXES = ("/hacsfiles/dwain-more-liquid/", "/local/community/dwain-more-liquid/")
+RESOURCE_PATHS = tuple(prefix + FILE for prefix in RESOURCE_PREFIXES)
 DASH = {
     "title": "Liquid",
     "url_path": SLUG,
@@ -172,7 +173,7 @@ def reload_lists(ha):
 
 def same_prefix(r):
     return (urllib.parse.urlsplit(r.get("url", "")).path
-            .casefold().startswith(RESOURCE_PREFIX))
+            .casefold().startswith(RESOURCE_PREFIXES))
 
 
 def read_target(ha):
@@ -184,13 +185,26 @@ def read_target(ha):
         return None
 
 
-def repository(ha):
-    try:
-        rows = ha.call("hacs/repositories/list", categories=["plugin"])
-    except CommandError as exc:
-        raise DeploymentError("HACS Marketplace API unavailable. Nothing was installed; no fallback.") from exc
+def find_store(ha):
+    for service in ("hacs", "marketplace"):
+        try:
+            result = ha.call(service + "/info")
+        except CommandError as exc:
+            print("LIQUID_STORE_PROBE", service, exc.code)
+            continue
+        if isinstance(result, dict) and "plugin" in (result.get("categories") or []):
+            if service == "marketplace":
+                check(result.get("github_connected"), "Marketplace requires its GitHub account connection.")
+                check(result.get("warning_accepted"), "Marketplace first-run notice requires account owner acceptance.")
+            print("LIQUID_STORE_READY", service)
+            return service
+    raise DeploymentError("Neither HACS nor its built-in successor reported an active Dashboard category.")
+
+
+def repository(ha, service):
+    rows = ha.call(service + "/repositories/list", categories=["plugin"])
     matches = [r for r in rows if r.get("full_name", "").casefold() == REPO.casefold()]
-    check(len(matches) <= 1, "More than one matching custom HACS repository; stopping.")
+    check(len(matches) <= 1, "More than one matching custom repository; stopping.")
     return matches[0] if matches else None
 
 
@@ -198,7 +212,7 @@ def asset_matches(ha, resource, expected):
     url = resource.get("url", "")
     parsed = urllib.parse.urlsplit(url)
     check(not parsed.netloc and not parsed.scheme and not parsed.fragment
-          and parsed.path.casefold() == RESOURCE_PREFIX + FILE and not url.startswith("//"),
+          and parsed.path.casefold() in RESOURCE_PATHS and not url.startswith("//"),
           "HACS did not return the expected local exact bundle URL.")
     check(resource.get("type") == "module", "The HACS resource is not loaded as a module.")
     try:
@@ -226,7 +240,7 @@ def check_target(ha, dashboards, resources, panels, allow_placeholder=False):
     if entries:
         parsed = urllib.parse.urlsplit(entries[0].get("url", ""))
         check(not parsed.netloc and not parsed.scheme
-              and parsed.path.casefold() == RESOURCE_PREFIX + FILE,
+              and parsed.path.casefold() in RESOURCE_PATHS,
               "A different Liquid resource already uses this namespace; stopping.")
     if not targets:
         check(SLUG not in panels, "Liquid URL is registered by a different existing panel.")
@@ -244,7 +258,8 @@ def deploy(ha, plan, apply):
     dashboards, resources, panels = reload_lists(ha)
     target, initial_config = check_target(ha, dashboards, resources, panels)
     old = protected_state(ha, dashboards, resources, panels)
-    rec = repository(ha)
+    service = find_store(ha)
+    rec = repository(ha, service)
     installed = bool(rec and rec.get("installed"))
     entries = [r for r in resources if same_prefix(r)]
     check(not entries or installed,
@@ -256,17 +271,18 @@ def deploy(ha, plan, apply):
         return
 
     if rec is None:
-        ha.call("hacs/repositories/add", repository=REPO, category="plugin")
-        rec = repository(ha)
+        ha.call(service + "/repositories/add", repository=REPO, category="plugin")
+        rec = repository(ha, service)
         check(rec is not None, "HACS did not accept the public repository; no dashboard created.")
     check(rec.get("category") == "plugin", "The registered HACS repository is not a Dashboard plugin.")
-    check(bool(rec.get("can_download")) or installed and matching,
+    check(bool(rec.get("can_download", rec.get("can_install"))) or installed and matching,
           "HACS says this public Dashboard package cannot be downloaded.")
     if not (installed and matching):
         # Check the public pin again immediately before the HA-side download.
         verify_public_release(plan)
-        ha.call("hacs/repository/download", repository=str(rec["id"]), version=plan["version"])
-    rec = repository(ha)
+        ha.call("hacs/repository/download" if service == "hacs" else "marketplace/repository/install",
+                repository=str(rec["id"]), version=plan["version"])
+    rec = repository(ha, service)
     check(rec and rec.get("installed"), "HACS did not report the exact repository installed.")
     entries = [r for r in ha.call("lovelace/resources") if same_prefix(r)]
     check(len(entries) == 1, "HACS hasn't registered exactly one local module. No manual fallback.")
