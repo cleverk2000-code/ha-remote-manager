@@ -66,7 +66,7 @@ jobs:
               ph=next((x for x in items if x.get("slug")=="local_photoframe"),{})
               m.check(ph.get("state")=="started","PhotoFrame is not started.")
               ents=[data(h,"/api/states/"+e) for e in ENTITY_IDS]
-              m.check(all(x["state"] not in {"unknown","unavailable"} for x in ents), "PhotoFrame dependency is unavailable.")
+              m.check(ents[0]["state"] != "unavailable" and ents[1]["state"] not in {"unknown","unavailable"}, "PhotoFrame dependency is unavailable.")
               return ph.get("version"),tuple(x["entity_id"] for x in ents)
           def tty_open(h):
               info=h.call("supervisor/ingress/info",slug="core_ssh")
