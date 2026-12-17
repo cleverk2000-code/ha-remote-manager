@@ -1,0 +1,156 @@
+name: Audit Kidsnote institution metadata schema only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-kidsnote-viewer-labels.yml']
+permissions:
+  contents: read
+concurrency:
+  group: kidsnote-safe-upgrade
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q websocket-client==1.8.0
+      - name: Verify installed runtime, frame and all tabs (read only)
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import datetime as dt, re, hashlib, importlib.util, json, time, urllib.parse, urllib.request
+          from zoneinfo import ZoneInfo
+          import websocket
+          src=importlib.util.spec_from_file_location("helper","scripts/deploy-dwain-liquid.py")
+          m=importlib.util.module_from_spec(src); src.loader.exec_module(m)
+          DOMAIN="kr_kidsnote_kit"
+          OLD="redchupa/kr_kidsnote_kit"
+          NEW="cleverk2000-code/kr_kidsnote_kit"
+          ROOT="/api/"+DOMAIN
+          EXPECTED="699acb1531852e75ca5e7479592119e8b3e01851"
+          HASH="6e2d2425d58066bc2163454c84020eaca033a310a1b0d33778bf99338e08ce17"
+          ENTITY_IDS=("button.kr_kidsnote_kit_sync_now","sensor.kr_kidsnote_kit_backup_status")
+          
+          def http(h,path,timeout=15,raw=False):
+              req=urllib.request.Request(h.origin+path,headers={"Authorization":"Bearer "+h.token})
+              with m.HTTP.open(req,timeout=timeout) as r:
+                  return r.read() if raw else (r.status,json.load(r))
+          def data(h,path,timeout=15):
+              code,out=http(h,path,timeout)
+              m.check(code==200,"Unexpected HTTP status.")
+              return out
+          def repo(h):
+              rows={x["full_name"].lower():x for x in h.call("marketplace/repositories/list",categories=["integration"]) if x.get("full_name")}
+              m.check(rows[NEW]["installed"] and not rows.get(OLD,{}).get("installed"),"Unexpected Marketplace ownership.")
+              return rows[NEW]
+          def version(h):
+              return h.call("get_panels").get("kr-kidsnote-kit",{}).get("config",{}).get("_panel_custom",{}).get("js_url","")
+          def config(h):
+              entries=h.call("config_entries/get",domain=DOMAIN)
+              ids=tuple(e["entry_id"] for e in entries if e.get("domain")==DOMAIN)
+              m.check(len(ids)==1,"Kidsnote integration ownership not unique.")
+              return ids
+          def status(h):
+              x=data(h,ROOT+"/backup/status")
+              b=x["status"]
+              m.check(x["running"] is False and x["cooldown_until"]<=time.time()
+                  and x["next_run"]-time.time()>86400 and b["state"]=="success"
+                  and b["finished_at"]==b["last_success_at"],"Backup is not idle or its schedule is unsafe.")
+              return b,x["next_run"]
+          def frame(h):
+              addons=h.call("supervisor/api",endpoint="/addons",method="get")
+              items=addons.get("addons",[]) if isinstance(addons,dict) else addons
+              ph=next((x for x in items if x.get("slug")=="local_photoframe"),{})
+              m.check(ph.get("state")=="started","PhotoFrame is not started.")
+              ents=[data(h,"/api/states/"+e) for e in ENTITY_IDS]
+              m.check(ents[0]["state"] != "unavailable" and ents[1]["state"] not in {"unknown","unavailable"}, "PhotoFrame dependency is unavailable.")
+              return ph.get("version"),tuple(x["entity_id"] for x in ents)
+          def tty_open(h):
+              info=h.call("supervisor/ingress/info",slug="core_ssh")
+              sess=h.call("supervisor/ingress/session",slug="core_ssh")["session"]
+              root=info["ingress_url"].rstrip("/")
+              m.check(info["state"]=="started" and bool(re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_.=-]+",root)),"Terminal ingress unavailable.")
+              cookie="ingress_session="+sess
+              with m.HTTP.open(urllib.request.Request(h.origin+root+"/token",headers={"Cookie":cookie}),timeout=15) as res:
+                  token=json.load(res).get("token","")
+              tty=websocket.create_connection(h.origin.replace("https://","wss://",1)+root+"/ws",
+                    origin=h.origin,cookie=cookie,subprotocols=["tty"],timeout=14,redirect_limit=0)
+              tty.send_binary(json.dumps({"AuthToken":token,"columns":200,"rows":30}).encode())
+              return tty
+          
+          def tty_run(tty,cmd,code):
+              # Split markers so the command echoed by the tty never matches the result.
+              tok="KN_TTY_"+code
+              tty.send_binary(b"0"+(cmd+' && printf "KN_TTY_%s\\n" "'+code+'"').encode()+b"\r")
+              buf=""
+              started=time.monotonic()
+              while time.monotonic()-started<15:
+                  v=tty.recv()
+                  if isinstance(v,bytes) and v[:1]==b"0":
+                      buf+=v[1:].decode(errors="replace")
+                      if tok in buf: return
+              raise RuntimeError("Terminal command did not confirm "+code)
+          
+          def check_nas(h):
+              tty=tty_open(h)
+              try:
+                  tty_run(tty,"test -s /media/nas_photo/Kidsnote/status.json && test ! -e /media/nas_photo/Kidsnote/checkpoint.json","SAME_NAS_NO_CHECKPOINT")
+              finally:
+                  tty.close()
+          def same_backup(h, previous):
+              snap=status(h)
+              # The existing built-in scheduler draws up to 30 min jitter on startup.
+              return snap[0]==previous[0] and abs(snap[1]-previous[1])<=1802
+          def source():
+              head=json.loads(m.fetch("https://api.github.com/repos/"+NEW+"/commits/main"))["sha"]
+              m.check(head==EXPECTED,"Main no longer matches the tested revision.")
+              contents=m.fetch("https://raw.githubusercontent.com/"+NEW+"/"+head+"/custom_components/"+DOMAIN+"/frontend/assets/viewer.js")
+              m.check(hashlib.sha256(contents).hexdigest()==HASH,"Published asset does not match the tested bytes.")
+          def view(h,**q):
+              start=time.monotonic()
+              while time.monotonic()-start<125:
+                  code,body=http(h,ROOT+"/viewer?"+urllib.parse.urlencode(q),timeout=12)
+                  if code==200:
+                      return time.monotonic()-start,body
+                  m.check(code==202 and body.get("pending"),"Viewer response was neither ready nor pending.")
+                  time.sleep(.5)
+              raise m.DeploymentError("Viewer timed out during local index creation.")
+          def wait():
+              start=time.monotonic()
+              while time.monotonic()-start<300:
+                  h=None
+                  try:
+                      h=m.HA()
+                      if version(h).endswith("?v=1.0.19"):
+                          return h
+                  except Exception:
+                      pass
+                  if h: h.close()
+                  time.sleep(4)
+              raise m.DeploymentError("HA did not expose the reviewed runtime.")
+          h=m.HA()
+          tty=tty_open(h)
+          try:
+              # Output field names/types and counts, never names, content, or IDs.
+              cmd = r"""( for pair in children/reports children/albums centers/notices centers/menus centers/schedules; do b=${pair%/*}; k=${pair#*/}; p=$(find /media/nas_photo/Kidsnote/"$b" -path "*/$k/*/meta.json" -type f -print -quit); printf 'KN_SCHEMA_%s ' "$k"; if [ -n "$p" ]; then jq -c '[paths(scalars) | map(if type == "number" then "[]" else . end) | join(".") | select(test("center|school|kindergarten|class|enroll|institute|organisation|organization|child|name";"i"))] | unique | .[:80]' "$p"; else printf '[]\n'; fi; done; printf 'KN_CENTER_PROFILES '; find /media/nas_photo/Kidsnote/centers -mindepth 2 -maxdepth 2 -type f -name profile.json | wc -l; printf 'KN_SCHEMA_%s\n' DONE )"""
+              tty.send_binary(b"0"+cmd.encode()+b"\r")
+              buf=""
+              until=time.monotonic()+30
+              while time.monotonic()<until:
+                  tty.settimeout(8)
+                  token=tty.recv()
+                  if isinstance(token,bytes) and token[:1]==b"0":
+                      buf+=token[1:].decode(errors="replace")
+                      if "KN_SCHEMA_DONE" in buf: break
+              for line in buf.splitlines():
+                  if re.fullmatch(r"KN_SCHEMA_[a-z]+ \[[A-Za-z0-9_.,\[\] \x22-]*\]",line.strip()) or re.fullmatch(r"KN_CENTER_PROFILES\s+[0-9]+",line.strip()):
+                      print(line.strip(),flush=True)
+              status(h)
+              frame(h)
+              print("KN_GUARDS unchanged-runtime-check complete",flush=True)
+          finally:
+              tty.close(); h.close()
+          PY
