@@ -1,0 +1,36 @@
+name: Verify HA Marketplace and maintenance routes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-ha-maintenance-routes.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q websocket-client==1.8.0
+      - name: Read installed store metadata and app inventory
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import importlib.util,json
+          spec=importlib.util.spec_from_file_location("deploy","scripts/deploy-dwain-liquid.py")
+          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          h=m.HA()
+          try:
+              l=m.repository(h,"marketplace")
+              print("HA_MAINT_LIQUID",json.dumps({k:l.get(k) for k in ("installed","full_name","installed_version","category")}))
+              try:
+                  a=h.call("supervisor/api",endpoint="/addons",method="get")
+                  print("HA_MAINT_APPS",json.dumps([{"slug":z.get("slug"),"state":z.get("state"),"name":z.get("name")} for z in a.get("addons",[]) if any(k in (str(z.get("slug",""))+" "+str(z.get("name",""))).lower() for k in ("ssh","terminal","samba","file editor","configurator","studio","photoframe"))]))
+              except m.CommandError as e:
+                  print("HA_MAINT_APPS_ERROR",e.code)
+          finally:
+              h.close()
+          PY
