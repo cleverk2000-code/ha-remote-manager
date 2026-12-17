@@ -64,7 +64,7 @@ jobs:
                       info_fields={"version":info.get("version"),"mode":d.get("published_mode"),
                                    "published_at":d.get("published_at"),"last_sent":d.get("seeed",{}).get("last_sent"),"error":str(d.get("seeed",{}).get("error") or "")[:100],"busy":d.get("seeed",{}).get("busy"),"delivery_note":d.get("seeed",{}).get("delivery_note")}
                       print("OWNED_AUTO_FRAME_SAFE",json.dumps(info_fields),flush=True)
-                      if info.get("version") not in ("0.1.17",):
+                      if info.get("version") not in ("0.1.17","0.1.18"):
                           return
                       req=urllib.request.Request(origin+ep+"api/seeed-playlist-check",data=b"{}",
                           headers={"Cookie":"ingress_session="+sess,"Content-Type":"application/json","X-PhotoFrame-Request":d["session"]},method="POST")
