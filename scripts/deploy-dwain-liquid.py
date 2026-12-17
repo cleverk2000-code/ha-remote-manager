@@ -324,14 +324,25 @@ def browser_verify(ha):
                         "(() => { if (location.origin !== " + json.dumps(ha.origin)
                         + ") return; localStorage.setItem('hassTokens',"
                         + "JSON.stringify({access_token:" + json.dumps(ha.token)
-                        + ",refresh_token:'',expires:315360000,expires_at:Date.now()+315360000000,"
+                        + ",refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,"
                         + "hassUrl:location.origin,clientId:location.origin+'/'})); })()"
                     )
                     page = context.new_page()
                     page.goto(ha.origin + "/" + SLUG + "/home",
                               wait_until="domcontentloaded", timeout=60000)
                     card = page.locator(TAG)
-                    card.wait_for(state="visible", timeout=60000)
+                    try:
+                        card.wait_for(state="visible", timeout=35000)
+                    except Exception:
+                        state = page.evaluate("""() => ({
+                            on_target: location.pathname.startsWith('/dwain-more-liquid'),
+                            app_host: !!document.querySelector('home-assistant'),
+                            login: !!document.querySelector('ha-auth-flow') || /authorize|login/.test(location.pathname),
+                            defined: !!customElements.get('dwain-more-liquid'),
+                            bundle_requested: performance.getEntriesByType('resource').some(e => e.name.includes('dwain-more-liquid.js'))
+                        })""")
+                        print("LIQUID_BROWSER_DIAGNOSTIC", kind, json.dumps(state, sort_keys=True))
+                        raise
                     page.wait_for_function(
                         "(tag) => customElements.get(tag) !== undefined", arg=TAG, timeout=30000
                     )
