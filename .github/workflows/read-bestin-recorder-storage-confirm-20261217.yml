@@ -1,0 +1,52 @@
+name: Confirm Recorder full-disk incident and current free space
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-bestin-recorder-storage-confirm-20261217.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,datetime as dt,websocket
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=30) as r:return json.load(r)
+          def out(label,x):print(label,json.dumps(x,ensure_ascii=False,separators=(",",":")),flush=True)
+          import re
+          try:
+              h=get("/api/hassio/host/info");h=h.get("data",h)
+              b=h.get("boot_timestamp")
+              if isinstance(b,(int,float)):b=dt.datetime.fromtimestamp(b/1000000,dt.timezone(dt.timedelta(hours=9))).isoformat()
+              out("STORAGE_NOW",{"total_gb":h.get("disk_total"),"free_gb":h.get("disk_free"),"boot":b})
+          except Exception as e:
+              out("STORAGE_NOW_ERROR",{"code":getattr(e,"code",None),"type":type(e).__name__})
+          try:
+              req=urllib.request.Request("https://"+u.netloc+"/api/hassio/core/logs/boots/0",headers={"Authorization":"Bearer "+token,"Accept":"text/x-log","Range":"entries=:503650:1400"})
+              with opener.open(req,timeout=30) as res: log=res.read(2000000).decode(errors="replace")
+              records=[]
+              for i,l in enumerate(log.splitlines()):
+                  if "2026-12-15 03:58" not in l or not re.search("database or disk is full|no space left on device",l,re.I):continue
+                  lines=log.splitlines()[max(0,i-35):i+8]
+                  t=re.findall(r"2026-12-15[ T]03:58:\d\d",l)
+                  facts={"time":t[-1] if t else "03:58","sqlite_full":bool(re.search("database or disk is full",l,re.I)),
+                    "filesystem_no_space":bool(re.search("no space left on device",l,re.I)),
+                    "explicit_recorder_context":any(re.search(r"homeassistant.components.recorder|/components/recorder/",x,re.I) for x in lines),
+                    "failed_connection_setup":any(re.search("error during connection setup|database connectivity",x,re.I) for x in lines)}
+                  if facts not in records:records.append(facts)
+              out("STORAGE_INCIDENT",records[:14])
+          except Exception as e:
+              out("STORAGE_INCIDENT_ERROR",{"code":getattr(e,"code",None),"type":type(e).__name__})
+          PY
