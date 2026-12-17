@@ -1,8 +1,8 @@
 {
   "enabled": true,
   "version": "main",
-  "commit": "89ea870be1d94cf9dfe9cd86c38420e586b995f0",
-  "sha256": "fe1c59a913a6eb9d0bfecaca0118eba822cce13e1d790549611bf8d8fea33934",
+  "commit": "0f75f67ff12f68294d5fcd4862e79129a6f0e343",
+  "sha256": "1a6a0face961a7be6c126c1f268b0f4fb6813e3b4c6510db15084ab9872faf46",
   "operation": "update",
   "browser_qa": true
 }
