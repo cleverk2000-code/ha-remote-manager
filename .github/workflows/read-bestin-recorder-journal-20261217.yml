@@ -35,7 +35,8 @@ jobs:
           try:
               x=getlog("/host/logs/boots")
               j=json.loads(x);data=j.get("data",j); boots=[int(k) for k in data if re.fullmatch(r"-?\d+",str(k))]
-              out("JOURNAL_BOOTS",sorted(boots))
+              out("JOURNAL_BOOTS",{"offsets":sorted(boots),"nested_keys":[k for k in data.keys() if k in ("boots","data","result")] if isinstance(data,dict) else []})
+              if not boots:boots=[0,-1,-2]
           except Exception as e:
               out("JOURNAL_BOOTS_ERROR",{"type":type(e).__name__,"code":getattr(e,"code",None)})
               boots=[0,-1,-2]
