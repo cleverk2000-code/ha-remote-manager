@@ -1,1 +1,115 @@
-{"action":"policy","request_date":"2026-12-17"}
+{
+  "action": "stage",
+  "request_date": "2026-12-17",
+  "data": {
+    "date": "2026-12-17",
+    "art_date": "2026-12-18",
+    "words": [
+      {
+        "word": "meadow",
+        "definition": "an open field covered with grass"
+      },
+      {
+        "word": "drift",
+        "definition": "to move slowly with the air or water"
+      },
+      {
+        "word": "portrait",
+        "definition": "a picture of a person"
+      },
+      {
+        "word": "steady",
+        "definition": "not shaking or changing speed"
+      }
+    ],
+    "artworks": [
+      {
+        "id": "4758",
+        "description_ko": "컨스터블은 큰 나무와 구름이 가득한 시골을 그렸어요. 집들 뒤로 솟은 교회 탑을 찾아보세요.",
+        "description_en": "Big trees and clouds fill this country scene. Can you find the church tower behind the houses?"
+      },
+      {
+        "id": "16571",
+        "description_ko": "모네의 기차역에서는 증기가 지붕 아래 구름처럼 떠올라요. 오른쪽에서 다가오는 기차를 찾아보세요.",
+        "description_en": "Steam drifts under the roof like a cloud. Can you find the train coming in from the right?",
+        "subject_box": [
+          0.11,
+          0.11,
+          0.92,
+          0.91
+        ]
+      },
+      {
+        "id": "14655",
+        "description_ko": "르누아르는 테라스에 앉은 두 사람과 털실 바구니를 그렸어요. 모자와 바구니에서 비슷한 색을 찾아보세요.",
+        "description_en": "Renoir painted two people beside a basket of yarn. Do any hat colors match the yarn?",
+        "subject_box": [
+          0.04,
+          0.17,
+          0.95,
+          0.99
+        ]
+      },
+      {
+        "id": "146953",
+        "description_ko": "포터의 들판에는 서 있는 소도, 누워 쉬는 소도 있어요. 몸의 색과 자세를 비교해 보세요.",
+        "description_en": "Some cattle stand, and one lies down in the meadow. How are their colors and poses different?",
+        "subject_box": [
+          0.03,
+          0.39,
+          0.95,
+          0.99
+        ]
+      },
+      {
+        "id": "111436",
+        "description_ko": "세잔의 식탁은 모서리가 조금씩 다른 방향을 향해요. 어느 사과가 금방이라도 굴러올 것 같나요?",
+        "description_en": "The edges of Cézanne’s table point in different directions. Which apple looks ready to roll?",
+        "subject_box": [
+          0.03,
+          0.02,
+          0.97,
+          0.95
+        ]
+      },
+      {
+        "id": "14598",
+        "description_ko": "모네가 그린 해변에는 뭍에 놓인 배와 바다에 뜬 배가 있어요. 파란 고깃배를 먼저 찾아보세요.",
+        "description_en": "Some boats rest on the beach, and some float at sea. Can you spot the blue boat first?",
+        "subject_box": [
+          0.02,
+          0.4,
+          0.98,
+          0.95
+        ]
+      },
+      {
+        "id": "16487",
+        "description_ko": "세잔은 푸른 바다 앞에 따뜻한 색의 집들을 그렸어요. 지붕과 벽에서 세모와 네모를 찾아보세요.",
+        "description_en": "Warm-colored houses sit beside the blue sea. Look for triangles in the roofs and rectangles in the walls."
+      },
+      {
+        "id": "64818",
+        "description_ko": "모네는 밀을 쌓아 둔 더미에 비치는 빛을 그렸어요. 햇빛이 닿은 쪽과 그늘의 색을 비교해 보세요.",
+        "description_en": "Monet painted light on stacks of wheat. How is the sunny side different from the shady side?",
+        "subject_box": [
+          0.13,
+          0.29,
+          0.95,
+          0.9
+        ]
+      },
+      {
+        "id": "109780",
+        "description_ko": "벨로스의 겨울 풍경에는 알록달록한 옷을 입은 사람들이 모였어요. 눈밭 위에서 가장 먼저 보이는 색은 무엇인가요?",
+        "description_en": "People in bright coats gather in Bellows’s winter scene. Which color do you notice first against the snow?",
+        "subject_box": [
+          0.04,
+          0.4,
+          0.98,
+          0.98
+        ]
+      }
+    ]
+  }
+}
