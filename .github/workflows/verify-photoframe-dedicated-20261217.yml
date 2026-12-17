@@ -64,6 +64,10 @@ jobs:
                       info_fields={"version":info.get("version"),"mode":d.get("published_mode"),
                                    "published_at":d.get("published_at"),"last_sent":d.get("seeed",{}).get("last_sent"),"error":str(d.get("seeed",{}).get("error") or "")[:100],"busy":d.get("seeed",{}).get("busy"),"delivery_note":d.get("seeed",{}).get("delivery_note")}
                       print("OWNED_AUTO_FRAME_SAFE",json.dumps(info_fields),flush=True)
+                      weather=d.get("weather_screen") or {}
+                      periods=weather.get("period_metrics") or {}
+                      day=str(weather.get("date") or "")
+                      print("WEATHER_SCREEN_SAFE",json.dumps({"scheduled_mode":d.get("scheduled_mode"),"preview_mode":d.get("published_mode"),"date":day if re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}",day) else None,"tomorrow":weather.get("tomorrow") is True,"am":isinstance(periods.get("am"),dict),"pm":isinstance(periods.get("pm"),dict)}),flush=True)
                       if info.get("version") not in ("0.1.17","0.1.18"):
                           return
                       req=urllib.request.Request(origin+ep+"api/seeed-playlist-check",data=b"{}",
