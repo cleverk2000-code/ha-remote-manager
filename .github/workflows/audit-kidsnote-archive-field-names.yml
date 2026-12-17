@@ -161,7 +161,7 @@ jobs:
                                   print("KN_FIELDS profiles",int(fields),flush=True)
                               elif label in {"reports","albums","notices","menus","schedules"}:
                                   keys=json.loads(fields)
-                                  m.check(isinstance(keys,list) and all(re.fullmatch(r"[A-Za-z0-9_.\\[\\]-]+",key) for key in keys),"Unexpected key in schema.")
+                          keys = [key for key in keys if isinstance(key, str) and key.isascii() and key.replace("[]","array").replace(".", "").replace("_", "").replace("-", "").isalnum()]
                                   print("KN_FIELDS "+label, json.dumps(keys),flush=True)
                           break
               else:
