@@ -1,0 +1,67 @@
+name: Enable PhotoFrame in Home Assistant sidebar
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/show-photoframe-sidebar.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-sidebar
+  cancel-in-progress: false
+jobs:
+  sidebar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q websocket-client==1.8.0
+      - name: Set only the official sidebar toggle and verify
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import importlib.util, re, time, urllib.request
+          spec=importlib.util.spec_from_file_location("helper","scripts/deploy-dwain-liquid.py")
+          helper=importlib.util.module_from_spec(spec); spec.loader.exec_module(helper)
+          slug="local_photoframe"
+          phase="connect"
+          h=None
+          try:
+              h=helper.HA()
+              def supervisor(suffix, verb="get", **extra):
+                  return h.call("supervisor/api", endpoint="/addons/"+slug+suffix, method=verb, **extra)
+              phase="preflight"
+              before=supervisor("/info")
+              helper.check(before.get("slug")==slug and before.get("state")=="started" and before.get("ingress") is True,"Expected running ingress app.")
+              helper.check(before.get("protected") is not False,"Expected preserved app protection.")
+              phase="sidebar"
+              if before.get("ingress_panel") is not True:
+                  supervisor("/options","post",data={"ingress_panel": True})
+              after=supervisor("/info")
+              helper.check(after.get("ingress_panel") is True and after.get("state")=="started","Sidebar option or app state failed verification.")
+              for field in ("version","options","protected","boot","watchdog","auto_update"):
+                  helper.check(before.get(field)==after.get(field),"An unrelated app setting differed.")
+              for _ in range(18):
+                  panel=h.call("get_panels").get(slug,{})
+                  if (panel.get("title") or panel.get("sidebar_title")) and panel.get("config",{}).get("addon")==slug:
+                      break
+                  time.sleep(2)
+              else:
+                  raise helper.DeploymentError("The sidebar registry did not show PhotoFrame.")
+              print("PF_SIDEBAR_REGISTERED path=/local_photoframe app_running=true options_unchanged=true",flush=True)
+              phase="web"
+              info=h.call("supervisor/ingress/info",slug=slug)
+              session=h.call("supervisor/ingress/session",slug=slug)["session"]
+              path=info.get("ingress_url","").rstrip("/")
+              helper.check(bool(re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_.=-]+",path)),"Unexpected ingress path.")
+              req=urllib.request.Request(h.origin+path+"/",headers={"Cookie":"ingress_session="+session})
+              with helper.HTTP.open(req,timeout=15) as response:
+                  helper.check(response.status==200 and "photoframe" in response.read(40000).decode(errors="ignore").lower(),"PhotoFrame page did not load.")
+              print("PF_SIDEBAR_DONE page=200 no_restart=true",flush=True)
+          except Exception as exc:
+              print("PF_SIDEBAR_ERROR",phase,type(exc).__name__,str(exc) if type(exc) is helper.DeploymentError else "",flush=True)
+              raise SystemExit(1)
+          finally:
+              if h: h.close()
+          PY
