@@ -56,24 +56,27 @@ jobs:
                   except RuntimeError:
                       sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
                   op=urllib.request.build_opener(NoRedirect())
-                  req=urllib.request.Request(origin+ep+"api/state",headers={"Cookie":"ingress_session="+sess})
-                  with op.open(req,timeout=20) as response:
-                      d=json.load(response)
-                  info_fields={"version":info.get("version"),"mode":d.get("published_mode"),
-                               "published_at":d.get("published_at"),"last_sent":d.get("seeed",{}).get("last_sent")}
-                  print("OWNED_AUTO_FRAME_SAFE",json.dumps(info_fields),flush=True)
-                  if info.get("version") not in ("0.1.17",):
-                      return
-                  req=urllib.request.Request(origin+ep+"api/seeed-playlist-check",data=b"{}",
-                      headers={"Cookie":"ingress_session="+sess,"Content-Type":"application/json","X-PhotoFrame-Request":d["session"]},method="POST")
-                  try:
-                      with op.open(req,timeout=80) as res: result=json.load(res)
-                  except urllib.error.HTTPError as e:
-                      print("OWNED_AUTO_READ_UNAVAILABLE",e.code,flush=True);return
-                  fields=("own_count","active_count","own_latest","own_asset_matches","own_e6","own_resolution_800x480","active_latest","active_e6","active_resolution_800x480","active_playlist_matches","active_previous_managed","active_latest_same_asset","active_latest_same_page","device_matches","last_seen")
-                  safe={k:y for k,y in result.items() if k in fields and (y is None or type(y) in (bool,int)
-                        or isinstance(y,str) and re.fullmatch(r"[a-z_]{1,80}",y))}
-                  print("OWNED_AUTO_DELIVERY_SAFE",json.dumps(safe),flush=True)
+                  for attempt in range(7):
+                      if attempt: time.sleep(7)
+                      req=urllib.request.Request(origin+ep+"api/state",headers={"Cookie":"ingress_session="+sess})
+                      with op.open(req,timeout=20) as response:
+                          d=json.load(response)
+                      info_fields={"version":info.get("version"),"mode":d.get("published_mode"),
+                                   "published_at":d.get("published_at"),"last_sent":d.get("seeed",{}).get("last_sent"),"error":str(d.get("seeed",{}).get("error") or "")[:100],"busy":d.get("seeed",{}).get("busy"),"delivery_note":d.get("seeed",{}).get("delivery_note")}
+                      print("OWNED_AUTO_FRAME_SAFE",json.dumps(info_fields),flush=True)
+                      if info.get("version") not in ("0.1.17",):
+                          return
+                      req=urllib.request.Request(origin+ep+"api/seeed-playlist-check",data=b"{}",
+                          headers={"Cookie":"ingress_session="+sess,"Content-Type":"application/json","X-PhotoFrame-Request":d["session"]},method="POST")
+                      try:
+                          with op.open(req,timeout=80) as res: result=json.load(res)
+                      except urllib.error.HTTPError as e:
+                          print("OWNED_AUTO_READ_UNAVAILABLE",e.code,flush=True); continue
+                      fields=("own_count","active_count","own_latest","own_asset_matches","own_e6","own_resolution_800x480","active_latest","active_e6","active_resolution_800x480","active_playlist_matches","active_previous_managed","active_latest_same_asset","active_latest_same_page","device_matches","last_seen")
+                      safe={k:y for k,y in result.items() if k in fields and (y is None or type(y) in (bool,int)
+                            or isinstance(y,str) and re.fullmatch(r"[a-z_]{1,80}",y))}
+                      print("OWNED_AUTO_DELIVERY_SAFE",json.dumps(safe),flush=True)
+                      if safe.get("active_latest") is True and safe.get("active_count")==1 and safe.get("own_count")==1: return
               finally:
                   sock.close()
           main()
