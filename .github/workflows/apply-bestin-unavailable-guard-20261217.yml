@@ -1,0 +1,168 @@
+name: Verify BESTIN usage during unavailable and recovery
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply-bestin-unavailable-guard-20261217.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def layout(domain):
+              d=ws(domain+"/configuration/get")
+              d.pop("installed_version",None)
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          more=layout("dwains_more")
+          manager=api("/api/dwain_addon/layout")
+          assert manager.get("target")=="dwains_more"
+          target="2d8860fc77a96aa3f9f87ff6ec31525745987175"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          print("BEFORE_MORE_LAYOUT",more,flush=True)
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          assert b"_energyHourlyDays" in served and b"result?.incomplete" in served and b"DD_MORE_ENERGY_SECTION_V1" in served and b"DD_MORE_CO2_24H_V1" in served and b'["gas","' not in served and b"DD_MORE_WIRYE_RATE_202610" in served and b"DD_MORE_ENERGY_COST_V1" in served and b"DD_MORE_ENERGY_V1" in served and b"DD_MORE_INDEPENDENT_SCROLL_V1" in served and b"DD_MORE_ROOM_MOTION_V2" in served
+          assert b"dwains-more-5148f987.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-5148f987.js")==served
+          import subprocess
+          with open("/tmp/more-energy-check.js","wb") as f:f.write(served)
+          subprocess.run(["node","--check","/tmp/more-energy-check.js"],check=True)
+          api("/api/services/dwains_more/reload",{})
+          assert more==layout("dwains_more")
+          assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("ENERGY_BUNDLE_VERIFIED_RELOADED_LAYOUT_UNCHANGED",flush=True)
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > energy-verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+          const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();
+            await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first(),card=root.locator('.dd-energy-room');
+            await card.waitFor({state:'visible',timeout:45000});
+            await card.click();
+            await root.locator('.dd-energy-graph').last().waitFor({state:'visible',timeout:30000});
+            const attached=await root.evaluate(e=>typeof e._energyHourlyDays==='function'&&performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-5148f987.js')));
+            assert(attached,'expected live fixed frontend asset');
+            await root.locator('.dd-energy-totals').last().locator('strong').last().filter({hasText:/[0-9]/}).waitFor({state:'visible',timeout:30000});
+            const verified=await root.evaluate(async e=>{
+              const defs=e._energyDefs(),ids=defs.map(d=>e._energyId(d[0]));
+              const date=e._energyDate(),start=Date.parse(e._energyStart(date.y,date.m));
+              const data=await e._hass.callWS({type:"recorder/statistics_during_period",start_time:new Date(start-3600000).toISOString(),end_time:new Date().toISOString(),statistic_ids:ids,period:"hour",types:["state","change"]});
+              const cards=[...e.shadowRoot.querySelectorAll('.dd-energy-graph')];
+              return defs.map(([k,name,ic,color,unit,rt,dec],i)=>{
+                const rows=data[ids[i]].filter(x=>x.state!=null).sort((a,b)=>a.start-b.start),s=e._energySummary(k);
+                const first=rows.find(r=>+r.start<start),last=rows.at(-1);
+                const want=last.state-first.state;
+                const actual=cards[i].querySelectorAll('.dd-energy-totals strong')[1].innerText.split(' ')[0];
+                const forecast=cards[i].querySelector('.dd-energy-forecast strong').innerText;
+                const range=rows.filter(x=>x.start>=Date.parse(e._energyStart(date.y,date.m,15)) && x.start<Date.parse(e._energyStart(date.y,date.m,16)));
+                const prev=rows.filter(x=>x.start<range[0]?.start).at(-1);
+                const repairedDay=e._energyRows(k).find(r=>r.start===Date.parse(e._energyStart(date.y,date.m,15)));
+                return {key:k,month:s.month,want:+want.toFixed(dec),visible:actual,forecast,
+                  repairedDay:repairedDay?.change,expectedDay:range.at(-1)?.state-prev?.state,
+                  allNonnegative:e._energyRows(k).every(r=>r.change!==null&&r.change>=0)};
+              });
+            });
+            for(const r of verified){
+              assert(r.month!==null&&r.month>=0&&r.allNonnegative);
+              assert(Math.abs(r.month-r.want)<0.001,JSON.stringify(r));
+              assert(Math.abs(Number(r.visible)-r.want)<0.001);
+              assert(Math.abs(r.repairedDay-r.expectedDay)<0.001);
+              assert(/원$/.test(r.forecast));
+            }
+            const tab=root.getByRole('button',{name:'월별',exact:true});await tab.click();
+            await root.locator('.dd-energy-chart').last().waitFor({state:'visible'});
+            const unavailable=await root.evaluate(e=>{
+              const b=Date.parse('2026-01-01T15:00:00Z'),h=3600000;
+              const at=(i,state,change)=>({start:b+i*h,state,change});
+              const rows=[at(-1,100,0),at(0,103,3),at(1,'unavailable',-800),at(2,null,12000)];
+              const outage=e._energyHourlyDays(rows,b,b+3*h);
+              const recovered=e._energyHourlyDays([...rows,at(3,106,-800),at(4,107,1)],b,b+5*h);
+              const overnight=e._energyHourlyDays([...rows,at(24,111,-800)],b,b+25*h);
+              return {outage:outage.total,pending:outage.incomplete,recovered:recovered.total,
+                overnight:overnight.total,dailyUnknown:overnight.days.every(g=>g.change===null)};
+            });
+            assert.deepEqual(unavailable,{outage:3,pending:true,recovered:7,overnight:11,dailyUnknown:true});
+            console.log('BESTIN_UNAVAILABLE_GUARD_VERIFIED',JSON.stringify(unavailable));
+            const monthly=await root.evaluate(e=>e._energyDefs().map(([k])=>e._energyRows(k,'month').at(-1)?.change));
+            assert(verified.every((r,i)=>Math.abs(r.month-monthly[i])<0.01));
+            console.log('BESTIN_DASHBOARD_VERIFIED',JSON.stringify(verified.map(r=>({key:r.key,month:r.want,dec15:+r.repairedDay.toFixed(3),forecast:r.forecast}))));
+          }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node energy-verify.cjs
