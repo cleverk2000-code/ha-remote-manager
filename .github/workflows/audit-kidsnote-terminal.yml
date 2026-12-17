@@ -1,0 +1,56 @@
+name: Audit safe Kidsnote maintenance shell
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-kidsnote-terminal.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q websocket-client==1.8.0
+      - name: Check no backup checkpoint or storage changes
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import base64,importlib.util,json,re,urllib.request,websocket
+          spec=importlib.util.spec_from_file_location("d","scripts/deploy-dwain-liquid.py")
+          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          h=m.HA()
+          tty=None
+          try:
+              info=h.call("supervisor/ingress/info",slug="core_ssh")
+              sess=h.call("supervisor/ingress/session",slug="core_ssh")["session"]
+              root=info["ingress_url"].rstrip("/")
+              assert info["state"]=="started" and re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_.=-]+",root)
+              cookie="ingress_session="+sess
+              auth=urllib.request.Request(h.origin+root+"/token",headers={"Cookie":cookie})
+              with m.HTTP.open(auth,timeout=12) as r:
+                  token=json.load(r).get("token","")
+              tty=websocket.create_connection(h.origin.replace("https://","wss://",1)+root+"/ws",
+                    origin=h.origin, cookie=cookie, subprotocols=["tty"], timeout=12,redirect_limit=0)
+              tty.send_binary(json.dumps({"AuthToken":token,"columns":200,"rows":32}).encode())
+              sh='test -f /config/.storage/marketplace.repositories && printf "KN_T% s\\n" "TY_STORE_OK"; test -f /media/nas_photo/Kidsnote/status.json && printf "KN_T% s\\n" "TY_STATUS_PRESENT"; if test -e /media/nas_photo/Kidsnote/checkpoint.json; then printf "KN_T% s\\n" "TY_CHECKPOINT_PRESENT"; else printf "KN_T% s\\n" "TY_CHECKPOINT_ABSENT"; fi; command -v python3 >/dev/null && printf "KN_T% s\\n" "TY_PYTHON"; command -v jq >/dev/null && printf "KN_T% s\\n" "TY_JQ"; printf "KN_T% s\\n" "TY_DONE"'
+              sh=sh.replace('% s','%s')
+              tty.send_binary(b"0"+sh.encode()+b"\r")
+              buf=""
+              for _ in range(55):
+                  v=tty.recv()
+                  if isinstance(v,bytes) and v[:1]==b"0":
+                      buf+=v[1:].decode(errors="replace")
+                      if "KN_TTY_DONE" in buf: break
+              results=sorted(set(re.findall(r"KN_TTY_[A-Z_]+",buf)))
+              print("KN_TTY_CHECK",json.dumps(results),flush=True)
+              assert "KN_TTY_STORE_OK" in results and "KN_TTY_STATUS_PRESENT" in results and "KN_TTY_CHECKPOINT_ABSENT" in results
+          except Exception as e:
+              print("KN_TTY_FAILURE",type(e).__name__,e.code if isinstance(e,m.CommandError) else "",flush=True)
+              raise SystemExit(1)
+          finally:
+              if tty: tty.close()
+              h.close()
+          PY
