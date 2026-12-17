@@ -1,0 +1,61 @@
+name: Hide two Home Assistant sidebar entries for the owner
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/hide-dwain-manager-media-sidebar.yml']
+permissions:
+  contents: read
+jobs:
+  visibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q websocket-client==1.8.0
+      - name: Update only the owner's sidebar visibility preferences
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import importlib.util
+          spec=importlib.util.spec_from_file_location("helper","scripts/deploy-dwain-liquid.py")
+          helper=importlib.util.module_from_spec(spec); spec.loader.exec_module(helper)
+          h=None
+          phase="connect"
+          try:
+              h=helper.HA()
+              phase="preflight"
+              user=h.call("auth/current_user")
+              helper.check(user.get("is_owner") is True,"The authenticated HA account is not the owner.")
+              panels=h.call("get_panels")
+              managers=[]
+              for slug,panel in panels.items():
+                  label=(slug+" "+str(panel.get("title") or "")).casefold()
+                  if ("dwain" in label or "드웨인" in label) and ("manager" in label or "매니저" in label):
+                      managers.append(slug)
+              helper.check(len(managers)==1 and "media-browser" in panels,"Could not uniquely identify Dwain Manager and Media.")
+              targets=[managers[0],"media-browser"]
+              helper.check("local_photoframe" not in targets,"Unexpected target.")
+              print("SIDEBAR_TARGETS "+",".join(targets),flush=True)
+              old=h.call("frontend/get_user_data",key="sidebar").get("value")
+              helper.check(old is None or isinstance(old,dict),"Unexpected saved sidebar format.")
+              updated=dict(old or {})
+              hidden=updated.get("hiddenPanels",[])
+              helper.check(isinstance(hidden,list) and all(isinstance(x,str) for x in hidden),"Unexpected hidden panels format.")
+              updated["hiddenPanels"]=hidden+[x for x in targets if x not in hidden]
+              phase="save"
+              if old!=updated:
+                  h.call("frontend/set_user_data",key="sidebar",value=updated)
+              phase="verify"
+              actual=h.call("frontend/get_user_data",key="sidebar").get("value")
+              helper.check(actual==updated and set(targets).issubset(actual["hiddenPanels"]),"Sidebar preference did not persist.")
+              live=h.call("get_panels")
+              helper.check(all(t in live for t in targets) and ("local_photoframe" in live)==("local_photoframe" in panels),"Unexpected panel registration change.")
+              print("SIDEBAR_DONE owner=true only_two_hidden=true panels_intact=true",flush=True)
+          except Exception as exc:
+              print("SIDEBAR_ERROR",phase,type(exc).__name__,str(exc) if type(exc) is helper.DeploymentError else getattr(exc,"code",""),flush=True)
+              raise SystemExit(1)
+          finally:
+              if h: h.close()
+          PY
