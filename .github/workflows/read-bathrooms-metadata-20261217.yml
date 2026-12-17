@@ -1,0 +1,73 @@
+name: Read paired bathroom automation metadata
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-bathrooms-metadata-20261217.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit,urlencode,quote
+          from datetime import datetime,timezone,timedelta
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(p):
+           with op.open(urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"}),timeout=18) as x:return json.load(x)
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=12,suppress_origin=True,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          counter=0
+          def req(t,**kw):
+           global counter
+           counter+=1
+           w.send(json.dumps(dict(id=counter,type=t,domain="automation",item_id="1795960755275",**kw)))
+           while True:
+            m=json.loads(w.recv())
+            if m.get("id")==counter:
+             if not m.get("success"):raise RuntimeError(m.get("error",{}).get("code"))
+             return m.get("result")
+          import re
+          from collections import Counter
+          aid="automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          cfg=get("/api/config/automation/config/1795960755275")
+          st=get("/api/states/"+aid)
+          out("BATH_CONFIG",dict(active=st.get("state")=="on",matches=str(st["attributes"].get("id"))=="1795960755275",trace=cfg.get("trace"),mode=cfg.get("mode")))
+          def inspect(y):
+           if isinstance(y,dict):
+            for k,v in y.items():
+             if k in ("variables","trigger_variables") and isinstance(v,dict):
+              for k1,v1 in v.items():
+               if isinstance(v1,str) and ("hwajangsil" in v1 or "anbanghwajangsil" in v1) and ("('light." in v1 or "light." in v1 or "binary_sensor." in v1) and ("hour" in v1 or "1200" in v1 or " + 15" in v1 or "is_manual" in v1):
+                vals=sorted(set(re.findall(r"(?:light|binary_sensor)\.[a-z_0-9]*hwajangsil[a-z_0-9]*",v1)))
+                if len(vals)<=3:
+                 out("BATH_RULE",dict(key=k1,refs=vals,terms=sorted(set(re.findall(r"[0-9]+ <= now\(\)\.hour < [0-9]+|\+ [0-9]+|manual|auto[12]",v1))),night=re.findall(r"else \['(light\.[a-z0-9_]*hwajangsil[a-z0-9_]*)'\]",v1)))
+             if isinstance(v,(dict,list)):inspect(v)
+           elif isinstance(y,list):
+            for v in y:inspect(v)
+          tr=cfg.get("triggers",cfg.get("trigger",[]))
+          for t in tr:
+           ids=t.get("entity_id",[])
+           ids=[ids] if isinstance(ids,str) else ids
+           if not isinstance(ids,list):continue
+           refs=[i for i in ids if "hwajangsil" in i]
+           if refs:out("BATH_TRIG",dict(entities=refs,source=t.get("from"),target=t.get("to"),sec=t.get("for")))
+          inspect(cfg)
+          raw=json.dumps(cfg)
+          out("BATH_REFS",sorted(set(re.findall(r"(?:light|binary_sensor)\.[a-z_0-9]*hwajangsil[a-z_0-9]*",raw))))
+          out("BATH_TAGS",dict(terms=sorted(set(re.findall(r"[0-9]+ <= now\(\)\.hour < [0-9]+|\+ [0-9]+|manual_until|auto[12]|away_active|away_light_only|away_processing",raw))),trace_count=len(req("trace/list"))))
+          w.close()
+          PY
