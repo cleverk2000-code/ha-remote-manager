@@ -1,0 +1,56 @@
+name: Install signed Slideshow 2.7.11 on authorized Y700
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/install-y700-ha-voice-2-7-11.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Install and verify version without playback or settings changes
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data,timeout):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=timeout) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          def status():
+              s=call("status",{},25)
+              assert s["model"]=="TB320FC" and s["hardware_serial"]=="HA1XEY3J","Wrong tablet"
+              return s.get("slideshow")
+          before=status()
+          assert before in {"versionName=2.7.8","versionName=2.7.9","versionName=2.7.10","versionName=2.7.11"},"Refusing to overwrite unexpected version"
+          print("VERIFIED_BEFORE",before)
+          if before!="versionName=2.7.11":
+              try:
+                  result=call("install_apk",{"version":"2.7.11","confirm":True},175)
+                  assert result.get("installed") is True,"Installer did not confirm success"
+              except (TimeoutError,urllib.error.URLError) as e:
+                  if getattr(e,"code",None) in {401,403,404}:raise
+                  print("INSTALL_RESPONSE_UNCERTAIN_VERIFYING")
+          for i in range(4):
+              try:
+                  if status()=="versionName=2.7.11":
+                      print("VERIFIED_DEVICE_APP_VERSION 2.7.11")
+                      break
+              except (TimeoutError,urllib.error.URLError):pass
+              time.sleep(5)
+          else:raise RuntimeError("2.7.11 not verified")
+          PY
