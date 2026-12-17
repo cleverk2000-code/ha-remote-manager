@@ -64,7 +64,7 @@ jobs:
                   print("OWNED_AUTO_FRAME_SAFE",json.dumps(info_fields),flush=True)
                   if info.get("version") not in ("0.1.16",):
                       return
-                  req=urllib.request.Request(origin+ep+"api/seeed-owned-auto-check",data=b"{}",
+                  req=urllib.request.Request(origin+ep+"api/seeed-direct-scope",data=b"{}",
                       headers={"Cookie":"ingress_session="+sess,"Content-Type":"application/json","X-PhotoFrame-Request":d["session"]},method="POST")
                   try:
                       with op.open(req,timeout=80) as res: result=json.load(res)
@@ -72,7 +72,8 @@ jobs:
                       print("OWNED_AUTO_READ_UNAVAILABLE",e.code,flush=True);return
                   fields=("state","pending","last_automatic","assigned_at","confirmed_at","mode",
                           "device_render_verified","snapshot_matches","workspace_matches",
-                          "original_manual_unchanged","last_device_contact","contact_after_assignment")
+                          "original_manual_unchanged","last_device_contact","contact_after_assignment",\
+                          "known_sources","member_count","position","pending_deploy","workspace_id_matches")
                   safe={k:y for k,y in result.items() if k in fields and (y is None or type(y) in (bool,int)
                         or isinstance(y,str) and re.fullmatch(r"[0-9A-Za-z_:+.TZ-]{1,80}",y))}
                   print("OWNED_AUTO_DELIVERY_SAFE",json.dumps(safe),flush=True)
