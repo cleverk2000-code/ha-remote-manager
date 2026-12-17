@@ -122,14 +122,15 @@ jobs:
               }
               console.log("Y700_LOCK_AFTER",JSON.stringify({locked:showing(lk),stable:stable(lk),awake:true}));
               if(showing(lk)||!stable(lk))return;
-              const app="cc.seeed.seeedash";
+              const app="com.android.chrome";
               const installed=await probe("pm path "+app+" | grep -o '^package:'");
-              if(!match(installed,/^package:$/)){ console.log("SEED_APP_UNAVAILABLE");return; }
-              await probe("monkey -p "+app+" -c android.intent.category.LAUNCHER 1",3200);
+              if(!match(installed,/^package:$/)){ console.log("SEED_BROWSER_UNAVAILABLE");return; }
+              const target="https://sensecraft.seeed.cc/hmi/device/20246434";
+              await probe("am start -a android.intent.action.VIEW -d "+target+" -c android.intent.category.BROWSABLE -p "+app,3800);
               const xf="/data/local/tmp/pf-see-refresh-verify.xml";
               const xdump=async()=>{
-                const focus=await probe("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | grep -o 'cc[.]seeed[.]seeedash/'",1600);
-                if(!match(focus,/^cc\.seeed\.seeedash\/$/))return [];
+                const focus=await probe("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | grep -o 'com[.]android[.]chrome/'",1600);
+                if(!match(focus,/^com\.android\.chrome\/$/))return [];
                 const o=await probe("uiautomator dump "+xf+" >/dev/null 2>&1 && sed 's/></>\\n</g' "+xf+"; rm -f "+xf,4500);
                 return o.split("\n").map(l=>l.match(/<node [^>]+>/)?.[0]).filter(Boolean).map(t=>({
                   text:(t.match(/\btext="([^"]*)"/)||[])[1]||"",
@@ -143,6 +144,7 @@ jobs:
               let nodes=await xdump();
               const settings=x=>/^(?:Device Settings|기기 설정|설정|Settings)$|(?:device_settings|iv_setting|btn_setting|top_settings|settings_button)/i.test(x.text)||/^(?:Device Settings|기기 설정|설정|Settings)$|(?:device_settings|iv_setting|btn_setting|top_settings|settings_button)/i.test(x.desc)||/(?:device_settings|iv_setting|btn_setting|top_settings|settings_button)/i.test(x.resource);
               let option=nodes.find(settings);
+              console.log("SEED_BROWSER_PAGE",JSON.stringify({nodes:nodes.length,correctTarget:nodes.some(x=>/sensecraft[.]seeed[.]cc/.test(label(x))),knownDevice:nodes.some(x=>/전자액자|E1002|Apply|적용/.test(label(x))),needSignIn:nodes.some(x=>/^(?:Sign in|로그인|Log in)$/i.test(x.text))}));
               if(!option){
                 const t=nodes.find(x=>/(?:전자액자|reTerminal E1002)/i.test(label(x))&&x.b.length===4);
                 if(await tap(t)){nodes=await xdump();option=nodes.find(settings);}
