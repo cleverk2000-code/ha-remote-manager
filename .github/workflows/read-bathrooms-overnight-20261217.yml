@@ -1,0 +1,205 @@
+name: Read paired bathroom overnight timing
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-bathrooms-overnight-20261217.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit,urlencode,quote
+          from datetime import datetime,timezone,timedelta
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(p):
+           with op.open(urllib.request.Request(base+p,headers={"Authorization":"Bearer "+token,"Accept":"application/json"}),timeout=18) as x:return json.load(x)
+          def out(k,x):print(k,json.dumps(x,ensure_ascii=False),flush=True)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=12,suppress_origin=True,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          counter=0
+          def req(t,**kw):
+           global counter
+           counter+=1
+           w.send(json.dumps(dict(id=counter,type=t,domain="automation",item_id="1795960755275",**kw)))
+           while True:
+            m=json.loads(w.recv())
+            if m.get("id")==counter:
+             if not m.get("success"):raise RuntimeError(m.get("error",{}).get("code"))
+             return m.get("result")
+          from collections import Counter
+          from statistics import median
+          import re
+          zone=timezone(timedelta(hours=9))
+          begin=datetime(2026,12,16,23,17,38,tzinfo=zone)
+          finish=datetime(2026,12,17,8,40,0,tzinfo=zone)
+          lo,hi=begin.timestamp(),finish.timestamp()
+          auto="automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"
+          rooms={
+           "master":("binary_sensor.anbang_hwajangsilmosyeonsenseo_presence","light.anbanghwajangsiljeondeung_switch"),
+           "common":("binary_sensor.hwajangsilmosyeonsenseo_presence","light.bogdo_hwajangsiljeondeung_switch")}
+          def ts(x):
+           if x is None:return None
+           try:return float(x)
+           except (ValueError,TypeError):return datetime.fromisoformat(str(x).replace("Z","+00:00")).timestamp()
+          def stats(vals):
+           if not vals:return {"n":0}
+           return {"n":len(vals),"median_s":round(median(vals),3),"max_s":round(max(vals),3),"over_1s":sum(v>1 for v in vals),"over_2s":sum(v>2 for v in vals)}
+          def aslist(v):return v if isinstance(v,list) else [v]
+          def field(obj):return obj if isinstance(obj,dict) else {}
+          def query(kind,ent):
+           key="filter_entity_id" if kind=="history/period" else "entity"
+           return get("/api/"+kind+"/"+quote(begin.astimezone(timezone.utc).isoformat(),safe="")+"?"+urlencode({key:ent,"end_time":finish.astimezone(timezone.utc).isoformat()}))
+          def history(ent):
+           seq=[]
+           for g in query("history/period",ent):
+            for x in g:
+             if x.get("entity_id",ent)!=ent:continue
+             stamp=ts(x.get("last_changed") or x.get("last_updated"))
+             if stamp and stamp<=hi:
+              seq.append((max(lo,stamp),x["state"],field(x.get("context")),ent))
+           res=[]
+           for row in sorted(seq,key=lambda a:a[0]):
+            if not res or row[1]!=res[-1][1]:res.append(row)
+           return res
+          def logs(ent):
+           data=query("logbook",ent)
+           return [(ts(row["when"]),row) for row in data if row.get("entity_id")==ent and row.get("when") and lo<=ts(row["when"])<=hi]
+          def prev(seq,t):
+           a=[row for row in seq if row[0]<t]
+           return a[-1] if a else (None,None,{},None)
+          def info(x):
+           timestamp=field(x.get("timestamp"))
+           return ts(timestamp.get("start") or x.get("start") or (None if timestamp else x.get("timestamp")))
+          def listed_ids(x):
+           result=[]
+           for item in aslist(x):
+            if isinstance(item,str):result.extend([v.strip() for v in item.split(",")])
+           return set(result)
+          def main():
+           cfg=get("/api/config/automation/config/1795960755275")
+           raw=json.dumps(cfg)
+           st=get("/api/states/"+auto)
+           assert st.get("state")=="on" and str(st["attributes"].get("id"))=="1795960755275"
+           assert all(v in raw for v in ("+ 15","+ 1200","manual_until","7 <= now().hour < 21"))
+           lamps={x for s,l in rooms.values() for x in (l,l+"_2")}
+           assert all(l in raw for l in lamps)
+           assert all(s in raw and "else ['"+l+"']" in raw for s,l in rooms.values())
+           calls=[];trace_count=0;trace_skipped=0
+           try:
+            tracelist=req("trace/list")
+            for entry in tracelist:
+             s=info(entry)
+             if s is not None and not lo<=s<=hi:continue
+             try:
+              t=req("trace/get",run_id=entry["run_id"])
+              stamp=info(t)
+              if stamp is not None and not lo<=stamp<=hi:continue
+              trace_count+=1
+              for key,rows in t.get("trace",{}).items():
+               for row in rows:
+                if not row.get("timestamp"):continue
+                time=ts(row["timestamp"])
+                if not lo<=time<=hi:continue
+                p=field(field(row.get("result")).get("params"))
+                service=p.get("service")
+                if service not in ("turn_on","turn_off","light.turn_on","light.turn_off"):continue
+                if p.get("domain") not in ("light","homeassistant") and not service.startswith("light."):continue
+                ids=set()
+                for v in (p.get("target"),p.get("service_data")):
+                 ids.update(listed_ids(field(v).get("entity_id")))
+                if ids & lamps: calls.append((time,"on" if service.endswith("_on") else "off",ids & lamps,field(t.get("context")).get("id")))
+             except Exception:trace_skipped+=1
+           except Exception:trace_skipped+=1
+           w.close()
+           out("BATH_CHECK",{"window":"23:17:38-08:40 KST","active":True,"auto_sec":15,"manual_sec":1200,"day":"07-21","trace_count":trace_count,"trace_errors":trace_skipped,"bathroom_calls":len(calls)})
+           for label,(sensor,night) in rooms.items():
+            lights=[night,night+"_2"]; cnt=Counter(); states={e:history(e) for e in [sensor]+lights};book={}
+            for ent in [sensor]+lights:
+             try:book[ent]=logs(ent)
+             except Exception:book[ent]=[];cnt["logbook_fetch_errors"]+=1
+            def who(row):
+             t,st,ctx,ent=row
+             source=[r for z,r in book[ent] if abs(t-z)<0.08 and r.get("state")==st]
+             if ctx.get("user_id") or any(x.get("context_user_id") or x.get("context_domain") in ("scene","script") or (x.get("context_domain")=="automation" and x.get("context_entity_id") not in (None,auto)) for x in source):return "other"
+             if any(x.get("context_entity_id")==auto for x in source):return "automatic"
+             for tm,kind,targets,ref in calls:
+              if ent in targets and kind==st and tm-0.002<=t<=tm+8 and ref and ref in (ctx.get("id"),ctx.get("parent_id")):return "automatic"
+             return "unattributed"
+            def can_pair(t,report):
+             matches=[t0 for t0,kind,ids,c in calls if kind==report[1] and report[3] in ids and t<=t0<=report[0]+0.002]
+             if len(matches)==1:return matches[0]
+            sensors=states[sensor]
+            samples=[];lag=[];call_a=[];call_b=[];off_a=[];off_b=[];manual=[];both=[]
+            cnt["sensor_logbook"]=len(book[sensor])
+            cnt["lamp_logbook"]=sum(len(book[l]) for l in lights)
+            cnt["invalid_edges"]=sum(1 for e in states for row in states[e] if row[1] not in ("on","off"))
+            for i,(cur,st,ctx,_) in enumerate(sensors):
+             if not i or cur<=lo or st not in ("on","off"):continue
+             if sensors[i-1][1] not in ("on","off"):
+              cnt["sensor_recovery_excluded"]+=1;continue
+             stop=sensors[i+1][0] if i+1<len(sensors) else hi
+             curr={e:prev(states[e],cur) for e in lights}
+             changes=sorted([r for e in lights for r in states[e] if cur<=r[0]<stop],key=lambda r:r[0])
+             if st=="on":
+              cnt["sensor_on"]+=1
+              if any(row[1]!="off" for row in curr.values()):cnt["on_already_lit_or_unknown"]+=1;continue
+              expected=lights if 7<=datetime.fromtimestamp(cur,zone).hour<21 else [night]
+              hits=[r for r in changes if r[1]=="on" and r[3] in expected and r[0]-cur<8]
+              if not hits:cnt["on_no_nearby_report"]+=1;continue
+              first=hits[0]
+              if changes[0]!=first or who(first)!="automatic":
+               cnt["on_other_or_unclear"]+=1;continue
+              samples.append(first[0]-cur)
+              cnt["day" if len(expected)==2 else "night"]+=1
+              if len(expected)==2:
+               if {r[3] for r in hits if who(r)=="automatic"}==set(expected):both.append(max(r[0]-cur for r in hits))
+               else:cnt["second_lamp_unclear"]+=1
+              call=can_pair(cur,first)
+              if call is not None:
+               call_a.append(call-cur);call_b.append(first[0]-call)
+             else:
+              cnt["sensor_off"]+=1
+              lit=[r for r in curr.values() if r[1]=="on"]
+              if not lit:cnt["off_already_dark"]+=1;continue
+              if any(r[1] not in ("on","off") for r in curr.values()):cnt["off_unknown"]+=1;continue
+              owners={who(r) if r[0]>lo else "unattributed" for r in lit}
+              if owners!={"automatic"}:
+               cnt["off_nonauto_or_unclear"]+=1
+               if stop-cur>=1205 and not changes:cnt["over20min_nonauto_or_unclear_still_on"]+=1
+               if changes and changes[0][1]=="off" and who(changes[0])=="automatic" and 1199<=changes[0][0]-cur<=1220:manual.append(changes[0][0]-cur)
+               continue
+              if stop-cur<15:
+               cnt["off_reentry_or_end_before_delay"]+=1;continue
+              if not changes:
+               if stop-cur<20:cnt["off_insufficient_after_delay"]+=1
+               else:cnt["off_continuous_lit_after20s"]+=1
+               continue
+              first=changes[0]
+              if first[1]!="off" or who(first)!="automatic" or first[0]<cur+14.75:
+               cnt["off_override_or_ambiguous"]+=1;continue
+              lag.append(first[0]-cur)
+              if not all(any(r[1]=="off" and r[3]==e[3] and r[0]<=cur+20 for r in changes) for e in lit):cnt["off_not_all_confirmed_by20s"]+=1
+              call=can_pair(cur,first)
+              if call is not None:
+               off_a.append(call-cur);off_b.append(first[0]-call)
+            out("BATH_RESULT",dict(room=label,counts=cnt,first_on=stats(samples),all_day_on=stats(both),motion_to_call=stats(call_a),call_to_on=stats(call_b),vacancy_to_off=stats(lag),after_15s=stats([v-15 for v in lag]),vacancy_to_call=stats(off_a),call_to_off=stats(off_b),possible_manual=stats(manual)))
+          try:main()
+          except Exception as err:
+           import traceback
+           out("BATH_FAILURE",{"kind":type(err).__name__,"line":traceback.extract_tb(err.__traceback__)[-1].lineno})
+           raise SystemExit(1)
+          PY
