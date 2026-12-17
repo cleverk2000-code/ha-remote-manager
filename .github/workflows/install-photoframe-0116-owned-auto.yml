@@ -1,0 +1,270 @@
+name: Install and check recurring exact-slot E1002 delivery
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/install-photoframe-0116-owned-auto.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-one-time-diagnostic
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install --quiet websocket-client==1.8.0 PyYAML==6.0.3
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import base64, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          import websocket, yaml
+          
+          def make_package():
+              buf=io.BytesIO()
+              with tarfile.open(fileobj=buf,mode="w:gz") as tar:
+                  for path, value in FILES.items():
+                      assert path in EXPECTED_FILES
+                      data=base64.b64decode(value,validate=True)
+                      assert hashlib.sha1(("blob "+str(len(data))).encode()+b"\0"+data).hexdigest()==EXPECTED_FILES[path]
+                      if path.endswith(".py"):
+                          compile(data,path,"exec")
+                      elif path == "config.yaml":
+                          cfg=yaml.safe_load(data)
+                          assert cfg["slug"]=="photoframe" and cfg["version"]=="0.1.16" and cfg["ingress"] is True and cfg["ports"]=={"8100/tcp":None}
+                      member=tarfile.TarInfo(path)
+                      member.mode=0o644
+                      member.size=len(data)
+                      tar.addfile(member,io.BytesIO(data))
+              return buf.getvalue()
+          
+          from pathlib import Path
+          EXPECTED_FILES={"config.yaml":"5c14fc3e7d6a312bd5ec66e8a59c94a8104cea40","src/main.py":"f8c9f0bc0ef099120dbafa8157d1d3f836f5f970","src/seeed.py":"d6ce975440a193efd1ceb797c5f3f324b77fe870","src/seeed_owned_auto.py":"c56281fe535de0885a6d82f172f47ea42a236381"}
+          FILES=json.loads(Path(".github/scripts/photoframe_0116_seeed_owned_auto_payload.json").read_text())
+          assert set(FILES)==set(EXPECTED_FILES)
+          package=make_package()
+          def smoke_auto_sender():
+              import copy, types
+              mk=types.SimpleNamespace
+              stubs={}
+              for name in ("seeed","seeed_art_canary","seeed_membership","seeed_workspace_scratch"):
+                  stubs[name]=types.ModuleType(name)
+              sd=stubs["seeed"]
+              sd.DeliveryError=ValueError
+              sd.V2="/api/"
+              sd.E1002_DITHER=3
+              sd.E1002_RESOLUTION="800x480"
+              sd.PAGE_PROFILE="profile"
+              sd._asset_id=lambda x: "b"*64 if x=="https://oss.example/b" else None
+              sd._page_meta=sd._epoch=sd.rows_for=lambda x:x
+              sd.upload=sd.request=lambda *a,**k:None
+              stubs["seeed_art_canary"].RECEIPT="local.json"
+              for f in ("as_list","normalized","write_receipt"):
+                  setattr(stubs["seeed_art_canary"],f,lambda *a:None)
+              stubs["seeed_membership"]._num=lambda x,**k:x
+              stubs["seeed_workspace_scratch"]._put=lambda *a:None
+              old={k:sys.modules.get(k) for k in stubs}
+              sys.modules.update(stubs)
+              try:
+                  m=types.ModuleType("sender_under_test")
+                  exec(compile(base64.b64decode(FILES["src/seeed_owned_auto.py"]),"<sender>","exec"),m.__dict__)
+                  class App:
+                      def __init__(self):
+                          self.data={"device_id":"123","key":"mock","mac":"mock"}
+                          self.busy=False
+                          self.failures=self.retry=0
+                      def save(self): pass
+                  old_asset="a"*64
+                  new_asset="b"*64
+                  def setup(change_manual=False, delayed=False):
+                      a=App()
+                      calls=[]
+                      r={"asset":old_asset,"device":"123","source":321}
+                      o={"manual":"original","snapshot":old_asset,"workspace":old_asset,"last_seen":0,
+                         "pending_deploy":False,"source_url":"https://oss.example/a"}
+                      def put(*_):
+                          calls.append("put")
+                          o["workspace"]=new_asset
+                      def scoped(k,path,payload):
+                          assert path=="/api/device/deploy" and payload=={"mode":"refresh","page_ids":[321],"mac_addresses":["mock"]}
+                          calls.append("scope")
+                          if not delayed:
+                              o["snapshot"]=new_asset
+                      def up(*_):
+                          calls.append("upload")
+                          if change_manual:o["manual"]="changed"
+                          return "https://oss.example/b"
+                      m.settings_receipt=lambda app:r
+                      m.save=lambda app,val:None
+                      m.pulse=lambda app,rec:copy.deepcopy(o)
+                      m._put,m.request,m.upload=put,scoped,up
+                      return a,r,o,calls
+                  now=mk(timestamp=lambda:1797470000,isoformat=lambda:"2026-12-17T10:00:00+09:00")
+                  a,r,o,calls=setup()
+                  assert m.maybe_offer(a,b"frame","art",now,"digest","identity") and calls==["upload","put","scope"]
+                  assert r["last_automatic"] is True and a.data["sent_hash"]=="identity"
+                  assert m.maybe_offer(a,b"frame","art",now,"digest","identity") and len(calls)==3
+                  a,r,o,calls=setup(change_manual=True)
+                  assert m.maybe_offer(a,b"frame","info",now,"digest","identity") and calls==["upload"]
+                  a,r,o,calls=setup(delayed=True)
+                  assert m.maybe_offer(a,b"frame","info",now,"digest","identity") and calls==["upload","put","scope"]
+                  o["snapshot"]=new_asset
+                  assert m.maybe_offer(a,b"frame","info",now,"digest","identity") and len(calls)==3 and r["last_automatic"] is True
+                  print("SENDER_MOCK_SAFE exact_scope_dedup_manual_guard_delayed_readback",flush=True)
+              finally:
+                  for k,val in old.items():
+                      if val is None:sys.modules.pop(k,None)
+                      else:sys.modules[k]=val
+          smoke_auto_sender()
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              assert len(FILES)==4, "Unexpected app source patch"
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              before = supervisor("/addons/" + slug + "/info")
+              assert before["version"] == "0.1.15" and before["state"] == "started", "Unexpected running version or state; no changes"
+              info = supervisor("/addons/core_ssh/info")
+              assert info.get("state") == "started" and info.get("ingress"), "Existing Terminal ingress unavailable"
+              path = info["ingress_entry"]
+              assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/?", path), "Unsafe ingress path"
+              path = path.rstrip("/") + "/"
+              try:
+                  sess = call("hassio/ingress/session", slug="core_ssh")["session"]
+              except RuntimeError:
+                  sess = supervisor("/ingress/session", method="post", timeout=30)["session"]
+              assert re.fullmatch(r"[A-Za-z0-9_.~-]+", sess), "Invalid ingress session response"
+              cookie = "ingress_session=" + sess
+              op = urllib.request.build_opener(NoRedirect())
+              def read(suffix):
+                  req = urllib.request.Request(origin + path + suffix, headers={"Cookie":cookie})
+                  with op.open(req, timeout=15) as r:
+                      return r.read(2097152)
+              assert b"ttyd" in read("").lower(), "Ingress is not a known ttyd client"
+              auth = json.loads(read("token")).get("token", "")
+              assert isinstance(auth, str) and len(auth) < 1024, "Unexpected ttyd token"
+              term = websocket.create_connection(wsorigin + path + "ws", timeout=15, redirect_limit=0, cookie=cookie,
+                                                 origin=origin, subprotocols=["tty"])
+              print("TERMINAL_CONNECTED", flush=True)
+              try:
+                  term.send_binary(json.dumps({"AuthToken":auth, "columns":180, "rows":24}).encode())
+                  def send(line):
+                      assert len(line) <= 900 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0" + line.encode("ascii") + b"\r")
+                  def wait(mark, timeout=20):
+                      deadline = time.monotonic() + timeout
+                      buf = b""
+                      while time.monotonic() < deadline:
+                          term.settimeout(max(0.2, deadline-time.monotonic()))
+                          data = term.recv()
+                          if isinstance(data, str):
+                              data = data.encode()
+                          if not data:
+                              break
+                          if data[:1] == b"0":
+                              buf = (buf + data[1:])[-8192:]
+                              if mark.encode() in buf:
+                                  return
+                      raise RuntimeError("Known terminal result marker not received; no blind retry")
+          
+                  send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \"0.1.15\"$' \"$dst/config.yaml\" && test ! -e /config/.photoframe-before-0116-source.tgz && test ! -L /config/.photoframe-before-0116-source.tgz && stage=$(mktemp -d /local_apps/.pf-update.XXXXXXXX) && printf '\\nPF%s\\n' UPDATE_READY")
+                  wait("PFUPDATE_READY")
+                  encoded = base64.b64encode(package).decode()
+                  for i in range(0, len(encoded), 2560):
+                      mark = f"PF_CHUNK_{i}"
+                      for j in range(i, min(len(encoded), i+2560), 640):
+                          data = encoded[j:min(i+2560,j+640)]
+                          suffix = (" && printf '\\nPF%s\\n' " + mark[2:]) if j+640 >= min(len(encoded),i+2560) else ""
+                          send("test -n \"$stage\" && printf '%s' '" + data + "' >> \"$stage/patch.b64\"" + suffix)
+                      wait(mark)
+                  send("test -n \"$stage\" && base64 -d \"$stage/patch.b64\" > \"$stage/patch.tgz\" && printf '%s  %s\\n' '" + hashlib.sha256(package).hexdigest() + "' \"$stage/patch.tgz\" | sha256sum -c >/dev/null && mkdir \"$stage/new\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && cp -a \"$dst/.\" \"$stage/new/\" && tar -xzf \"$stage/patch.tgz\" -C \"$stage/new\" && grep -q '^version: \"0.1.16\"$' \"$stage/new/config.yaml\" && printf '\\nPF%s\\n' SOURCE_READY")
+                  wait("PFSOURCE_READY")
+                  send("test -n \"$stage\" && (umask 077; set -C; tar -czf - -C /local_apps photoframe_app > /config/.photoframe-before-0116-source.tgz) && chmod 755 \"$stage/new\" && mv \"$dst\" \"$stage/old\" && (mv \"$stage/new\" \"$dst\" || { mv \"$stage/old\" \"$dst\"; false; }) && printf '\\nPF%s\\n' SOURCE_0116")
+                  wait("PFSOURCE_0116")
+                  send("test -n \"$stage\" && case \"$stage\" in /local_apps/.pf-update.*) rm -rf -- \"$stage/old\" && rm -f \"$stage/patch.b64\" \"$stage/patch.tgz\" && rmdir \"$stage\" && printf '\\nPF%s\\n' CLEAN_0116;; esac")
+                  wait("PFCLEAN_0116")
+                  print("VERIFIED_SOURCE_STAGED", flush=True)
+                  supervisor("/store/reload","post",timeout=100)
+                  store_item = supervisor("/store/addons/" + slug)
+                  assert store_item.get("version_latest") == "0.1.16" or store_item.get("version") == "0.1.16", "Update not detected"
+                  supervisor("/store/addons/" + slug + "/update","post",timeout=600)
+                  after=supervisor("/addons/" + slug + "/info")
+                  assert after["version"] == "0.1.16"
+                  assert after["network"] == before["network"] and after["boot"] == before["boot"]
+                  if after["state"] != before["state"]:
+                      supervisor("/addons/" + slug + ("/start" if before["state"] == "started" else "/stop"), "post",timeout=90)
+                  after=supervisor("/addons/" + slug + "/info")
+                  assert after["state"] == before["state"]
+                  if after["state"] == "started":
+                      app_path=after["ingress_entry"].rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",app_path)
+                      try:
+                          app_session=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError:
+                          app_session=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",app_session)
+                      def admin(suffix,payload=None,csrf=None):
+                          headers={"Cookie":"ingress_session="+app_session}
+                          if payload is not None:headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                          req=urllib.request.Request(origin+app_path+suffix,data=payload,headers=headers)
+                          with op.open(req,timeout=110 if payload is not None else 15) as response:
+                              assert response.status==200
+                              return response.read(900000)
+                      for attempt in range(28):
+                          try:
+                              state=json.loads(admin("api/state"))
+                              if state.get("session") and state.get("seeed",{}).get("key_set"):break
+                          except (OSError,ValueError):
+                              pass
+                          time.sleep(3)
+                      else:
+                          raise AssertionError("Updated app ingress or existing Seeed configuration not ready")
+                      print("VERIFIED_DIAGNOSTIC_0116_READY", flush=True)
+                      result=json.loads(admin("api/seeed-owned-auto-check",b"{}",state["session"]))
+                      fields=("state","pending","last_automatic","assigned_at","confirmed_at","mode",
+                              "device_render_verified","snapshot_matches","workspace_matches",
+                              "original_manual_unchanged","last_device_contact","contact_after_assignment")
+                      safe={k:y for k,y in result.items() if k in fields and (y is None or type(y) in (bool,int)
+                            or isinstance(y,str) and re.fullmatch(r"[a-z_]{1,80}",y))}
+                      print("OWNED_AUTO_INITIAL_SAFE",json.dumps(safe),flush=True)
+                      assert safe.get("snapshot_matches") is True and safe.get("workspace_matches") is True, "Prior verified source not ready"
+                  print("VERIFIED_INSTALLED_0116_STATE_AND_NETWORK_PRESERVED", after["state"], flush=True)
+              finally:
+                  term.close()
+                  sock.close()
+          
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as exc:
+                  print("FAILED",type(exc).__name__,str(exc) if isinstance(exc,(AssertionError,RuntimeError)) else "",flush=True)
+                  sys.exit(1)
+          PY
