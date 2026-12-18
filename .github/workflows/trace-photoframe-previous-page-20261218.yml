@@ -2,7 +2,7 @@ name: Trace the previous app-owned PhotoFrame page without changing delivery
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/.github/workflows/trace-photoframe-previous-page-20261218.yml']
+    paths: ['.github/workflows/trace-photoframe-previous-page-20261218.yml']
 permissions:
   contents: read
 concurrency:
