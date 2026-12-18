@@ -86,12 +86,22 @@ jobs:
               source="https://raw.githubusercontent.com/"+REPO+"/"+EXPECTED+"/custom_components/"+DOMAIN+"/frontend/"
               assert hashlib.sha256(read(source+"assets/viewer.js",raw=True)).hexdigest()==JS_SHA
               assert hashlib.sha256(read(source+"index.html",raw=True)).hexdigest()==HTML_SHA
-              phase="preflight"
+              phase="ha_connect"
               with closing(HA()) as h:
-                  assert panel(h).endswith("?v=1.0.19")
+                  phase="preflight_panel"
+                  actual=panel(h)
+                  flags["previous_viewer_version"] = (re.search(r"[?&]v=([0-9.]+)$",actual) or [None,None])[1]
+                  assert actual.endswith("?v=1.0.19")
+                  phase="preflight_entry"
                   old_ids=ids(h)
-                  assert len(old_ids)==1 and addon_started(h) and idle(h)
+                  assert len(old_ids)==1
+                  phase="preflight_photoframe"
+                  assert addon_started(h)
+                  phase="preflight_idle"
+                  assert idle(h)
+                  phase="preflight_backup"
                   old_sync=backup()
+                  phase="preflight_marketplace"
                   rec=marketplace(h)
                   phase="package_install"
                   h.ws.settimeout(120)
