@@ -25,9 +25,9 @@ jobs:
           import websocket
           
           from PIL import Image,ImageOps
-          OLD_FRAME="def _frame_art(source: Image.Image, value) -> Image.Image:\n    \"\"\"Cover at original aspect ratio, preserving an AI-identified subject region.\"\"\"\n    region = subject_box(value)\n    method = Image.Resampling.LANCZOS\n    if region is None:\n        return ImageOps.fit(source, SIZE, method=method, centering=(.5, .5))\n\n    w, h = source.size\n    scale = max(SIZE[0] / w, SIZE[1] / h)\n    crop_w, crop_h = min(w, SIZE[0] / scale), min(h, SIZE[1] / scale)\n    left, top, right, bottom = (region[0]*w, region[1]*h, region[2]*w, region[3]*h)\n    if right - left > crop_w + 1e-7 or bottom - top > crop_h + 1e-7:\n        # No crop at this aspect ratio can preserve the subject; keep the whole painting.\n        return ImageOps.pad(source, SIZE, method=method, color=WHITE)\n\n    x = max(0., min(w - crop_w, (left + right - crop_w) / 2.))\n    y = max(0., min(h - crop_h, (top + bottom - crop_h) / 2.))\n    return source.resize(SIZE, resample=method, box=(x, y, min(w, x + crop_w), min(h, y + crop_h)))\n\n\ndef render_art(image_bytes: bytes | None, item: dict, settings: dict) -> bytes:\n"
-          OLD_LINES=OLD_FRAME.splitlines()
-          assert sum("return ImageOps.pad" in l for l in OLD_LINES)==1
+          OLD_FRAME="def _frame_art(source: Image.Image, value) -> Image.Image:\n    \"\"\"Cover at original aspect ratio, preserving an AI-identified subject region.\"\"\"\n    region = subject_box(value)\n    method = Image.Resampling.LANCZOS\n    if region is None:\n        return ImageOps.pad(source, SIZE, method=method, color=WHITE)\n\n    w, h = source.size\n    scale = max(SIZE[0] / w, SIZE[1] / h)\n    crop_w, crop_h = min(w, SIZE[0] / scale), min(h, SIZE[1] / scale)\n    left, top, right, bottom = (region[0]*w, region[1]*h, region[2]*w, region[3]*h)\n    if right - left > crop_w + 1e-7 or bottom - top > crop_h + 1e-7:\n        # No crop at this aspect ratio can preserve the subject; keep the whole painting.\n        return ImageOps.pad(source, SIZE, method=method, color=WHITE)\n\n    x = max(0., min(w - crop_w, (left + right - crop_w) / 2.))\n    y = max(0., min(h - crop_h, (top + bottom - crop_h) / 2.))\n    return source.resize(SIZE, resample=method, box=(x, y, min(w, x + crop_w), min(h, y + crop_h)))\n\n\ndef render_art(image_bytes: bytes | None, item: dict, settings: dict) -> bytes:\n"
+          assert OLD_FRAME.count("return ImageOps.pad")==2
+          OLD_LINES=OLD_FRAME.replace("ImageOps.pad(source, SIZE, method=method, color=WHITE)","ImageOps.fit(source, SIZE, method=method, centering=(.5, .5))",1).splitlines()
           NEW_FRAME="\n".join(l for l in OLD_LINES if not any(s in l for s in
               ("if right - left > crop_w", "No crop at this aspect ratio", "return ImageOps.pad")))+"\n"
           namespace={"Image":Image,"ImageOps":ImageOps,"SIZE":(800,480),"subject_box":lambda b:b}
@@ -138,30 +138,22 @@ jobs:
                   before_png=png_info(original,initial)
                   born=time.time()
                   print("BEFORE_RENDER",json.dumps({"art":initial.get("published_mode")=="art","white_edge":(before_png or {}).get("white_edge")}),flush=True)
-                  send("dst=/local_apps/photoframe_app; v=$(sed -n 's/^version: \"\\(0\\.[0-9]*\\.[0-9]*\\)\"$/\\1/p' \"$dst/config.yaml\"); got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$dst/src/render.py\" | sha256sum | cut -d ' ' -f1); bk=no; test ! -s /config/.photoframe-before-0119-source.tgz || bk=yes; typ=other; test \"$got\" != OLD_HASH || typ=old; test \"$got\" != NEW_HASH || typ=new; printf '\\nPF%s_%s_%s_%s_\\n' PROBE \"$v\" \"$typ\" \"$bk\"".replace("OLD_HASH",old_hash).replace("NEW_HASH",new_hash))
-                  buf=b""
-                  while True:
-                      term.settimeout(25)
-                      msg=term.recv()
-                      if isinstance(msg,str):msg=msg.encode()
-                      if not msg:raise RuntimeError("No terminal probe result")
-                      if msg[:1]!=b"0":continue
-                      buf=(buf+msg[1:])[-8192:]
-                      m=re.search(rb"PFPROBE_(0\.[0-9]+\.[0-9]+|)_(new|old|other)_(yes|no)_",buf)
-                      if m:break
-                  actual,rev,backup=[i.decode() for i in m.groups()]
-                  print("LIVE_SOURCE_PROBE",json.dumps([actual,rev,backup]),flush=True)
-                  assert (actual,rev,backup)==("0.1.19","new","yes"),"Existing source is not staged; refusing update"
+                  send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \"0.1.18\"$' \"$dst/config.yaml\" && test ! -e /config/.photoframe-before-0119-fullbleed.tgz && test ! -L /config/.photoframe-before-0119-fullbleed.tgz && stage=$(mktemp -d /local_apps/.pf-update.XXXXXXXX) && printf '\\nPF%s\\n' UPDATE_READY")
+                  wait("PFUPDATE_READY")
+                  send("test -n \"$stage\" && mkdir \"$stage/new\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && cp -a \"$dst/.\" \"$stage/new/\" && file=\"$stage/new/src/render.py\" && got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$file\" | sha256sum | cut -d ' ' -f1) && test \"$got\" = OLD_HASH && sed -i '/^    if right - left > crop_w + 1e-7 or bottom - top > crop_h + 1e-7:$/d; /No crop at this aspect ratio/{N;d;};s/return ImageOps.pad(source, SIZE, method=method, color=WHITE)/return ImageOps.fit(source, SIZE, method=method, centering=(.5, .5))/' \"$file\" && got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$file\" | sha256sum | cut -d ' ' -f1) && test \"$got\" = NEW_HASH && sed -i 's/^version: \"0\\.1\\.18\"$/version: \"0.1.19\"/' \"$stage/new/config.yaml\" && grep -q '^version: \"0.1.19\"$' \"$stage/new/config.yaml\" && printf '\\nPF%s\\n' SOURCE_READY".replace("OLD_HASH",old_hash).replace("NEW_HASH",new_hash))
+                  wait("PFSOURCE_READY")
+                  send("test -n \"$stage\" && (umask 077; set -C; tar -czf - -C /local_apps photoframe_app > /config/.photoframe-before-0119-fullbleed.tgz) && file=\"$stage/new/src/render.py\" && got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$file\" | sha256sum | cut -d ' ' -f1) && test \"$got\" = NEW_HASH && grep -q '^version: \"0.1.19\"$' \"$stage/new/config.yaml\" && cp -p \"$file\" \"$dst/src/.render-0119.tmp\" && cp -p \"$stage/new/config.yaml\" \"$dst/.config-0119.tmp\" && mv \"$dst/src/.render-0119.tmp\" \"$dst/src/render.py\" && mv \"$dst/.config-0119.tmp\" \"$dst/config.yaml\" && grep -q '^version: \"0.1.19\"$' \"$dst/config.yaml\" && printf '\\nPF%s\\n' SOURCE_0119".replace("NEW_HASH",new_hash))
+                  wait("PFSOURCE_0119")
+                  send("test -n \"$stage\" && case \"$stage\" in /local_apps/.pf-update.*) rm -rf -- \"$stage/new\" && rmdir \"$stage\" && printf '\\nPF%s\\n' CLEAN_0119;; esac")
+                  wait("PFCLEAN_0119")
+                  print("VERIFIED_SOURCE_STAGED", flush=True)
                   supervisor("/store/reload","post",timeout=100)
-                  for i in range(16):
+                  for i in range(12):
                       store_item = supervisor("/store/addons/" + slug)
-                      available=store_item.get("version_latest") or store_item.get("version")
-                      print("STORE_VERSION",json.dumps({"available":available,"version":store_item.get("version"),"latest":store_item.get("version_latest")}),flush=True)
                       if "0.1.19" in (store_item.get("version_latest"),store_item.get("version")):break
-                      if i in (3,8):supervisor("/store/reload","post",timeout=100)
+                      if i in (2,6):supervisor("/store/reload","post",timeout=100)
                       time.sleep(4)
-                  else:
-                      raise AssertionError("Update not detected after store refresh")
+                  else:raise AssertionError("Update not detected")
                   supervisor("/store/addons/" + slug + "/update","post",timeout=600)
                   after=supervisor("/addons/" + slug + "/info")
                   assert after["version"] == "0.1.19"
