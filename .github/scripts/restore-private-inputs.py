@@ -7,7 +7,8 @@ import sys
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-ALLOWED_REPO = "cleverk2000-code/photoframe"
+LEGACY_REPO = "cleverk2000-code/photoframe"
+DYNAMIC_REPO = "cleverk2000-code/photoframe-data"
 IMMUTABLE_REF = "5dff02f79f88e2f49a27661125f5c8eba9fa7489"
 DYNAMIC_REF = "ha-manager-data-20261218"
 ALLOWED = {
@@ -47,10 +48,12 @@ OPENER = build_opener(NoRedirect())
 def main():
     repo, ref, *paths = sys.argv[1:]
     token = os.environ.get("HA_PRIVATE_READ_TOKEN")
-    if not token or repo != ALLOWED_REPO or ref not in (IMMUTABLE_REF, DYNAMIC_REF) or not paths:
+    immutable = (repo, ref) == (LEGACY_REPO, IMMUTABLE_REF)
+    dynamic = (repo, ref) == (DYNAMIC_REPO, DYNAMIC_REF)
+    if not token or not (immutable or dynamic) or not paths:
         raise ValueError("private input configuration missing")
     for relative in paths:
-        if relative not in ALLOWED or (ref == DYNAMIC_REF and relative not in DYNAMIC):
+        if relative not in ALLOWED or (dynamic and relative not in DYNAMIC):
             raise ValueError("input not allowed")
         rel = PurePosixPath(relative)
         if rel.is_absolute() or ".." in rel.parts:
@@ -63,7 +66,7 @@ def main():
             data = response.read(MAX + 1)
         if len(data) > MAX:
             raise ValueError("private input exceeds size limit")
-        if ref == IMMUTABLE_REF:
+        if immutable:
             h = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
             if h != ALLOWED[relative]:
                 raise ValueError("private input hash mismatch")
