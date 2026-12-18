@@ -1,0 +1,92 @@
+name: Install the verified signed Y700-only 2.7.12 update
+on:
+  push:
+    branches: [install-y700-motion-2712-20261218]
+permissions: {}
+concurrency:
+  group: y700-in-place-update
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'cleverk2000-code/ha-remote-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify signed release and update only the configured tablet
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          REPO="cleverk2000-code/y700-voice-ha-apk"
+          EXPECTED="94ea0e3fd856088ebc3b3a251397174783b2c617"
+          OLD="2.7.11"
+          NEW="2.7.12"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and u.path in ("","/") and not any((u.username,u.password,u.query,u.fragment))
+          origin="https://"+u.netloc
+          def api(url,headers,data=None,timeout=15):
+              request=urllib.request.Request(url,headers=headers,data=None if data is None else json.dumps(data).encode())
+              with op.open(request,timeout=timeout) as response:
+                  return json.loads(response.read(1_250_000))
+          def ha(path,payload=None,timeout=20):
+              return api(origin+path,{"Authorization":"Bearer "+token,"Content-Type":"application/json"},payload,timeout)
+          def device():
+              r=ha("/api/services/y700adb/status?return_response",{})["service_response"]
+              model=re.sub(r"^lenovo[ _-]*","",r.get("model","").casefold().strip())
+              assert model=="tb320fc" and r.get("hardware_serial")
+              return re.search(r"versionName=([0-9]+[.][0-9]+[.][0-9]+)",r.get("slideshow",""))[1]
+          def cert():
+              release=api("https://api.github.com/repos/"+REPO+"/releases/tags/google-v"+NEW,
+                          {"User-Agent":"HA bridge release verification","Accept":"application/vnd.github+json"})
+              assert release["tag_name"]=="google-v"+NEW and release["target_commitish"]==EXPECTED
+              assert not release["draft"] and not release["prerelease"]
+              names=[a["name"] for a in release["assets"]]
+              assets=[a for a in release["assets"] if a["name"]=="Y700-GoogleVoice-"+NEW+".apk"]
+              assert len(assets)==1 and "SIGNING-CERT-SHA256" in names and "SHA256SUMS" in names
+              assert re.fullmatch(r"sha256:[0-9a-f]{64}",assets[0].get("digest","")) and 2_000_000 < assets[0]["size"] < 30_000_000
+          flags={"attempted":False,"verified":False,"foreground_changed":False}
+          phase="release"
+          try:
+              cert()
+              phase="y700_identity"
+              installed=device();flags["before"]=installed
+              if installed==NEW:
+                  flags.update(verified=True,after=NEW)
+                  phase="already_installed"
+              else:
+                  assert installed==OLD
+                  phase="one_install"
+                  flags["attempted"]=True
+                  try:
+                      q=ha("/api/services/y700adb/install_apk?return_response",{"version":NEW,"confirm":True},timeout=155)
+                      flags["ha_install_report"]=q.get("service_response",{}).get("installed") is True
+                  except urllib.error.HTTPError as e:
+                      flags["install_http"]=e.code
+                  except Exception as e:
+                      flags["install_error"]=type(e).__name__
+                  phase="readback_no_retry"
+                  until=time.monotonic()+50
+                  while time.monotonic()<until:
+                      try:
+                          flags["after"]=device()
+                          if flags["after"]==NEW:
+                              flags["verified"]=True
+                              break
+                      except Exception:
+                          pass
+                      time.sleep(4)
+              if flags["verified"]:phase="complete"
+          except urllib.error.HTTPError as e:
+              flags["http"]=e.code
+          except Exception as e:
+              flags["error"]=type(e).__name__
+          print("VOICE_INSTALL_RESULT "+json.dumps({"phase":phase,**flags}))
+          raise SystemExit(0 if flags["verified"] else 1)
+          PY
