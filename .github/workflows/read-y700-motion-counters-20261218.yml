@@ -1,0 +1,39 @@
+name: Read only Y700 camera-motion diagnostic counters
+on:
+  push:
+    branches: [read-y700-motion-counters-20261218]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'cleverk2000-code/ha-remote-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Count allowlisted motion states without retaining log text
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,os,re,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          u=urlsplit(os.environ["HA_URL"].strip())
+          t=os.environ["HA_TOKEN"].strip()
+          assert t and u.scheme=="https" and u.hostname and u.path in ("","/") and not any((u.username,u.password,u.query,u.fragment))
+          op=urllib.request.build_opener(NoRedirect())
+          url="https://"+u.netloc+"/api/services/y700adb/logcat?return_response"
+          try:
+              req=urllib.request.Request(url,headers={"Authorization":"Bearer "+t,"Content-Type":"application/json"},data=b'{"lines":600}')
+              with op.open(req,timeout=38) as rsp:
+                  d=json.loads(rsp.read(180000).decode()).get("service_response",{})
+              choices={"quiet":"야간 중지","motion_active":"움직임 감지 중","camera_retry":"재시도","fault_open":"openCamera","fault_eval":"evaluate","camera_wait":"카메라 프레임 대기 중","camera_permission":"카메라 권한 필요","service_restart":"SYSTEM_STICKY_RESTART","service_destroyed":"SERVICE_DESTROYED"}
+              match=[s.split("Y700Motion",1)[1] for s in d.get("log","").splitlines() if re.search(r"\b[VDIWEAF] Y700Motion\s*:",s)]
+              out={k:sum(v in x for x in match) for k,v in choices.items()}
+              print("Y700_MOTION_METADATA "+json.dumps({"tagged_lines":len(match),"states":out}))
+          except urllib.error.HTTPError as ex:
+              print("Y700_MOTION_METADATA "+json.dumps({"http":ex.code}))
+          except Exception as ex:
+              print("Y700_MOTION_METADATA "+json.dumps({"error":type(ex).__name__}))
+          PY
