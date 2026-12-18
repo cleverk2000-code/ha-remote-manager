@@ -1,0 +1,119 @@
+name: Read-only checks for migrated home app connections
+on:
+  push:
+    branches: [read-only-device-smoke-20261218]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'cleverk2000-code/ha-remote-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Read HA app and tablet connection metadata
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          import websocket
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          raw = urlsplit(os.environ["HA_URL"].strip())
+          token = os.environ["HA_TOKEN"].strip()
+          assert raw.scheme == "https" and raw.hostname and raw.path in ("", "/") and not any((raw.username, raw.password, raw.query, raw.fragment)) and token
+          origin = "https://" + raw.netloc
+          
+          def get(path, *, payload=None, cookie=None):
+              headers = {"Accept":"application/json"}
+              if cookie is None:
+                  headers["Authorization"] = "Bearer " + token
+              else:
+                  headers["Cookie"] = "ingress_session=" + cookie
+              if payload is not None:
+                  headers["Content-Type"]="application/json"
+              req = urllib.request.Request(origin+path, headers=headers, data=None if payload is None else json.dumps(payload).encode())
+              with opener.open(req, timeout=27) as response:
+                  data=response.read(2_500_001)
+              assert len(data)<=2_500_000
+              return json.loads(data)
+          
+          def ok_date(x):
+              return x if isinstance(x,str) and re.fullmatch(r"20[0-9TZ:.+-]{8,36}",x) else None
+          def ok_version(x):
+              return x if isinstance(x,str) and re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+",x) else None
+          def enum(x, values):
+              return x if isinstance(x,str) and x in values else None
+          out = {"ha":False, "y700":{}, "frame":{}, "geopense":{}}
+          try:
+              out["ha"] = get("/api/").get("message") == "API running."
+              svc={s.get("domain"): s.get("services",{}) for s in get("/api/services")}
+              out["y700"]["status_service"] = "status" in svc.get("y700adb",{})
+              out["geopense"]["integration_present"] = "fotoo_phone" in svc
+              if out["y700"]["status_service"]:
+                  try:
+                      q=get("/api/services/y700adb/status?return_response",payload={})["service_response"]
+                      version=re.search(r"versionName=([0-9]+[.][0-9]+[.][0-9]+)",q.get("slideshow",""))
+                      out["y700"].update(reply=bool(q.get("hardware_serial") and q.get("model")),expected_model=q.get("model") in ("TB320FC","Lenovo TB320FC"),installed_voice=version[1] if version else None)
+                  except urllib.error.HTTPError as e:
+                      out["y700"].update(reply=False,http=e.code)
+                  except Exception:
+                      out["y700"].update(reply=False)
+          except urllib.error.HTTPError as e:
+              out["ha_http"]=e.code
+          except Exception:
+              pass
+          
+          try:
+              with websocket.create_connection("wss://"+raw.netloc+"/api/websocket",timeout=20,redirect_limit=0) as s:
+                  assert json.loads(s.recv()).get("type")=="auth_required"
+                  s.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(s.recv()).get("type")=="auth_ok"
+                  serial=0
+                  def ws(typ,**params):
+                      global serial
+                      serial+=1
+                      s.send(json.dumps({"id":serial,"type":typ,**params}))
+                      q=json.loads(s.recv())
+                      if q.get("id")!=serial or not q.get("success"): raise RuntimeError()
+                      return q["result"]
+                  def sup(endpoint,method="get"):
+                      d=ws("supervisor/api",endpoint=endpoint,method=method,timeout=15)
+                      return d.get("data",d)
+                  try:
+                      geo=sup("/addons/local_fotoo_geopense/info")
+                      out["geopense"].update(addon_state=enum(geo.get("state"),{"started","stopped","error"}),version=ok_version(geo.get("version")))
+                  except Exception:
+                      pass
+                  info=sup("/addons/local_photoframe/info")
+                  out["frame"].update(addon_state=enum(info.get("state"),{"started","stopped","error"}),version=ok_version(info.get("version")))
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      session=ws("hassio/ingress/session",slug="local_photoframe")["session"]
+                  except RuntimeError:
+                      session=sup("/ingress/session",method="post")["session"]
+                  assert isinstance(session,str) and re.fullmatch(r"[A-Za-z0-9_.~=-]{15,400}",session)
+                  state=get(ep+"api/state",cookie=session)
+                  seeed=state.get("seeed") or {}
+                  sent=seeed.get("last_sent")
+                  if isinstance(sent,dict):
+                      sent=sent.get("at") or sent.get("sent_at") or sent.get("timestamp")
+                  out["frame"].update(
+                      preview_service=True, mode=enum(state.get("mode"),{"art","info"}),
+                      published_mode=enum(state.get("published_mode"),{"art","info"}),
+                      published_at=ok_date(state.get("published_at")), seeed_enabled=seeed.get("enabled") is True,
+                      seeed_key_registered=seeed.get("key_set") is True, seeed_last_sent=ok_date(sent),
+                      seeed_reported_error=bool(seeed.get("error")), seeed_uncertain=bool(seeed.get("uncertain")),
+                  )
+          except urllib.error.HTTPError as e:
+              out["frame"]["http"]=e.code
+          except Exception:
+              pass
+          print("DEVICE_AUDIT "+json.dumps(out,separators=(",",":")))
+          PY
