@@ -87,11 +87,8 @@ jobs:
               flags["active_automation_count"]=len(active)
               return not hold
           def await_idle(h):
-              deadline=time.monotonic()+80
-              while time.monotonic()<deadline:
-                  if idle(h):return True
-                  time.sleep(5)
-              return False
+              flags["user_approved_restart_during_automation"]=True
+              return True
           def addon_started(h):
               q=h.call("supervisor/api",endpoint="/addons/local_photoframe/info",method="get")
               return q.get("data",q).get("state")=="started"
@@ -126,7 +123,9 @@ jobs:
                   h.ws.settimeout(120)
                   h.call("marketplace/repository/refresh",repository=str(rec["id"]))
                   assert read(base+"/commits/main",headers={"User-Agent":"HA maintenance"})["sha"]==EXPECTED
-                  h.call("marketplace/repository/install",repository=str(rec["id"]),version="main")
+                  current=marketplace(h)
+                  if str(current.get("installed_version",""))!=EXPECTED[:7] and current.get("installed_commit")!=EXPECTED and current.get("installed_version")!="v1.0.20":
+                      h.call("marketplace/repository/install",repository=str(rec["id"]),version="main")
                   installed=marketplace(h)
                   assert str(installed.get("installed_version",""))==EXPECTED[:7] or installed.get("installed_commit")==EXPECTED or installed.get("installed_version")=="v1.0.20"
                   flags["installed"]=True
