@@ -1,0 +1,140 @@
+name: Install verified Kidsnote header update and check HA connections
+on:
+  push:
+    branches: [deploy-kidsnote-header-1020-20261218]
+permissions: {}
+concurrency:
+  group: kidsnote-safe-upgrade
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.repository == 'cleverk2000-code/ha-remote-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Install one verified update without triggering Kidsnote sync
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,re,time,urllib.request,urllib.error
+          from contextlib import closing
+          from urllib.parse import urlsplit
+          import websocket
+          REPO="cleverk2000-code/kr_kidsnote_kit"
+          EXPECTED="ce4c1b418c685048b1a1e29b6764bdc2321a7476"
+          HTML_SHA="b6749bc0beb4e2fbd03199c61952c693411911fc6e607314773f39a83b2186d0"
+          JS_SHA="0397e34802e9e3acad7503b5b21b1d5de1a0b4863f828cee55f269bb2ef56d7e"
+          DOMAIN="kr_kidsnote_kit"
+          ROOT="/api/"+DOMAIN
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and u.path in ("","/") and not any((u.username,u.password,u.query,u.fragment))
+          origin="https://"+u.netloc
+          wsorigin="wss://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def read(url,*,headers=None,data=None,raw=False,timeout=25):
+              body=None if data is None else json.dumps(data).encode()
+              with op.open(urllib.request.Request(url,headers=headers or {},data=body),timeout=timeout) as r:
+                  b=r.read(5_000_001)
+              assert len(b)<=5_000_000
+              return b if raw else json.loads(b)
+          def http(path,*,payload=None,raw=False,timeout=25):
+              return read(origin+path,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=payload,raw=raw,timeout=timeout)
+          class HA:
+              def __init__(self,timeout=25):
+                  self.ws=websocket.create_connection(wsorigin+"/api/websocket",timeout=timeout,redirect_limit=0)
+                  self.n=0
+                  assert json.loads(self.ws.recv())["type"]=="auth_required"
+                  self.ws.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(self.ws.recv())["type"]=="auth_ok"
+              def close(self):self.ws.close()
+              def call(self,kind,**kw):
+                  self.n+=1
+                  self.ws.send(json.dumps(dict(id=self.n,type=kind,**kw)))
+                  d=json.loads(self.ws.recv())
+                  assert d.get("id")==self.n and d.get("success") is True
+                  return d.get("result")
+          def panel(h):
+              return h.call("get_panels").get("kr-kidsnote-kit",{}).get("config",{}).get("_panel_custom",{}).get("js_url","")
+          def ids(h):
+              return tuple(sorted(e["entry_id"] for e in h.call("config_entries/get",domain=DOMAIN) if e.get("domain")==DOMAIN))
+          def backup():
+              d=http(ROOT+"/backup/status")
+              s=d["status"]
+              assert not d["running"] and d["cooldown_until"]<=time.time()
+              assert d["next_run"]>time.time()+7200 and s["state"]=="success" and s["finished_at"]==s["last_success_at"]
+              return s["finished_at"],d["next_run"]
+          def idle(h):
+              states=h.call("get_states")
+              return not any(x.get("entity_id","").startswith(("script.","automation.")) and
+                             type(x.get("attributes",{}).get("current")) is int and x["attributes"]["current"]>0 for x in states)
+          def addon_started(h):
+              q=h.call("supervisor/api",endpoint="/addons/local_photoframe/info",method="get")
+              return q.get("data",q).get("state")=="started"
+          def marketplace(h):
+              return next(x for x in h.call("marketplace/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==REPO.lower())
+          flags={"installed":False,"restart":False,"verified":False}
+          phase="verify_source"
+          try:
+              base="https://api.github.com/repos/"+REPO
+              assert read(base+"/commits/main",headers={"User-Agent":"HA maintenance"})["sha"]==EXPECTED
+              source="https://raw.githubusercontent.com/"+REPO+"/"+EXPECTED+"/custom_components/"+DOMAIN+"/frontend/"
+              assert hashlib.sha256(read(source+"assets/viewer.js",raw=True)).hexdigest()==JS_SHA
+              assert hashlib.sha256(read(source+"index.html",raw=True)).hexdigest()==HTML_SHA
+              phase="preflight"
+              with closing(HA()) as h:
+                  assert panel(h).endswith("?v=1.0.19")
+                  old_ids=ids(h)
+                  assert len(old_ids)==1 and addon_started(h) and idle(h)
+                  old_sync=backup()
+                  rec=marketplace(h)
+                  phase="package_install"
+                  h.ws.settimeout(120)
+                  h.call("marketplace/repository/refresh",repository=str(rec["id"]))
+                  assert read(base+"/commits/main",headers={"User-Agent":"HA maintenance"})["sha"]==EXPECTED
+                  h.call("marketplace/repository/install",repository=str(rec["id"]),version="main")
+                  installed=marketplace(h)
+                  assert str(installed.get("installed_version",""))==EXPECTED[:7] or installed.get("installed_commit")==EXPECTED or installed.get("installed_version")=="v1.0.20"
+                  flags["installed"]=True
+                  phase="validate_after_install"
+                  cfg=http("/api/config/core/check_config",payload={},timeout=110)
+                  assert cfg.get("result")=="valid" and not cfg.get("errors")
+                  assert idle(h) and backup()[0]==old_sync[0]
+                  phase="request_restart_once"
+                  h.ws.settimeout(12)
+                  flags["restart"]=True
+                  try:h.call("call_service",domain="homeassistant",service="restart",service_data={})
+                  except (websocket.WebSocketException,OSError,json.JSONDecodeError):pass
+              phase="verify_after_restart"
+              deadline=time.monotonic()+270
+              while time.monotonic()<deadline:
+                  try:
+                      with closing(HA(timeout=12)) as h:
+                          if panel(h).endswith("?v=1.0.20"):
+                              assert ids(h)==old_ids and addon_started(h)
+                              b=backup()
+                              assert b[0]==old_sync[0] and abs(b[1]-old_sync[1])<=1810
+                              for p,sha in (("/panel/assets/viewer.js?v=1.0.20",JS_SHA),("/panel/index.html?v=1.0.20",HTML_SHA)):
+                                  assert hashlib.sha256(http(ROOT+p,raw=True)).hexdigest()==sha
+                              tabs=http(ROOT+"/backup/status")
+                              y=http("/api/services/y700adb/status?return_response",payload={})["service_response"]
+                              assert bool(y.get("hardware_serial"))
+                              flags.update(verified=True,version="1.0.20",button_ready=tabs.get("can_trigger") is True,last_sync_unchanged=True,next_time_shift_under_31_min=True,y700_status_reply=True,photoframe_started=True)
+                              break
+                  except Exception:
+                      pass
+                  time.sleep(5)
+              assert flags["verified"]
+              phase="complete"
+          except urllib.error.HTTPError as error:
+              flags["http"]=error.code
+          except Exception as error:
+              flags["error"]=type(error).__name__
+          print("KIDS_INSTALL_RESULT "+json.dumps({"phase":phase,**flags}))
+          raise SystemExit(0 if flags["verified"] else 1)
+          PY
