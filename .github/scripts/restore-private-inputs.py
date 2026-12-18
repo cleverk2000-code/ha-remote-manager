@@ -7,9 +7,8 @@ import sys
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-LEGACY_REPO = "cleverk2000-code/photoframe"
-DYNAMIC_REPO = "cleverk2000-code/photoframe-data"
-IMMUTABLE_REF = "5dff02f79f88e2f49a27661125f5c8eba9fa7489"
+ALLOWED_REPO = "cleverk2000-code/photoframe-data"
+IMMUTABLE_REF = "0ae5a936de824b55b7512cc19d12d8e86c81453f"
 DYNAMIC_REF = "ha-manager-data-20261218"
 ALLOWED = {
     ".github/scripts/photoframe_0110_cloud_diagnostics_payload.json": "2fef841f07fbd07368f21bb8b83d6a73c3be6930",
@@ -48,8 +47,8 @@ OPENER = build_opener(NoRedirect())
 def main():
     repo, ref, *paths = sys.argv[1:]
     token = os.environ.get("HA_PRIVATE_READ_TOKEN")
-    immutable = (repo, ref) == (LEGACY_REPO, IMMUTABLE_REF)
-    dynamic = (repo, ref) == (DYNAMIC_REPO, DYNAMIC_REF)
+    immutable = (repo, ref) == (ALLOWED_REPO, IMMUTABLE_REF)
+    dynamic = (repo, ref) == (ALLOWED_REPO, DYNAMIC_REF)
     if not token or not (immutable or dynamic) or not paths:
         raise ValueError("private input configuration missing")
     for relative in paths:

@@ -16,9 +16,9 @@ jobs:
           persist-credentials: false
       - name: Restore restricted project inputs
         env:
-          HA_PRIVATE_READ_TOKEN: ${{ secrets.HA_PRIVATE_READ_TOKEN }}
+          HA_PRIVATE_READ_TOKEN: ${{ secrets.HA_PRIVATE_READ_TOKEN_V2 }}
         run: |
-          python3 .github/scripts/restore-private-inputs.py 'cleverk2000-code/photoframe' '5dff02f79f88e2f49a27661125f5c8eba9fa7489' '.github/scripts/photoframe_0118_web_deploy.json'
+          python3 .github/scripts/restore-private-inputs.py 'cleverk2000-code/photoframe-data' '0ae5a936de824b55b7512cc19d12d8e86c81453f' '.github/scripts/photoframe_0118_web_deploy.json'
       - run: python -m pip install --quiet websocket-client==1.8.0 PyYAML==6.0.3
       - env:
           HA_URL: ${{ secrets.HA_URL }}
