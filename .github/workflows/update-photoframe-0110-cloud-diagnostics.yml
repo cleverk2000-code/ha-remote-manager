@@ -1,8 +1,6 @@
 name: Install validated PhotoFrame 0.1.10 and diagnose Cloudflare without exposing private data
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/update-photoframe-0110-cloud-diagnostics.yml']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -11,6 +9,13 @@ jobs:
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore restricted project inputs
+        env:
+          HA_PRIVATE_READ_TOKEN: ${{ secrets.HA_PRIVATE_READ_TOKEN }}
+        run: |
+          python3 .github/scripts/restore-private-inputs.py 'cleverk2000-code/photoframe' '5dff02f79f88e2f49a27661125f5c8eba9fa7489' '.github/scripts/photoframe_0110_cloud_diagnostics_payload.json'
       - run: python -m pip install --quiet websocket-client==1.8.0 PyYAML==6.0.3
       - env:
           HA_URL: ${{ secrets.HA_URL }}

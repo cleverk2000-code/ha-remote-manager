@@ -1,8 +1,6 @@
 name: Quick Y700 read-only and public audio comparison
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/compare-y700-voice-quick-ab-20261215.yml']
+  workflow_dispatch:
 permissions: {}
 jobs:
   status:
@@ -12,7 +10,13 @@ jobs:
       - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
         run: |
+          umask 077
+          __ha_script="$(mktemp)"
+          trap 'rm -f "$__ha_script"' EXIT
+          cat > "$__ha_script" <<'HA_PRIVATE_SCRIPT_EOF'
           python3 -u - <<'PY'
           import json,os,re,urllib.request,urllib.error
           from urllib.parse import urlsplit
@@ -26,12 +30,45 @@ jobs:
           try:
               with op.open(req,timeout=29) as f:r=json.load(f)
               s=r.get("service_response",r)
-              assert s.get("model")=="TB320FC" and s.get("hardware_serial")=="HA1XEY3J"
+              assert s.get("model")=="TB320FC" and s.get("hardware_serial")=="__HA_Y700_SERIAL_RAW__"
               v=s.get("slideshow","")
               print("ATLAS_STATUS",v if re.fullmatch(r"versionName=[0-9.]+",v) else "version unavailable")
           except (AssertionError,urllib.error.URLError,TimeoutError) as e:
               print("ATLAS_UNAVAILABLE",getattr(e,"code",type(e).__name__))
           PY
+          HA_PRIVATE_SCRIPT_EOF
+          python3 - "$__ha_script" <<'HA_PRIVATE_RENDER_EOF'
+          import ipaddress, json, os, pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          source = p.read_text(encoding="utf-8")
+          try:
+              config = json.loads(os.environ.get("HA_LAN_CONFIG", ""))
+              if not isinstance(config, dict):
+                  raise ValueError()
+              pattern = re.compile(r"__HA_(LAN_ADDR_[0-9]+|Y700_SERIAL)_(RAW|DOT[1-4])__")
+              def render(m):
+                  key, fmt = m.groups()
+                  value = config[key]
+                  if not isinstance(value, str):
+                      raise ValueError()
+                  if key == "Y700_SERIAL":
+                      if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", value) or fmt != "RAW":
+                          raise ValueError()
+                  else:
+                      value = str(ipaddress.IPv4Address(value))
+                  result = value if fmt == "RAW" else value.replace(".", chr(92) * int(fmt[-1]) + ".")
+                  print("::add-mask::" + value, flush=True)
+                  if result != value:
+                      print("::add-mask::" + result, flush=True)
+                  return result
+              rendered = pattern.sub(render, source)
+              if pattern.search(rendered):
+                  raise ValueError()
+          except (ValueError, KeyError, TypeError, AttributeError):
+              raise SystemExit("Missing or invalid HA_LAN_CONFIG repository secret; configure it before running this workflow.") from None
+          p.write_text(rendered, encoding="utf-8")
+          HA_PRIVATE_RENDER_EOF
+          bash --noprofile --norc -e -o pipefail "$__ha_script"
   public_audio:
     runs-on: ubuntu-latest
     timeout-minutes: 3

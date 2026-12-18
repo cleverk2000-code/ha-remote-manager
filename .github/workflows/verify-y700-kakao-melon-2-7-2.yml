@@ -1,8 +1,6 @@
 name: Verify Melon playback with restored dictionaries
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/verify-y700-kakao-melon-2-7-2.yml']
+  workflow_dispatch:
 permissions: {}
 concurrency:
   group: y700-device-test
@@ -17,7 +15,13 @@ jobs:
       - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
         run: |
+          umask 077
+          __ha_script="$(mktemp)"
+          trap 'rm -f "$__ha_script"' EXIT
+          cat > "$__ha_script" <<'HA_PRIVATE_SCRIPT_EOF'
           python3 -u - <<'PY'
           import os,json,time,urllib.request,urllib.error,re
           import websocket
@@ -34,7 +38,7 @@ jobs:
                   result=json.load(response)
               return result.get("service_response",result)
           after=call("status",{})
-          assert after["model"]=="TB320FC" and after["hardware_serial"]=="HA1XEY3J","Wrong tablet"
+          assert after["model"]=="TB320FC" and after["hardware_serial"]=="__HA_Y700_SERIAL_RAW__","Wrong tablet"
           assert after.get("slideshow")=="versionName=2.7.3"
           print("DEVICE_APP_VERSION",after.get("slideshow","unknown"),flush=True)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
@@ -58,7 +62,7 @@ jobs:
           except RuntimeError:
               r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
               session=r.get("data",r)["session"]
-          assert re.fullmatch(r"192\.168\.0\.34:\d{1,5}",after["serial"])
+          assert re.fullmatch(r"__HA_LAN_ADDR_3_DOT1__:\d{1,5}",after["serial"])
           with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":after["serial"]},f)
           os.chmod("/tmp/y700-youtube-ingress.json",0o600)
           w.close()
@@ -68,7 +72,7 @@ jobs:
           const fs=require("node:fs"),assert=require("node:assert/strict");
           (async()=>{
             const path="/tmp/y700-youtube-ingress.json",conf=JSON.parse(fs.readFileSync(path));
-            assert(/^192\.168\.0\.34:\d+$/.test(conf.serial));
+            assert(/^__HA_LAN_ADDR_3_DOT1__:\d+$/.test(conf.serial));
             const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
             try{
               const context=await browser.newContext({viewport:{width:1400,height:900}});
@@ -90,7 +94,7 @@ jobs:
                 }
                 return data.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
               }
-              assert((await cmd("shell getprop ro.serialno")).includes("HA1XEY3J"));
+              assert((await cmd("shell getprop ro.serialno")).includes("__HA_Y700_SERIAL_RAW__"));
               assert((await cmd("shell getprop ro.product.model")).includes("TB320FC"));
               const phrase="멜론에서 소연의 퇴사할게요 틀어 줘";
               const relevant=l=>/RESOLVE_ERROR stage=[a-z_]+ type=[A-Za-z]+ at=[A-Za-z0-9_.$:]+|ORIGINAL_RESOLVER ok=(?:true|false)|RECOVERY_RESOLVER ok=(?:true|false)|RESOLVE_FOUND stage=[a-z_]+ id=602862199|RESOLVE_STAGE [a-z_]+|RESOLVE_HTTP host=[\w.]+ code=\d{3}|RESOLVE_PLAY ok=false reason=[a-z_]+|PROBE (?:command ok=(?:true|false) destination=[a-z]+|command parse_failed|result=disabled_or_permission_missing)|TRACK_(?:ATTEMPT|VERIFIED) method=[a-z_]+ id=602862199|TRACK_UNVERIFIED method=[a-z_]+ state=-?\d+/.exec(l)?.[0];
@@ -116,3 +120,36 @@ jobs:
           })().catch(e=>{console.error("MELON_LOG_READ_FAILED",e.name);process.exitCode=1});
           JS
           node /tmp/y700-camera-diag.cjs
+          HA_PRIVATE_SCRIPT_EOF
+          python3 - "$__ha_script" <<'HA_PRIVATE_RENDER_EOF'
+          import ipaddress, json, os, pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          source = p.read_text(encoding="utf-8")
+          try:
+              config = json.loads(os.environ.get("HA_LAN_CONFIG", ""))
+              if not isinstance(config, dict):
+                  raise ValueError()
+              pattern = re.compile(r"__HA_(LAN_ADDR_[0-9]+|Y700_SERIAL)_(RAW|DOT[1-4])__")
+              def render(m):
+                  key, fmt = m.groups()
+                  value = config[key]
+                  if not isinstance(value, str):
+                      raise ValueError()
+                  if key == "Y700_SERIAL":
+                      if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", value) or fmt != "RAW":
+                          raise ValueError()
+                  else:
+                      value = str(ipaddress.IPv4Address(value))
+                  result = value if fmt == "RAW" else value.replace(".", chr(92) * int(fmt[-1]) + ".")
+                  print("::add-mask::" + value, flush=True)
+                  if result != value:
+                      print("::add-mask::" + result, flush=True)
+                  return result
+              rendered = pattern.sub(render, source)
+              if pattern.search(rendered):
+                  raise ValueError()
+          except (ValueError, KeyError, TypeError, AttributeError):
+              raise SystemExit("Missing or invalid HA_LAN_CONFIG repository secret; configure it before running this workflow.") from None
+          p.write_text(rendered, encoding="utf-8")
+          HA_PRIVATE_RENDER_EOF
+          bash --noprofile --norc -e -o pipefail "$__ha_script"

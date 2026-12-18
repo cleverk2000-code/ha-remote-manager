@@ -1,8 +1,9 @@
 name: PhotoFrame encrypted Kidsnote digest handoff
 on:
+  workflow_dispatch:
   push:
     branches: [main]
-    paths: ['photoframe-kids-digest/request.json']
+    paths: ['photoframe-kids-digest/trigger.json']
 permissions:
   contents: read
 concurrency:
@@ -16,6 +17,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore restricted project inputs
+        env:
+          HA_PRIVATE_READ_TOKEN: ${{ secrets.HA_PRIVATE_READ_TOKEN }}
+        run: |
+          python3 .github/scripts/restore-private-inputs.py 'cleverk2000-code/photoframe' 'ha-manager-data-20261218' 'photoframe-kids-digest/request.json'
       - run: python -m pip install --quiet websocket-client==1.8.0
       - env:
           HA_URL: ${{ secrets.HA_URL }}

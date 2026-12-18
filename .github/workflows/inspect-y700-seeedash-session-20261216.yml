@@ -1,8 +1,6 @@
 name: Verify previously paired Y700 for stock Seeedash deployment
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/inspect-y700-seeedash-session-20261216.yml']
+  workflow_dispatch:
 permissions: {}
 concurrency:
   group: y700-device-test
@@ -17,7 +15,13 @@ jobs:
       - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
         run: |
+          umask 077
+          __ha_script="$(mktemp)"
+          trap 'rm -f "$__ha_script"' EXIT
+          cat > "$__ha_script" <<'HA_PRIVATE_SCRIPT_EOF'
           python3 -u - <<'PY'
           import os,json,time,urllib.request,urllib.error,re
           import websocket
@@ -35,12 +39,12 @@ jobs:
               return result.get("service_response",result)
           try:
               d=call("status",{})
-              print("Y700_STATUS_MATCH",d.get("hardware_serial")=="HA1XEY3J" and d.get("model")=="TB320FC",flush=True)
+              print("Y700_STATUS_MATCH",d.get("hardware_serial")=="__HA_Y700_SERIAL_RAW__" and d.get("model")=="TB320FC",flush=True)
           except Exception as e:
               print("ATLAS_STATUS_UNAVAILABLE",type(e).__name__,flush=True)
-          assert d.get("hardware_serial")=="HA1XEY3J" and d.get("model")=="TB320FC"
+          assert d.get("hardware_serial")=="__HA_Y700_SERIAL_RAW__" and d.get("model")=="TB320FC"
           serial=d["serial"]
-          assert re.fullmatch(r"(?:192\.168\.0\.34:[0-9]{1,5}|adb-HA1XEY3J[\w.-]+|HA1XEY3J)",serial)
+          assert re.fullmatch(r"(?:__HA_LAN_ADDR_3_DOT1__:[0-9]{1,5}|adb-__HA_Y700_SERIAL_RAW__[\w.-]+|__HA_Y700_SERIAL_RAW__)",serial)
           w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
           assert json.loads(w.recv())["type"]=="auth_required"
           w.send(json.dumps({"type":"auth","access_token":token}))
@@ -123,10 +127,10 @@ jobs:
               const hw=await cmd(prefix+"shell getprop ro.serialno");
               const model=await cmd(prefix+"shell getprop ro.product.model");
               const match=(s,r)=>s.split("\n").some(l=>r.test(l.trim()));
-              const verified=match(hw,/^HA1XEY3J$/)&&match(model,/^(?:Lenovo )?TB320FC$/i);
+              const verified=match(hw,/^__HA_Y700_SERIAL_RAW__$/)&&match(model,/^(?:Lenovo )?TB320FC$/i);
               console.log("Y700_VERIFIED",verified);
               if(!verified){
-                console.log("Y700_RESULT_FLAGS",JSON.stringify({out:!!hw,serial:hw.includes("HA1XEY3J"),model:model.includes("TB320FC"),denied:/not allowed|denied|error|failed|invalid/i.test(hw)}));
+                console.log("Y700_RESULT_FLAGS",JSON.stringify({out:!!hw,serial:hw.includes("__HA_Y700_SERIAL_RAW__"),model:model.includes("TB320FC"),denied:/not allowed|denied|error|failed|invalid/i.test(hw)}));
                 return;
               }
               const probe=async(line,ms=2600)=>cmd(prefix+"shell "+line,ms);
@@ -188,3 +192,37 @@ jobs:
           })().catch(e=>{console.error("Y700_CHECK_FAILED",e.name);process.exitCode=1});
           JS
           node /tmp/y700-camera-diag.cjs
+
+          HA_PRIVATE_SCRIPT_EOF
+          python3 - "$__ha_script" <<'HA_PRIVATE_RENDER_EOF'
+          import ipaddress, json, os, pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          source = p.read_text(encoding="utf-8")
+          try:
+              config = json.loads(os.environ.get("HA_LAN_CONFIG", ""))
+              if not isinstance(config, dict):
+                  raise ValueError()
+              pattern = re.compile(r"__HA_(LAN_ADDR_[0-9]+|Y700_SERIAL)_(RAW|DOT[1-4])__")
+              def render(m):
+                  key, fmt = m.groups()
+                  value = config[key]
+                  if not isinstance(value, str):
+                      raise ValueError()
+                  if key == "Y700_SERIAL":
+                      if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", value) or fmt != "RAW":
+                          raise ValueError()
+                  else:
+                      value = str(ipaddress.IPv4Address(value))
+                  result = value if fmt == "RAW" else value.replace(".", chr(92) * int(fmt[-1]) + ".")
+                  print("::add-mask::" + value, flush=True)
+                  if result != value:
+                      print("::add-mask::" + result, flush=True)
+                  return result
+              rendered = pattern.sub(render, source)
+              if pattern.search(rendered):
+                  raise ValueError()
+          except (ValueError, KeyError, TypeError, AttributeError):
+              raise SystemExit("Missing or invalid HA_LAN_CONFIG repository secret; configure it before running this workflow.") from None
+          p.write_text(rendered, encoding="utf-8")
+          HA_PRIVATE_RENDER_EOF
+          bash --noprofile --norc -e -o pipefail "$__ha_script"
