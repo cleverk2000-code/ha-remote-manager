@@ -1,0 +1,136 @@
+name: Validate and repair Y700 APK release source without restart
+on:
+  push:
+    branches: [y700-release-pointer-repair-20261218]
+permissions: {}
+jobs:
+  patch:
+    if: github.repository == 'cleverk2000-code/ha-remote-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Verify the installed release source and preserve rollback
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64,gzip,hashlib,json,os,re,secrets,shlex,time
+          from contextlib import closing
+          from urllib.parse import urlsplit
+          from urllib.request import Request,build_opener,HTTPRedirectHandler
+          from urllib.error import HTTPError
+          import websocket
+          old="\"\"\"Download only explicitly versioned trusted repository releases.\"\"\"\nimport hashlib\nimport json\nimport re\nimport tempfile\nimport urllib.request\nfrom urllib.parse import urlsplit\nfrom contextlib import contextmanager\nfrom pathlib import Path\nfrom .bridge import BridgeError\n\nREPO = \"cleverk2000-code/y700-sensevoice-wyoming\"\nLIMIT = 180 * 1024 * 1024\n\nclass SafeRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        u = urlsplit(newurl)\n        if u.scheme != \"https\" or u.hostname not in {\"release-assets.githubusercontent.com\", \"objects.githubusercontent.com\", \"github-releases.githubusercontent.com\"} or u.username or u.password or u.port not in (None, 443):\n            raise BridgeError(\"Unexpected GitHub download redirect\")\n        return urllib.request.Request(newurl, headers={\"User-Agent\": \"HA-Y700ADB/1.0\"})\n\n@contextmanager\ndef apk_release(version, token):\n    if not re.fullmatch(r\"\\d+\\.\\d+\\.\\d+\", version):\n        raise BridgeError(\"Explicit release version required, e.g. 2.4.0\")\n    opener = urllib.request.build_opener(SafeRedirect())\n    headers = {\"User-Agent\": \"HA-Y700ADB/1.0\", \"Accept\": \"application/vnd.github+json\", \"X-GitHub-Api-Version\": \"2022-11-28\"}\n    if token:\n        headers[\"Authorization\"] = \"Bearer \" + token\n    base = f\"https://api.github.com/repos/{REPO}\"\n    with opener.open(urllib.request.Request(base + \"/releases/tags/google-v\" + version, headers=headers), timeout=25) as response:\n        release = json.loads(response.read(2 * 1024 * 1024))\n    if release.get(\"draft\") or release.get(\"prerelease\") or release.get(\"tag_name\") != \"google-v\" + version:\n        raise BridgeError(\"Not a published versioned release\")\n    name = f\"Y700-GoogleVoice-{version}.apk\"\n    assets = [a for a in release.get(\"assets\", []) if a.get(\"name\") == name and a.get(\"state\") == \"uploaded\"]\n    if len(assets) != 1:\n        raise BridgeError(\"Expected APK asset not found\")\n    asset = assets[0]\n    digest = asset.get(\"digest\") or \"\"\n    if not re.fullmatch(r\"sha256:[a-f0-9]{64}\", digest):\n        raise BridgeError(\"Release asset lacks SHA-256 digest; installation refused\")\n    size = int(asset[\"size\"])\n    if not 0 < size <= LIMIT:\n        raise BridgeError(\"APK size out of range\")\n    asset_id = int(asset[\"id\"])\n    headers[\"Accept\"] = \"application/octet-stream\"\n    with tempfile.TemporaryDirectory(prefix=\"y700adb-\") as tmp:\n        path = Path(tmp) / name\n        sha = hashlib.sha256()\n        total = 0\n        with opener.open(urllib.request.Request(base + \"/releases/assets/\" + str(asset_id), headers=headers), timeout=60) as src, path.open(\"wb\") as dst:\n            while chunk := src.read(65536):\n                total += len(chunk)\n                if total > size:\n                    raise BridgeError(\"APK exceeds expected size\")\n                dst.write(chunk)\n                sha.update(chunk)\n        if total != size or \"sha256:\" + sha.hexdigest() != digest:\n            raise BridgeError(\"APK SHA-256/size mismatch\")\n        yield path, size, digest\n".encode()
+          new="\"\"\"Download only explicitly versioned trusted repository releases.\"\"\"\nimport hashlib\nimport json\nimport re\nimport tempfile\nimport urllib.request\nfrom urllib.parse import urlsplit\nfrom contextlib import contextmanager\nfrom pathlib import Path\nfrom .bridge import BridgeError\n\nREPO = \"cleverk2000-code/y700-voice-ha-apk\"\nLIMIT = 180 * 1024 * 1024\n\nclass SafeRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        u = urlsplit(newurl)\n        if u.scheme != \"https\" or u.hostname not in {\"release-assets.githubusercontent.com\", \"objects.githubusercontent.com\", \"github-releases.githubusercontent.com\"} or u.username or u.password or u.port not in (None, 443):\n            raise BridgeError(\"Unexpected GitHub download redirect\")\n        return urllib.request.Request(newurl, headers={\"User-Agent\": \"HA-Y700ADB/1.0\"})\n\n@contextmanager\ndef apk_release(version, token):\n    if not re.fullmatch(r\"\\d+\\.\\d+\\.\\d+\", version):\n        raise BridgeError(\"Explicit release version required, e.g. 2.4.0\")\n    opener = urllib.request.build_opener(SafeRedirect())\n    headers = {\"User-Agent\": \"HA-Y700ADB/1.0\", \"Accept\": \"application/vnd.github+json\", \"X-GitHub-Api-Version\": \"2022-11-28\"}\n    # Releases are public; do not send the old private-repository credential.\n    base = f\"https://api.github.com/repos/{REPO}\"\n    with opener.open(urllib.request.Request(base + \"/releases/tags/google-v\" + version, headers=headers), timeout=25) as response:\n        release = json.loads(response.read(2 * 1024 * 1024))\n    if release.get(\"draft\") or release.get(\"prerelease\") or release.get(\"tag_name\") != \"google-v\" + version:\n        raise BridgeError(\"Not a published versioned release\")\n    name = f\"Y700-GoogleVoice-{version}.apk\"\n    assets = [a for a in release.get(\"assets\", []) if a.get(\"name\") == name and a.get(\"state\") == \"uploaded\"]\n    if len(assets) != 1:\n        raise BridgeError(\"Expected APK asset not found\")\n    asset = assets[0]\n    digest = asset.get(\"digest\") or \"\"\n    if not re.fullmatch(r\"sha256:[a-f0-9]{64}\", digest):\n        raise BridgeError(\"Release asset lacks SHA-256 digest; installation refused\")\n    size = int(asset[\"size\"])\n    if not 0 < size <= LIMIT:\n        raise BridgeError(\"APK size out of range\")\n    asset_id = int(asset[\"id\"])\n    headers[\"Accept\"] = \"application/octet-stream\"\n    with tempfile.TemporaryDirectory(prefix=\"y700adb-\") as tmp:\n        path = Path(tmp) / name\n        sha = hashlib.sha256()\n        total = 0\n        with opener.open(urllib.request.Request(base + \"/releases/assets/\" + str(asset_id), headers=headers), timeout=60) as src, path.open(\"wb\") as dst:\n            while chunk := src.read(65536):\n                total += len(chunk)\n                if total > size:\n                    raise BridgeError(\"APK exceeds expected size\")\n                dst.write(chunk)\n                sha.update(chunk)\n        if total != size or \"sha256:\" + sha.hexdigest() != digest:\n            raise BridgeError(\"APK SHA-256/size mismatch\")\n        yield path, size, digest\n".encode()
+          assert len(new)==3075
+          compile(new,"release.py","exec")
+          old_sha=hashlib.sha256(old).hexdigest()
+          new_sha=hashlib.sha256(new).hexdigest()
+          blob=base64.b64encode(gzip.compress(new,mtime=0)).decode()
+          assert len(blob)<2400
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and u.path in ("","/") and not any((u.username,u.password,u.query,u.fragment))
+          origin="https://"+u.netloc
+          wsorigin="wss://"+u.netloc
+          phase="ha_websocket"
+          result=None
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          try:
+              with closing(websocket.create_connection(wsorigin+"/api/websocket",timeout=25,redirect_limit=0)) as ws:
+                  assert json.loads(ws.recv())["type"]=="auth_required"
+                  ws.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(ws.recv())["type"]=="auth_ok"
+                  seq=0
+                  def call(typ,**kw):
+                      global seq
+                      seq+=1
+                      ws.send(json.dumps(dict(id=seq,type=typ,**kw)))
+                      a=json.loads(ws.recv())
+                      if a.get("id")!=seq or not a.get("success"): raise RuntimeError("HA request rejected")
+                      return a["result"]
+                  def sup(path,method="get"):
+                      v=call("supervisor/api",endpoint=path,method=method,timeout=15)
+                      return v.get("data",v)
+                  phase="terminal_addon"
+                  entry=slug=None
+                  for candidate in ("core_ssh","a0d7b954_ssh"):
+                      try:
+                          i=sup("/addons/"+candidate+"/info")
+                          if i.get("state")=="started" and i.get("ingress") is True:
+                              entry=i["ingress_entry"].rstrip("/")+"/";slug=candidate;break
+                      except Exception: pass
+                  if not slug:
+                      result="NO_RUNNING_TERMINAL"
+                  else:
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",entry)
+                      phase="terminal_ingress_session"
+                      try: cookie=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: cookie=sup("/ingress/session",method="post")["session"]
+                      assert isinstance(cookie,str) and re.fullmatch(r"[A-Za-z0-9_.~=-]{15,400}",cookie)
+              if result is None:
+                  phase="terminal_token"
+                  h="ingress_session="+cookie
+                  op=build_opener(NoRedirect())
+                  with op.open(Request(origin+entry+"token",headers={"Cookie":h}),timeout=15) as response:
+                      ttytoken=json.loads(response.read(8000)).get("token","")
+                  assert isinstance(ttytoken,str) and len(ttytoken)<4096
+                  phase="terminal_socket"
+                  with closing(websocket.create_connection(wsorigin+entry+"ws",timeout=12,redirect_limit=0,cookie=h,origin=origin,subprotocols=["tty"])) as terminal:
+                      terminal.send_binary(json.dumps({"AuthToken":ttytoken,"columns":200,"rows":30}).encode())
+                      seed=secrets.token_hex(5)
+                      end="END_"+seed
+                      lines=[
+                          "umask 077",
+                          "f=/config/custom_components/y700adb/release.py",
+                          "emit() { printf '\\n%s%s %s\\n' 'Y700PATCH_' '"+seed+"' \"$1\"; }",
+                          "sum() { sha256sum \"$1\" | cut -d' ' -f1; }",
+                          'if [ ! -f "$f" ] || [ -L "$f" ]; then emit NOT_FOUND; exit; fi',
+                          'current=$(sum "$f")',
+                          'if [ "$current" = '+new_sha+' ]; then emit ALREADY_NEW; exit; fi',
+                          'if [ "$current" != '+old_sha+' ]; then',
+                          "  if grep -Fxq 'REPO = \"cleverk2000-code/y700-voice-ha-apk\"' \"$f\"; then emit NEW_DIFFERENT; elif grep -Fxq 'REPO = \"cleverk2000-code/y700-sensevoice-wyoming\"' \"$f\"; then emit OLD_DIFFERENT; else emit UNKNOWN_SOURCE; fi",
+                          '  exit',
+                          'fi',
+                          'tmp=$(mktemp "${f}.new.XXXXXX") || { emit TEMP_FAILED; exit; }',
+                          'bak=$(mktemp "${f}.before-tablet-adb.XXXXXX") || { rm -f "$tmp"; emit BACKUP_FAILED; exit; }',
+                          'if ! cp -p "$f" "$bak" || [ "$(sum "$bak")" != '+old_sha+' ]; then rm -f "$tmp"; emit BACKUP_FAILED; exit; fi',
+                          'if ! printf %s '+shlex.quote(blob)+' | base64 -d | gzip -dc > "$tmp"; then rm -f "$tmp"; emit PAYLOAD_FAILED; exit; fi',
+                          'if [ "$(sum "$tmp")" != '+new_sha+' ]; then rm -f "$tmp"; emit HASH_FAILED; exit; fi',
+                          'if [ "$(sum "$f")" != '+old_sha+' ]; then rm -f "$tmp"; emit CHANGED_CONCURRENTLY; exit; fi',
+                          'if ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$f"; then rm -f "$tmp"; emit WRITE_FAILED; exit; fi',
+                          'log=$(mktemp /tmp/y700-check.XXXXXX)',
+                          'if [ -n "$log" ] && ha core check >"$log" 2>&1 && [ "$(sum "$f")" = '+new_sha+' ]; then',
+                          '  rm -f "$log"; emit OLD_REPLACED_CONFIG_VALID',
+                          'else',
+                          '  [ -z "$log" ] || rm -f "$log"; restore=$(mktemp "${f}.restore.XXXXXX")',
+                          '  if [ -n "$restore" ] && cp -p "$bak" "$restore" && mv -f "$restore" "$f" && [ "$(sum "$f")" = '+old_sha+' ]; then emit CONFIG_CHECK_FAILED_ROLLED_BACK; else emit ROLLBACK_FAILED; fi',
+                          'fi'
+                      ]
+                      phase="terminal_command"
+                      terminal.send_binary(("0"+"sh <<'"+end+"'\n"+"\n".join(lines)+"\n"+end+"\n").encode())
+                      marker=re.compile(rb"(?:^|[\r\n])Y700PATCH_"+seed.encode()+rb" ([A-Z_]+)(?:[\r\n])")
+                      allowed={"NOT_FOUND","ALREADY_NEW","NEW_DIFFERENT","OLD_DIFFERENT","UNKNOWN_SOURCE","TEMP_FAILED","BACKUP_FAILED","PAYLOAD_FAILED","HASH_FAILED","CHANGED_CONCURRENTLY","WRITE_FAILED","OLD_REPLACED_CONFIG_VALID","CONFIG_CHECK_FAILED_ROLLED_BACK","ROLLBACK_FAILED"}
+                      captured=b""
+                      deadline=time.monotonic()+135
+                      while time.monotonic()<deadline:
+                          try: frame=terminal.recv()
+                          except websocket.WebSocketTimeoutException: continue
+                          if not frame: break
+                          if isinstance(frame,str):frame=frame.encode()
+                          if frame[:1]!=b"0":continue
+                          captured=(captured+frame[1:])[-30000:]
+                          m=marker.search(captured)
+                          if m and m[1].decode() in allowed:
+                              result=m[1].decode();break
+                      if result is None: result="NO_TERMINAL_RESULT"
+          except HTTPError as e:
+              result="HTTP_"+str(e.code)
+          except Exception as e:
+              result="ERROR_"+type(e).__name__
+          print("Y700_PATCH_RESULT "+json.dumps({"phase":phase,"result":result,"restart_requested":False}))
+          
+          PY
