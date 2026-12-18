@@ -1,0 +1,71 @@
+name: Create requested empty HA REST test automation
+on:
+  push:
+    branches: [ha-rest-empty-test-20261218]
+    paths: ['.github/workflows/create-empty-ha-test.yml']
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Create and verify only the requested empty automation
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time
+          from urllib.parse import urlsplit
+          from urllib.request import Request,build_opener,HTTPRedirectHandler
+          from urllib.error import HTTPError
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  raise ValueError("redirect refused")
+          opener=build_opener(NoRedirect())
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and not u.path
+          aid="chatgpt_rest_empty_test_20261218"
+          path="/api/config/automation/config/"+aid
+          desired={"alias":"테스트","description":"","triggers":[],"conditions":[],"actions":[],"mode":"single"}
+          def api(route,payload=None):
+              req=Request(base+route,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=30) as r:
+                  return json.load(r)
+          def matches(cfg):
+              return all(cfg.get(k)==v for k,v in desired.items())
+          try:
+              states=api("/api/states")
+              existing=[s for s in states if s["entity_id"].startswith("automation.") and s.get("attributes",{}).get("friendly_name")=="테스트"]
+              if any(str(s.get("attributes",{}).get("id"))!=aid for s in existing):
+                  raise SystemExit("A different automation named 테스트 already exists; no changes made.")
+              try:
+                  old=api(path)
+              except HTTPError as e:
+                  if e.code!=404: raise
+                  old=None
+              if old is None:
+                  api(path,desired)
+                  print("REST POST: created one empty automation",flush=True)
+              elif not matches(old):
+                  raise SystemExit("Test ID already exists with different config; no changes made.")
+              else:
+                  print("Automation already exists with expected config; no duplicate created.",flush=True)
+              assert matches(api(path)), "Saved config verification failed"
+              print("REST GET: saved config exactly matches empty triggers, conditions, actions",flush=True)
+              for i in range(10):
+                  all_states=api("/api/states")
+                  m=[s for s in all_states if s["entity_id"].startswith("automation.") and str(s.get("attributes",{}).get("id"))==aid]
+                  if len(m)==1:
+                      print("VERIFIED entity:",m[0]["entity_id"],"state:",m[0]["state"],flush=True)
+                      break
+                  time.sleep(2)
+              else:
+                  raise SystemExit("Config saved; live entity not yet confirmed.")
+          except HTTPError as e:
+              raise SystemExit("REST request failed: HTTP "+str(e.code)) from None
+          except Exception as e:
+              raise SystemExit("REST verification failed: "+type(e).__name__) from None
+          PY
