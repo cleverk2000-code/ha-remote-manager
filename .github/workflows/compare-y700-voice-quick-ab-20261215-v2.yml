@@ -8,10 +8,9 @@ jobs:
     timeout-minutes: 2
     steps:
       - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        env:
-          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
         run: |
           umask 077
           __ha_script="$(mktemp)"

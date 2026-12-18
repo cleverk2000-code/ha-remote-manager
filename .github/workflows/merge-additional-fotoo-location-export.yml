@@ -156,10 +156,9 @@ jobs:
       - run: python3 -m pip install --quiet websocket-client==1.8.0
       - run: npm install --no-save playwright && (test -x /usr/bin/google-chrome || npx playwright install chromium)
       - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        env:
-          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
         run: |
           umask 077
           __ha_script="$(mktemp)"
