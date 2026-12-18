@@ -70,9 +70,28 @@ jobs:
               assert d["next_run"]>time.time()+7200 and s["state"]=="success" and s["finished_at"]==s["last_success_at"]
               return s["finished_at"],d["next_run"]
           def idle(h):
-              states=h.call("get_states")
-              return not any(x.get("entity_id","").startswith(("script.","automation.")) and
-                             type(x.get("attributes",{}).get("current")) is int and x["attributes"]["current"]>0 for x in states)
+              groups={
+                  "backup_or_frame":("backup","kidsnote","photoframe","fotoframe"),
+                  "travel_access_or_window":("away","oecul","gwiga","elevator","changmun","window","door","garage","lock"),
+                  "air_or_heat":("hwangi","ventilation","heating","nanbang","fan"),
+                  "safety":("alarm","fire","siren","gas")
+              }
+              active=[]
+              for row in h.call("get_states"):
+                  e=row.get("entity_id","")
+                  count=row.get("attributes",{}).get("current",0)
+                  if e.startswith(("script.","automation.")) and type(count) is int and count>0: active.append(e)
+              hold=[k for k,tokens in groups.items() if any(any(x in e.casefold() for x in tokens) for e in active)]
+              if any(e.startswith("script.") for e in active): hold.append("script")
+              flags["restart_guard_groups"]=hold
+              flags["active_automation_count"]=len(active)
+              return not hold
+          def await_idle(h):
+              deadline=time.monotonic()+80
+              while time.monotonic()<deadline:
+                  if idle(h):return True
+                  time.sleep(5)
+              return False
           def addon_started(h):
               q=h.call("supervisor/api",endpoint="/addons/local_photoframe/info",method="get")
               return q.get("data",q).get("state")=="started"
@@ -98,7 +117,7 @@ jobs:
                   phase="preflight_photoframe"
                   assert addon_started(h)
                   phase="preflight_idle"
-                  assert idle(h)
+                  assert await_idle(h)
                   phase="preflight_backup"
                   old_sync=backup()
                   phase="preflight_marketplace"
@@ -114,7 +133,7 @@ jobs:
                   phase="validate_after_install"
                   cfg=http("/api/config/core/check_config",payload={},timeout=110)
                   assert cfg.get("result")=="valid" and not cfg.get("errors")
-                  assert idle(h) and backup()[0]==old_sync[0]
+                  assert await_idle(h) and backup()[0]==old_sync[0]
                   phase="request_restart_once"
                   h.ws.settimeout(12)
                   flags["restart"]=True
