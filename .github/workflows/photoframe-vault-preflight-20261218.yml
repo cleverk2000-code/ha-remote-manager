@@ -1,0 +1,51 @@
+name: PhotoFrame private vault read-only preflight
+on:
+  push:
+    branches: [photoframe-vault-preflight-20261218]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'cleverk2000-code/ha-remote-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify private vault ref and metadata
+        shell: bash
+        env:
+          PHOTOF_READ_TOKEN: ${{ secrets.HA_PRIVATE_READ_TOKEN_V2 }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          def run():
+              token = os.environ["PHOTOF_READ_TOKEN"].strip()
+              if not token:
+                  print("FAIL: missing secret")
+                  return False
+              sha = "0ae5a936de824b55b7512cc19d12d8e86c81453f"
+              tree = "30840116cea501669ff864306716d7b75f6a7525"
+              opener = build_opener(NoRedirect())
+              root = "https://api.github.com/repos/cleverk2000-code/photoframe-data"
+              def get(path):
+                  headers = {"Authorization": "Bearer " + token,
+                             "Accept": "application/vnd.github+json"}
+                  with opener.open(Request(root + path, headers=headers), timeout=12) as resp:
+                      return json.loads(resp.read(65536))
+              ref = get("/git/ref/heads/ha-manager-data-20261218")["object"]
+              return (ref["type"] == "commit" and ref["sha"] == sha and
+                      get("/git/commits/" + sha)["tree"]["sha"] == tree and
+                      get("/git/trees/" + tree).get("truncated") is False)
+          try:
+              ok = run()
+          except HTTPError as err:
+              print("FAIL: GitHub HTTP", int(err.code))
+              sys.exit(1)
+          except Exception:
+              ok = False
+          print("PASS" if ok else "FAIL")
+          sys.exit(0 if ok else 1)
+          PY
