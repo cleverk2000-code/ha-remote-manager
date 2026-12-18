@@ -1,0 +1,41 @@
+name: Deploy PhotoFrame information text AA 0.1.22
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/deploy-photoframe-info-aa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-info-aa-deploy
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: c052746a3d6b2378fa5a52336914ea10ada641f5
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify information-only rasterizer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-noto-cjk
+          python -m pip install -r verified-photoframe/photoframe_app/requirements.txt websocket-client==1.8.0
+          cd verified-photoframe
+          PYTHONPATH=photoframe_app/src python -m unittest discover -s tests -p test_render.py -v
+      - name: Upgrade existing local app and verify fresh PNG
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python -u .github/scripts/deploy-photoframe-info-aa.py
