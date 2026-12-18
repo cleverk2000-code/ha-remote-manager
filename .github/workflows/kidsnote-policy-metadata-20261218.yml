@@ -1,0 +1,42 @@
+name: Read Kidsnote server sync status without starting a sync
+on:
+  push:
+    branches: [kidsnote-policy-metadata-20261218]
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'cleverk2000-code/ha-remote-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read current Kidsnote sync state only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):return None
+          u=urlsplit(os.environ["HA_URL"].strip())
+          t=os.environ["HA_TOKEN"].strip()
+          assert t and u.scheme=="https" and u.hostname and u.path in ("","/") and not any((u.username,u.password,u.query,u.fragment))
+          op=urllib.request.build_opener(NoRedirect())
+          url="https://"+u.netloc+"/api/kr_kidsnote_kit/backup/status"
+          try:
+              with op.open(urllib.request.Request(url,headers={"Authorization":"Bearer "+t}),timeout=25) as r:
+                  d=json.loads(r.read(500001))
+              safe={k:d.get(k) for k in ("running","can_trigger","next_run","cooldown_until") if type(d.get(k)) in (bool,int,float)}
+              raw=d.get("status") or {}
+              for k in ("finished_at","started_at","last_success_at"):
+                  val=raw.get(k)
+                  if isinstance(val,str) and re.fullmatch(r"20[0-9TZ:.+ -]{8,36}",val):
+                      safe[k]=val
+              safe["server_cooldown_active"]=type(safe.get("cooldown_until")) in (int,float) and safe["cooldown_until"]>time.time()
+              print("KIDS_RUNTIME "+json.dumps(safe))
+          except urllib.error.HTTPError as e:
+              print("KIDS_RUNTIME "+json.dumps({"http":e.code}))
+          except Exception as e:
+              print("KIDS_RUNTIME "+json.dumps({"error":type(e).__name__}))
+          PY
