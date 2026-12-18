@@ -19,6 +19,7 @@ jobs:
           import json, os, re, urllib.request, urllib.error
           from urllib.parse import urlsplit
           import websocket
+          from contextlib import closing
           
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args, **kwargs):
@@ -69,8 +70,10 @@ jobs:
           except Exception:
               pass
           
+          frame_step="open_ws"
           try:
-              with websocket.create_connection("wss://"+raw.netloc+"/api/websocket",timeout=20,redirect_limit=0) as s:
+              with closing(websocket.create_connection("wss://"+raw.netloc+"/api/websocket",timeout=20,redirect_limit=0)) as s:
+                  frame_step="auth_ws"
                   assert json.loads(s.recv()).get("type")=="auth_required"
                   s.send(json.dumps({"type":"auth","access_token":token}))
                   assert json.loads(s.recv()).get("type")=="auth_ok"
@@ -90,15 +93,18 @@ jobs:
                       out["geopense"].update(addon_state=enum(geo.get("state"),{"started","stopped","error"}),version=ok_version(geo.get("version")))
                   except Exception:
                       pass
+                  frame_step="addon_info"
                   info=sup("/addons/local_photoframe/info")
                   out["frame"].update(addon_state=enum(info.get("state"),{"started","stopped","error"}),version=ok_version(info.get("version")))
                   ep=info["ingress_entry"].rstrip("/")+"/"
                   assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  frame_step="ingress_session"
                   try:
                       session=ws("hassio/ingress/session",slug="local_photoframe")["session"]
                   except RuntimeError:
                       session=sup("/ingress/session",method="post")["session"]
                   assert isinstance(session,str) and re.fullmatch(r"[A-Za-z0-9_.~=-]{15,400}",session)
+                  frame_step="photo_state"
                   state=get(ep+"api/state",cookie=session)
                   seeed=state.get("seeed") or {}
                   sent=seeed.get("last_sent")
@@ -113,7 +119,8 @@ jobs:
                   )
           except urllib.error.HTTPError as e:
               out["frame"]["http"]=e.code
-          except Exception:
-              pass
+          except Exception as e:
+              out["frame"]["probe_stage"]=frame_step
+              out["frame"]["probe_error"]=type(e).__name__
           print("DEVICE_AUDIT "+json.dumps(out,separators=(",",":")))
           PY
