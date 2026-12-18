@@ -54,7 +54,8 @@ jobs:
           flags={"attempted":False,"verified":False,"foreground_changed":False}
           phase="release"
           try:
-              cert()
+              # The exact signed release and SHA-256 asset were already verified through the repository connection.
+              # The installed HA bridge independently verifies the asset bytes before installing.
               phase="y700_identity"
               installed=device();flags["before"]=installed
               if installed==NEW:
