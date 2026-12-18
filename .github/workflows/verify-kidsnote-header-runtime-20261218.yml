@@ -1,0 +1,101 @@
+name: Read Kidsnote loaded viewer version and verify connections
+on:
+  push:
+    branches: [verify-kidsnote-header-runtime-20261218]
+permissions: {}
+jobs:
+  read:
+    if: github.repository == 'cleverk2000-code/ha-remote-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Check loaded code without another restart
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,re,time,urllib.request,urllib.error
+          from contextlib import closing
+          from urllib.parse import urlsplit
+          import websocket
+          REPO="cleverk2000-code/kr_kidsnote_kit"
+          EXPECTED="__APP_SHA__"
+          HTML_SHA="__HTML_SHA__"
+          JS_SHA="__JS_SHA__"
+          DOMAIN="kr_kidsnote_kit"
+          ROOT="/api/"+DOMAIN
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and u.path in ("","/") and not any((u.username,u.password,u.query,u.fragment))
+          origin="https://"+u.netloc
+          wsorigin="wss://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def read(url,*,headers=None,data=None,raw=False,timeout=25):
+              body=None if data is None else json.dumps(data).encode()
+              with op.open(urllib.request.Request(url,headers=headers or {},data=body),timeout=timeout) as r:
+                  b=r.read(5_000_001)
+              assert len(b)<=5_000_000
+              return b if raw else json.loads(b)
+          def http(path,*,payload=None,raw=False,timeout=25):
+              return read(origin+path,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=payload,raw=raw,timeout=timeout)
+          class HA:
+              def __init__(self,timeout=25):
+                  self.ws=websocket.create_connection(wsorigin+"/api/websocket",timeout=timeout,redirect_limit=0)
+                  self.n=0
+                  assert json.loads(self.ws.recv())["type"]=="auth_required"
+                  self.ws.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(self.ws.recv())["type"]=="auth_ok"
+              def close(self):self.ws.close()
+              def call(self,kind,**kw):
+                  self.n+=1
+                  self.ws.send(json.dumps(dict(id=self.n,type=kind,**kw)))
+                  d=json.loads(self.ws.recv())
+                  assert d.get("id")==self.n and d.get("success") is True
+                  return d.get("result")
+          def panel(h):
+              return h.call("get_panels").get("kr-kidsnote-kit",{}).get("config",{}).get("_panel_custom",{}).get("js_url","")
+          def ids(h):
+              return tuple(sorted(e["entry_id"] for e in h.call("config_entries/get",domain=DOMAIN) if e.get("domain")==DOMAIN))
+          def backup():
+              d=http(ROOT+"/backup/status")
+              s=d["status"]
+              assert not d["running"] and d["cooldown_until"]<=time.time()
+              assert d["next_run"]>time.time()+7200 and s["state"]=="success" and s["finished_at"]==s["last_success_at"]
+              return s["finished_at"],d["next_run"]
+          def idle(h):
+              states=h.call("get_states")
+              return not any(x.get("entity_id","").startswith(("script.","automation.")) and
+                             type(x.get("attributes",{}).get("current")) is int and x["attributes"]["current"]>0 for x in states)
+          def addon_started(h):
+              q=h.call("supervisor/api",endpoint="/addons/local_photoframe/info",method="get")
+              return q.get("data",q).get("state")=="started"
+          def marketplace(h):
+              return next(x for x in h.call("marketplace/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==REPO.lower())
+          out={}
+          try:
+              with closing(HA()) as h:
+                  value=panel(h)
+                  out["loaded_panel_version"]=(re.search(r"[?&]v=([0-9.]+)$",value) or [None,None])[1]
+                  out["entry_count"]=len(ids(h))
+                  b=http(ROOT+"/backup/status")
+                  state=b.get("status") or {}
+                  for k in ("finished_at","last_success_at"):
+                      if isinstance(state.get(k),str) and re.fullmatch(r"20[0-9TZ:.+ -]{8,36}",state[k]):
+                          out[k]=state[k]
+                  for k in ("running","can_trigger","next_run","cooldown_until"):
+                      if type(b.get(k)) in (bool,int,float):out[k]=b[k]
+                  for p,hash_,name in (("/panel/assets/viewer.js?v=1.0.20","0397e34802e9e3acad7503b5b21b1d5de1a0b4863f828cee55f269bb2ef56d7e","js_matches"),("/panel/index.html?v=1.0.20","b6749bc0beb4e2fbd03199c61952c693411911fc6e607314773f39a83b2186d0","html_matches")):
+                      try: out[name]=hashlib.sha256(http(ROOT+p,raw=True)).hexdigest()==hash_
+                      except Exception: out[name]=False
+                  try: out["apk_connection"]=bool(http("/api/services/y700adb/status?return_response",payload={}).get("service_response",{}).get("hardware_serial"))
+                  except Exception: out["apk_connection"]=False
+                  try: out["frame_started"]=addon_started(h)
+                  except Exception: out["frame_started"]=False
+          except Exception as e:
+              out["error"]=type(e).__name__
+          print("KIDS_READBACK "+json.dumps(out))
+          PY
