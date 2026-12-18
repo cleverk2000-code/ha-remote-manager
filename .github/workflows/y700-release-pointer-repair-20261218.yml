@@ -1,4 +1,4 @@
-name: Validate and repair Y700 APK release source without restart
+name: Read installed Y700 release source fingerprint
 on:
   push:
     branches: [y700-release-pointer-repair-20261218]
@@ -81,52 +81,33 @@ jobs:
                   phase="terminal_socket"
                   with closing(websocket.create_connection(wsorigin+entry+"ws",timeout=12,redirect_limit=0,cookie=h,origin=origin,subprotocols=["tty"])) as terminal:
                       terminal.send_binary(json.dumps({"AuthToken":ttytoken,"columns":200,"rows":30}).encode())
+                      terminal.settimeout(4)
+                      try: terminal.recv()
+                      except websocket.WebSocketTimeoutException: pass
                       seed=secrets.token_hex(5)
-                      end="END_"+seed
-                      lines=[
-                          "umask 077",
-                          "f=/config/custom_components/y700adb/release.py",
-                          "emit() { printf '\\n%s%s %s\\n' 'Y700PATCH_' '"+seed+"' \"$1\"; }",
-                          "sum() { sha256sum \"$1\" | cut -d' ' -f1; }",
-                          'if [ ! -f "$f" ] || [ -L "$f" ]; then emit NOT_FOUND; exit; fi',
-                          'current=$(sum "$f")',
-                          'if [ "$current" = '+new_sha+' ]; then emit ALREADY_NEW; exit; fi',
-                          'if [ "$current" != '+old_sha+' ]; then',
-                          "  if grep -Fxq 'REPO = \"cleverk2000-code/y700-voice-ha-apk\"' \"$f\"; then emit NEW_DIFFERENT; elif grep -Fxq 'REPO = \"cleverk2000-code/y700-sensevoice-wyoming\"' \"$f\"; then emit OLD_DIFFERENT; else emit UNKNOWN_SOURCE; fi",
-                          '  exit',
-                          'fi',
-                          'tmp=$(mktemp "${f}.new.XXXXXX") || { emit TEMP_FAILED; exit; }',
-                          'bak=$(mktemp "${f}.before-tablet-adb.XXXXXX") || { rm -f "$tmp"; emit BACKUP_FAILED; exit; }',
-                          'if ! cp -p "$f" "$bak" || [ "$(sum "$bak")" != '+old_sha+' ]; then rm -f "$tmp"; emit BACKUP_FAILED; exit; fi',
-                          'if ! printf %s '+shlex.quote(blob)+' | base64 -d | gzip -dc > "$tmp"; then rm -f "$tmp"; emit PAYLOAD_FAILED; exit; fi',
-                          'if [ "$(sum "$tmp")" != '+new_sha+' ]; then rm -f "$tmp"; emit HASH_FAILED; exit; fi',
-                          'if [ "$(sum "$f")" != '+old_sha+' ]; then rm -f "$tmp"; emit CHANGED_CONCURRENTLY; exit; fi',
-                          'if ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$f"; then rm -f "$tmp"; emit WRITE_FAILED; exit; fi',
-                          'log=$(mktemp /tmp/y700-check.XXXXXX)',
-                          'if [ -n "$log" ] && ha core check >"$log" 2>&1 && [ "$(sum "$f")" = '+new_sha+' ]; then',
-                          '  rm -f "$log"; emit OLD_REPLACED_CONFIG_VALID',
-                          'else',
-                          '  [ -z "$log" ] || rm -f "$log"; restore=$(mktemp "${f}.restore.XXXXXX")',
-                          '  if [ -n "$restore" ] && cp -p "$bak" "$restore" && mv -f "$restore" "$f" && [ "$(sum "$f")" = '+old_sha+' ]; then emit CONFIG_CHECK_FAILED_ROLLED_BACK; else emit ROLLBACK_FAILED; fi',
-                          'fi'
-                      ]
-                      phase="terminal_command"
-                      terminal.send_binary(("0"+"sh <<'"+end+"'\n"+"\n".join(lines)+"\n"+end+"\n").encode())
-                      marker=re.compile(rb"(?:^|[\r\n])Y700PATCH_"+seed.encode()+rb" ([A-Z_]+)(?:[\r\n])")
-                      allowed={"NOT_FOUND","ALREADY_NEW","NEW_DIFFERENT","OLD_DIFFERENT","UNKNOWN_SOURCE","TEMP_FAILED","BACKUP_FAILED","PAYLOAD_FAILED","HASH_FAILED","CHANGED_CONCURRENTLY","WRITE_FAILED","OLD_REPLACED_CONFIG_VALID","CONFIG_CHECK_FAILED_ROLLED_BACK","ROLLBACK_FAILED"}
+                      f="/config/custom_components/y700adb/release.py"
+                      cmd=("f="+f+"; if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then h=$(sha256sum \"$f\" | cut -d' ' -f1); else h=MISSING; fi; printf '\\n%s%s %s\\n' 'Y700READ_' '"+seed+"' \"$h\"")
+                      phase="terminal_read_only"
+                      terminal.send_binary(b"0"+cmd.encode())
+                      terminal.send_binary(b"0\r")
+                      marker=re.compile(rb"Y700READ_"+seed.encode()+rb" ([a-f0-9]{64}|MISSING)")
                       captured=b""
-                      deadline=time.monotonic()+135
+                      deadline=time.monotonic()+28
+                      packets=0
                       while time.monotonic()<deadline:
                           try: frame=terminal.recv()
                           except websocket.WebSocketTimeoutException: continue
                           if not frame: break
-                          if isinstance(frame,str):frame=frame.encode()
-                          if frame[:1]!=b"0":continue
+                          if isinstance(frame,str): frame=frame.encode()
+                          packets+=1
+                          if frame[:1]!=b"0": continue
                           captured=(captured+frame[1:])[-30000:]
                           m=marker.search(captured)
-                          if m and m[1].decode() in allowed:
-                              result=m[1].decode();break
-                      if result is None: result="NO_TERMINAL_RESULT"
+                          if m:
+                              h=m[1].decode()
+                              result="EXACT_NEW" if h==new_sha else "EXACT_OLD" if h==old_sha else "MISSING" if h=="MISSING" else "OTHER_BUILD"
+                              break
+                      if result is None: result="NO_TERMINAL_RESULT_"+str(min(100,packets))
           except HTTPError as e:
               result="HTTP_"+str(e.code)
           except Exception as e:
