@@ -138,10 +138,20 @@ jobs:
                   before_png=png_info(original,initial)
                   born=time.time()
                   print("BEFORE_RENDER",json.dumps({"art":initial.get("published_mode")=="art","white_edge":(before_png or {}).get("white_edge")}),flush=True)
-                  command="dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \"0.1.19\"$' \"$dst/config.yaml\" && test -s /config/.photoframe-before-0119-source.tgz && got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$dst/src/render.py\" | sha256sum | cut -d ' ' -f1) && test \"$got\" = "+new_hash+" && printf '\\nPF%s\\n' STAGED_VERIFIED"
-                  send(command)
-                  wait("PFSTAGED_VERIFIED")
-                  print("VERIFIED_STAGED_SOURCE_NO_SECOND_WRITE",flush=True)
+                  send("dst=/local_apps/photoframe_app; v=$(sed -n 's/^version: \"\\(0\\.[0-9]*\\.[0-9]*\\)\"$/\\1/p' \"$dst/config.yaml\"); got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$dst/src/render.py\" | sha256sum | cut -d ' ' -f1); bk=no; test ! -s /config/.photoframe-before-0119-source.tgz || bk=yes; typ=other; test \"$got\" != OLD_HASH || typ=old; test \"$got\" != NEW_HASH || typ=new; printf '\\nPF%s_%s_%s_%s_\\n' PROBE \"$v\" \"$typ\" \"$bk\"".replace("OLD_HASH",old_hash).replace("NEW_HASH",new_hash))
+                  buf=b""
+                  while True:
+                      term.settimeout(25)
+                      msg=term.recv()
+                      if isinstance(msg,str):msg=msg.encode()
+                      if not msg:raise RuntimeError("No terminal probe result")
+                      if msg[:1]!=b"0":continue
+                      buf=(buf+msg[1:])[-8192:]
+                      m=re.search(rb"PFPROBE_(0\.[0-9]+\.[0-9]+|)_(new|old|other)_(yes|no)_",buf)
+                      if m:break
+                  actual,rev,backup=[i.decode() for i in m.groups()]
+                  print("LIVE_SOURCE_PROBE",json.dumps([actual,rev,backup]),flush=True)
+                  assert (actual,rev,backup)==("0.1.19","new","yes"),"Existing source is not staged; refusing update"
                   supervisor("/store/reload","post",timeout=100)
                   for i in range(16):
                       store_item = supervisor("/store/addons/" + slug)
