@@ -138,18 +138,20 @@ jobs:
                   before_png=png_info(original,initial)
                   born=time.time()
                   print("BEFORE_RENDER",json.dumps({"art":initial.get("published_mode")=="art","white_edge":(before_png or {}).get("white_edge")}),flush=True)
-                  send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \"0.1.18\"$' \"$dst/config.yaml\" && test ! -e /config/.photoframe-before-0119-source.tgz && test ! -L /config/.photoframe-before-0119-source.tgz && stage=$(mktemp -d /local_apps/.pf-update.XXXXXXXX) && printf '\\nPF%s\\n' UPDATE_READY")
-                  wait("PFUPDATE_READY")
-                  send("test -n \"$stage\" && mkdir \"$stage/new\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && cp -a \"$dst/.\" \"$stage/new/\" && file=\"$stage/new/src/render.py\" && got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$file\" | sha256sum | cut -d ' ' -f1) && test \"$got\" = OLD_HASH && sed -i '/^    if right - left > crop_w + 1e-7 or bottom - top > crop_h + 1e-7:$/d; /No crop at this aspect ratio/d; /return ImageOps.pad(source, SIZE, method=method, color=WHITE)/d' \"$file\" && got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$file\" | sha256sum | cut -d ' ' -f1) && test \"$got\" = NEW_HASH && sed -i 's/^version: \"0\\.1\\.18\"$/version: \"0.1.19\"/' \"$stage/new/config.yaml\" && grep -q '^version: \"0.1.19\"$' \"$stage/new/config.yaml\" && printf '\\nPF%s\\n' SOURCE_READY".replace("OLD_HASH",old_hash).replace("NEW_HASH",new_hash))
-                  wait("PFSOURCE_READY")
-                  send("test -n \"$stage\" && (umask 077; set -C; tar -czf - -C /local_apps photoframe_app > /config/.photoframe-before-0119-source.tgz) && chmod 755 \"$stage/new\" && mv \"$dst\" \"$stage/old\" && (mv \"$stage/new\" \"$dst\" || { mv \"$stage/old\" \"$dst\"; false; }) && printf '\\nPF%s\\n' SOURCE_0119")
-                  wait("PFSOURCE_0119")
-                  send("test -n \"$stage\" && case \"$stage\" in /local_apps/.pf-update.*) rm -rf -- \"$stage/old\" && rm -f \"$stage/patch.b64\" \"$stage/patch.tgz\" && rmdir \"$stage\" && printf '\\nPF%s\\n' CLEAN_0119;; esac")
-                  wait("PFCLEAN_0119")
-                  print("VERIFIED_SOURCE_STAGED", flush=True)
+                  command="dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \"0.1.19\"$' \"$dst/config.yaml\" && test -s /config/.photoframe-before-0119-source.tgz && got=$(sed -n '/^def _frame_art(/,/^def render_art(/p' \"$dst/src/render.py\" | sha256sum | cut -d ' ' -f1) && test \"$got\" = "+new_hash+" && printf '\\nPF%s\\n' STAGED_VERIFIED"
+                  send(command)
+                  wait("PFSTAGED_VERIFIED")
+                  print("VERIFIED_STAGED_SOURCE_NO_SECOND_WRITE",flush=True)
                   supervisor("/store/reload","post",timeout=100)
-                  store_item = supervisor("/store/addons/" + slug)
-                  assert store_item.get("version_latest") == "0.1.19" or store_item.get("version") == "0.1.19", "Update not detected"
+                  for i in range(16):
+                      store_item = supervisor("/store/addons/" + slug)
+                      available=store_item.get("version_latest") or store_item.get("version")
+                      print("STORE_VERSION",json.dumps({"available":available,"version":store_item.get("version"),"latest":store_item.get("version_latest")}),flush=True)
+                      if "0.1.19" in (store_item.get("version_latest"),store_item.get("version")):break
+                      if i in (3,8):supervisor("/store/reload","post",timeout=100)
+                      time.sleep(4)
+                  else:
+                      raise AssertionError("Update not detected after store refresh")
                   supervisor("/store/addons/" + slug + "/update","post",timeout=600)
                   after=supervisor("/addons/" + slug + "/info")
                   assert after["version"] == "0.1.19"
