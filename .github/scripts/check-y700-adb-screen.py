@@ -354,43 +354,52 @@ def main():
                             l=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
                             q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
                             return l,q
-                        initial_ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        init,current=observation(initial_ts)
-                        valid=any(x in current for x in ("퇴사할게","가짜 아이돌","밤편지"))
-                        no_session="session=false" in init
-                        idle=bool(re.search(r"session=true playback=(?:0|1|2)(?!\d)",init))
-                        print("COLD_VISUAL_INITIAL",valid,no_session,idle,flush=True)
-                        assert valid or no_session or idle,"Do not interrupt a different active playback session"
-                        adb(base+"frame_open; "+pulse+"; sleep 1")
-                        assert screen_state()[0]=="fotoo"
-                        if not no_session:adb("am force-stop "+mel+"; "+pulse+"; sleep 1")
+                        for action in ("android.media.browse.MediaBrowserService","androidx.media3.session.MediaLibraryService","androidx.media3.session.MediaSessionService"):
+                            listing=adb("cmd package query-services --components -a "+action+" -p "+mel)
+                            print("MEDIA_SERVICE_ACTION",action,sorted(set(re.findall(r"com\.iloen\.melon/[A-Za-z0-9_.$]+",listing))),flush=True)
                         ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        before,q=observation(ts)
-                        absent="session=false" in before and "package=com.iloen.melon" not in q
-                        assert absent
-                        start_ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        adb(base+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; "+pulse+"; sleep 8")
-                        log,media=observation(start_ts)
-                        active="퇴사할게" in media and "session=true playback=3" in log
-                        print("COLD_VOICE_TEST","퇴사할게" in media,"playing","session=true playback=3" in log,
-                            "browser_verified","BROWSER_SEARCH verified=true" in log,
-                            "browser_unverified","BROWSER_SEARCH verified=false" in log,"browser_unsupported","BROWSER_SEARCH not_available" in log,
-                            "foreground",screen_state(),flush=True)
-                        if not active and screen_state()[0]=="melon":
-                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after-cold-native-intent"))
-                        adb(base+"frame_open; "+pulse+"; sleep 4")
-                        win=overlays("COLD_FOTOO_FIRST")
-                        again,media=observation(start_ts)
-                        print("COLD_FOTOO_LRC","no_sync","lookup no matching synced lyrics" in again,"matched","lookup matched lines=" in again,flush=True)
-                        win=overlays("COLD_FOTOO_FINAL")
-                        if win and "퇴사할게" in media:
-                            save_cropped_fotoo("cold-fotoo-no-lrc")
-                        elif active:
-                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 2")
-                            home=overlays("COLD_HOME_CONTROL")
-                            adb(base+"frame_open; "+pulse+"; sleep 3")
-                            back=overlays("COLD_FOTOO_AFTER_HOME")
-                            if back:save_cropped_fotoo("cold-fotoo-after-home")
+                        log,media=observation(ts)
+                        is_test=any(track in media for track in ("퇴사할게","밤편지","가짜 아이돌"))
+                        idle=not ("session=true playback=3" in log)
+                        if is_test or idle:
+                            route="am start -W -a android.media.action.MEDIA_PLAY_FROM_SEARCH -p "+mel+" --es query "+shlex.quote("소연 퇴사할게여")+" --es android.intent.extra.artist "+shlex.quote("소연")+" --es android.intent.extra.title "+shlex.quote("퇴사할게여")+" --es android.intent.extra.focus vnd.android.cursor.item/audio"
+                            adb(route+" >/dev/null 2>&1; "+pulse+"; sleep 2")
+                            if screen_state()[0]=="melon":
+                                im=observe("native-resume-detail")
+                        if (is_test or idle) and screen_state()[0]=="melon":
+                            exact=im.size==(2560,1600) and hashlib.sha256(im.crop((47,359,619,439)).tobytes()).hexdigest()=="1fd775461ede56532d1e526ee37eeb45160d6bfc71b49a66f4eec2583bf5ddd9" and hashlib.sha256(im.crop((350,589,526,660)).tobytes()).hexdigest()=="391aa2965caeb9192191793d14100c476a748cfbebf8c6fa458d78e8bfe95b54"
+                            print("NATIVE_EXACT_DETAIL_PLAY",exact,flush=True)
+                            if exact:
+                                adb("input tap 445 625; "+pulse+"; sleep 3")
+                        ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                        log,media=observation(ts)
+                        warm="session=true" in log
+                        print("ORIGINAL_ROUTE_SESSION_READY",warm,flush=True)
+                        if warm and (is_test or idle):
+                            adb(base+"frame_open; "+pulse+"; sleep 2")
+                            if screen_state()[0]=="fotoo":
+                                st=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                                adb(base+"command --es phrase "+shlex.quote("아이유 밤편지 틀어 줘")+"; "+pulse+"; sleep 6")
+                                l,m=observation(st)
+                                print("WARM_FIRST_SWITCH","밤편지" in m,"playing","session=true playback=3" in l,
+                                    "cold","COLD_START" in l,"confirmation","playback_prompt_confirmed" in l,flush=True)
+                                adb(base+"frame_open; "+pulse+"; sleep 1")
+                                st=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                                adb(base+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; "+pulse+"; sleep 7")
+                                l,m=observation(st)
+                                print("WARM_NO_LRC_SWITCH","퇴사할게" in m,"playing","session=true playback=3" in l,
+                                    "cold","COLD_START" in l,"confirmation","playback_prompt_confirmed" in l,
+                                    "no_lrc","lookup no matching synced lyrics" in l,flush=True)
+                                if overlays("WARM_FOTOO_FINAL") and "퇴사할게" in m:save_cropped_fotoo("warm-fotoo-no-lrc")
+                                if "퇴사할게" in m and "session=true playback=3" in l:
+                                    adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 2")
+                                    pt=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                                    hist,mm=observation(pt)
+                                    print("WARM_SESSION_LEFT_PAUSED","session=true playback=2" in hist,"퇴사할게" in mm,flush=True)
+                            else:print("FOTOO_FRONT_UNVERIFIED",True,flush=True)
+                        elif screen_state()[0]=="melon":
+                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"melons-current-player"))
+                        adb(base+"frame_open; "+pulse+"; sleep 1")
                     finally:
                         adb("rm -f "+token)
             finally:
