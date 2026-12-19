@@ -248,7 +248,7 @@ def main():
                 with tempfile.TemporaryDirectory() as td:
                     work=pathlib.Path(td)
                     with urllib.request.urlopen(uri,timeout=18) as reponse:
-                        asset=reponse.read(18000000)
+                        asset=reponse.read(25000000)
                     assert hashlib.sha256(asset).hexdigest()==digest
                     with tarfile.open(fileobj=io.BytesIO(asset),mode="r:gz") as tf:
                         for name in ("age","age-keygen"):
