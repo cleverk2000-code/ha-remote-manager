@@ -144,37 +144,27 @@ def main():
 
 
 
-        # FrameService already running: invoke its normal screen-on route instead of opening Fotoo directly.
-        pre=adb("dumpsys activity services local.y700.googlevoice | grep 'FrameService' | head -8; echo Y7DONE")
-        print("FRAME_SERVICE_PRESENT","FrameService" in pre,flush=True)
-        if "FrameService" in pre:
-            adb("input keyevent KEYCODE_SLEEP; sleep 1; input keyevent KEYCODE_WAKEUP; sleep 4; echo Y7DONE")
-            print("NORMAL_SCREEN_ON_ROUTE_TRIGGERED",True,flush=True)
-        focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp=|mShowingLockscreen=|isStatusBarKeyguard='; echo Y7DONE")
-        print("FOTOO_FOREGROUND","com.bo.fotoo" in focus,"FOTOO_SLIDESHOW_ACTIVITY",bool(re.search(r"slideshow|slide.?show|playback|viewer|photo.?view",focus,re.I)),flush=True)
-        logs=adb("logcat -d -t 1800 | grep -E 'Y700Lyrics|TRACK_VERIFIED' | tail -70; echo Y7DONE")
-        for pattern,label in [(r"TRACK_VERIFIED","TRACK_VERIFIED"),(r"lookup matched lines=\d+","LRC_MATCHED"),(r"overlay visible: lyric slots=\d+ populated=\d+","LRC_VISIBLE"),(r"enabled=true show=true mode=external","EXTERNAL_ENABLED")]:
-            print(label,bool(re.search(pattern,logs)),flush=True)
-        win=adb("dumpsys window | grep -E 'Window #|Window\\{|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mLayer=|mBaseLayer=|mSurfaceLayer=|ty=|type=|package=|frame=' | head -1600; echo Y7DONE",45)
-        print("WINDOW_DATA_LENGTH",len(win),"WINDOW_OBJECTS",len(re.findall(r"Window\{",win)),"NUMBERED_HEADERS",len(re.findall(r"Window #\d+",win)),"MELON_PRESENT","com.iloen.melon" in win,"LRC_PRESENT","Slideshow Lyrics" in win,"OVERLAY_TYPES",len(re.findall(r"APPLICATION_OVERLAY",win)),flush=True)
-        # WMS versions can print "Window #N Window{...}" or "Window{...}:".
-        blocks=re.split(r"(?=^\s*(?:Window #\d+ )?Window\{)",win,flags=re.M)
-        for order,block in enumerate(blocks[1:],1):
-            if "com.iloen.melon" not in block and "Slideshow Lyrics" not in block:continue
-            typ=re.search(r"ty=([A-Z_0-9]+)",block)
-            visible=not re.search(r"mAppOpVisibility=false|mHasSurface=false|isVisible=false|isOnScreen=false|mViewVisibility=0x[48]",block) and bool(re.search(r"isVisible=true|isOnScreen=true|mHasSurface=true|mViewVisibility=0x0",block))
-            frames=re.findall(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",block)
-            print("WINDOW","LRC" if "Slideshow Lyrics" in block else "MELON",order,"type",typ.group(1) if typ else "unknown","visible",visible,"frame",frames[:2],flush=True)
-        sf=adb("dumpsys SurfaceFlinger --list | grep -E 'com.iloen.melon|Slideshow Lyrics|FloatingLyrics|FloatLyric' | head -40; echo Y7DONE")
-        print("SURFACE_NATIVE_CANDIDATES",sum("com.iloen.melon" in l or "FloatingLyrics" in l or "FloatLyric" in l for l in sf.splitlines()),"SURFACE_EXPLICIT_FLOAT",sum(bool(re.search(r"float|lyric",l,re.I)) and "Slideshow Lyrics" not in l for l in sf.splitlines()),"SURFACE_LRC_CANDIDATES",sum("Slideshow Lyrics" in l for l in sf.splitlines()),flush=True)
-        perm=adb("cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7DONE")
-        m=re.search(r"SYSTEM_ALERT_WINDOW:\s*(allow|ignore|deny|default|foreground)",perm)
-        print("MELON_PERMISSION",m.group(1) if m else "unknown","PERMISSION_UNCHANGED",True,flush=True)
+        frame=adb("dumpsys activity services local.y700.googlevoice | grep -m 2 FrameService")
+        focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp=|mShowingLockscreen='")
+        media=adb("dumpsys media_session",35)
+        matched=re.search(r"(?im)^\s+.*com\.iloen\.melon.*$",media)
+        nearby=media[matched.start():matched.start()+3500] if matched else ""
+        states=re.findall(r"state\s*=\s*PlaybackState\s*\{\s*state\s*=\s*(\d+)",nearby)
+        print("DEVICE",bool("FrameService" in frame),"FOTOO","com.bo.fotoo" in focus,"MELON_SESSION",bool(matched),"PLAYING",bool(states and states[0]=="3"),flush=True)
+        win=adb("dumpsys window windows",45)
+        blocks=re.split(r"(?=^\s*Window #\d+ Window\{)",win,flags=re.M)
+        def visible(b):
+            return "mHasSurface=true" in b and not re.search(r"isVisible=false|mAppOpVisibility=false|mViewVisibility=0x(?:4|8)\b",b)
+        lrc=sum("Slideshow Lyrics" in b and visible(b) for b in blocks if b.startswith((" ","Window")))
+        mel=sum("com.iloen.melon" in b and "APPLICATION_OVERLAY" in b and visible(b) for b in blocks if b.startswith((" ","Window")))
+        print("SURFACES",len(blocks)-1,"LRC",lrc,"MELON_OVERLAY",mel,flush=True)
+        logs=adb("logcat -d -v brief -s Y700Lyrics:I '*:S' -t 50")
+        print("LRC_LAST_MATCH",bool(re.search(r"lookup matched lines=\d+",logs)),"LRC_LAST_MISS","lookup no matching synced lyrics" in logs,flush=True)
     finally:
         if term: term.close()
         sock.close()
 if __name__=="__main__":
     try: main()
     except Exception as exc:
-        print("FAILED",type(exc).__name__, "line", __import__("traceback").extract_tb(exc.__traceback__)[-1].lineno,flush=True)
+        print("FAILED",type(exc).__name__,"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno,flush=True)
         sys.exit(1)

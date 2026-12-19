@@ -1,9 +1,8 @@
-name: Use running Slideshow service's normal screen-on launch route
+name: Read Y700 Fotoo foreground and lyric surfaces
 on:
   push:
-    branches: [main]
-    paths: ['.github/workflows/test-y700-native-lyrics.yml']
-  workflow_dispatch:
+    branches: [read-y700-lyrics-20261219-dot]
+    paths: ['.github/workflows/read-y700-lyrics-now.yml']
 permissions:
   contents: read
 jobs:
@@ -15,8 +14,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python -m pip install websocket-client
-      - name: Request test playback and observe overlay window order
+      - name: Observe live playback and windows without changing the tablet
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/test-y700-native-lyrics.py
+        run: python .github/scripts/read-y700-lyrics-now.py
