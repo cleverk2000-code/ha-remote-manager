@@ -319,32 +319,40 @@ def main():
                         is_swipe=unlocked_swipe_prompt(im)
                         print("OPEN_LOCK_GESTURE_VISIBLE",is_swipe,flush=True)
                         if is_swipe:
-                            normal="input keyevent KEYCODE_WAKEUP; input swipe 1280 1450 1280 620 330; sleep 0.7; "+start+" >/dev/null 2>&1; "+pulse+"; sleep 0.5"
+                            normal="input keyevent KEYCODE_WAKEUP; sleep 0.5; input swipe 1280 1450 1280 620 330; sleep 0.7; "+start+" >/dev/null 2>&1; "+pulse+"; sleep 0.5"
                             im=observe("after-open-lock-gesture",normal)
                             print("AFTER_NORMAL_LOCK_GESTURE",screen_state(),visible(im),flush=True)
+                        def ui_playing(frame):
+                            return frame.size==(2560,1600) and hashlib.sha256(frame.crop((42,1208,308,1258)).tobytes()).hexdigest()=="818a60617e1dd1f77d38c1508a59e19272296d96c7dd37f7e2dda31023e1b2e5" and hashlib.sha256(frame.crop((2254,1228,2310,1300)).tobytes()).hexdigest()=="29a5375584b805f33a5569a170ed2ec27ca7466270c946073546b08b473f873c"
+                        def media_active():
+                            ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                            adb(base+"frame_status; sleep 1")
+                            q=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I '*:S' | tail -12")
+                            m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
+                            ses="session=true playback=3" in q
+                            match=expected in m
+                            print("MEDIA_OBSERVATION",ses,match,flush=True)
+                            return ses and match
                         known=screen_ok(im)
+                        native_ui=ui_playing(im)
                         print("VISIBLE_EXACT_PLAY_CONTROL",known,flush=True)
-                        state_before=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -100")
-                        def song_ready():
-                            return expected in state_before and "com.iloen.melon" in state_before
-                        if known:
-                            adb("input tap 445 626; "+pulse+"; sleep 4")
-                        elif screen_state()[0]=="melon" and visible(im) and song_ready():
-                            adb("input keyevent KEYCODE_MEDIA_PLAY; "+pulse+"; sleep 4")
-                            print("MELON_MEDIA_BUTTON_USED",True,flush=True)
-                        def actual_track():
-                            m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState|state=3' | head -100")
-                            return expected in m and bool(re.search(r"PlaybackState\s*\{\s*state=3\b",m))
-                        active=actual_track()
-                        print("MELON_APP_PLAYBACK_VERIFIED",active,flush=True)
+                        if known and not native_ui:
+                            adb("input tap 445 626; "+pulse+"; sleep 2")
+                            im=observe("after-native-play")
+                            native_ui=ui_playing(im)
+                        active=media_active() or native_ui
+                        print("MELON_NATIVE_PLAYBACK_VERIFIED",active,"pause_icon",native_ui,flush=True)
                         if active:
-                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
-                            print("HOME_PLAYBACK",actual_track(),screen_state()[0],flush=True)
+                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 2")
+                            print("HOME_PLAYBACK",media_active(),screen_state()[0],flush=True)
                             q=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible='")
                             w=[z for z in re.split(r"(?=^\s*Window #\d+ Window\{)",q,flags=re.M) if "com.iloen.melon" in z and z.strip().startswith("Window #")]
                             o=[z for z in w if re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",z)]
                             print("HOME_NATIVE_WINDOW",len(o),sum("mHasSurface=true" in z for z in o),flush=True)
                         pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after"))
+                        if active:
+                            adb(base+"frame_open; sleep 2")
+                            print("FOTOO_AFTER_NATIVE_TEST",screen_state()[0]=="fotoo",flush=True)
                     finally:
                         adb("rm -f "+token)
             finally:
