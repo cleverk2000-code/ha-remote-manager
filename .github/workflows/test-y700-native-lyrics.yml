@@ -1,4 +1,4 @@
-name: Use Slideshow app's actual Fotoo start button before overlay inspection
+name: Use running Slideshow service's normal screen-on launch route
 on:
   push:
     branches: [main]

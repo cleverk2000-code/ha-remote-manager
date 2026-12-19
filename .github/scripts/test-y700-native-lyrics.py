@@ -143,38 +143,15 @@ def main():
 
 
 
-        root=adb("monkey -p local.y700.googlevoice -c android.intent.category.LAUNCHER 1 2>&1; sleep 2; echo Y7DONE")
-        print("SLIDESHOW_APP_LAUNCH","Events injected: 1" in root,flush=True)
-        def read_ui():
-            return adb("uiautomator dump --compressed /sdcard/y700_frame_test.xml 2>&1 && cat /sdcard/y700_frame_test.xml; rm -f /sdcard/y700_frame_test.xml; echo Y7DONE",45)
-        def attr(node,k):
-            m=re.search(r'\b'+re.escape(k)+r'="([^"]*)"',node)
-            return m.group(1) if m else ""
-        clicked=False
-        for attempt in range(5):
-            raw=read_ui();nodes=re.findall(r"<node\b[^>]*>",raw)
-            frame_nodes=[n for n in nodes if attr(n,"package")=="local.y700.googlevoice"]
-            print("SLIDESHOW_UI",attempt+1,"node_count",len(frame_nodes),flush=True)
-            button=next((n for n in frame_nodes if attr(n,"text")=="Fotoo 바로 실행" or attr(n,"content-desc")=="Fotoo 바로 실행"),None)
-            if button:
-                coords=[int(v) for v in re.findall(r"\d+",attr(button,"bounds"))]
-                if len(coords)==4:
-                    adb("input tap "+str((coords[0]+coords[2])//2)+" "+str((coords[1]+coords[3])//2)+"; sleep 3; echo Y7DONE")
-                    clicked=True;break
-            if not frame_nodes:break
-            # Only scroll the verified Slideshow settings app, not Melon or other apps.
-            dims=adb("wm size; echo Y7DONE");m=re.findall(r"(\d+)x(\d+)",dims)
-            if not m:break
-            width,height=map(int,m[-1])
-            # Physical pixel dimensions are portrait; current Y700 use is landscape, determine from UI bounds.
-            coords=[tuple(map(int,re.findall(r"\d+",attr(n,"bounds")))) for n in frame_nodes if len(re.findall(r"\d+",attr(n,"bounds")))==4]
-            if coords:width=max(v[2] for v in coords);height=max(v[3] for v in coords)
-            adb("input swipe %d %d %d %d 400; echo Y7DONE"%(width//2,height*4//5,width//2,height//4))
-        print("SLIDESHOW_FOTOO_BUTTON_CLICKED",clicked,flush=True)
-        focus=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='; echo Y7DONE")
+
+        # FrameService already running: invoke its normal screen-on route instead of opening Fotoo directly.
+        pre=adb("dumpsys activity services local.y700.googlevoice | grep 'FrameService' | head -8; echo Y7DONE")
+        print("FRAME_SERVICE_PRESENT","FrameService" in pre,flush=True)
+        if "FrameService" in pre:
+            adb("input keyevent KEYCODE_SLEEP; sleep 1; input keyevent KEYCODE_WAKEUP; sleep 4; echo Y7DONE")
+            print("NORMAL_SCREEN_ON_ROUTE_TRIGGERED",True,flush=True)
+        focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp=|mShowingLockscreen=|isStatusBarKeyguard='; echo Y7DONE")
         print("FOTOO_FOREGROUND","com.bo.fotoo" in focus,"FOTOO_SLIDESHOW_ACTIVITY",bool(re.search(r"slideshow|slide.?show|playback|viewer|photo.?view",focus,re.I)),flush=True)
-        service=adb("dumpsys activity services local.y700.googlevoice | grep 'FrameService' | head -8; echo Y7DONE")
-        print("FRAME_SERVICE_PRESENT","FrameService" in service,flush=True)
         logs=adb("logcat -d -t 1800 | grep -E 'Y700Lyrics|TRACK_VERIFIED' | tail -70; echo Y7DONE")
         for pattern,label in [(r"TRACK_VERIFIED","TRACK_VERIFIED"),(r"lookup matched lines=\d+","LRC_MATCHED"),(r"overlay visible: lyric slots=\d+ populated=\d+","LRC_VISIBLE"),(r"enabled=true show=true mode=external","EXTERNAL_ENABLED")]:
             print(label,bool(re.search(pattern,logs)),flush=True)
