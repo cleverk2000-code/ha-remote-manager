@@ -174,66 +174,29 @@ def main():
             adb("am start -W --display 0 -f 0x10200000 -n com.bo.fotoo/com.bo.fotoo.ui.splash.FTSplashActivity --ez EXTRA_ALARM_START true --ei EXTRA_SRC 5; sleep 2")
             return primary()=="fotoo"
 
+
+        # Restore only the user's normal slideshow after the window test.
         pre=adb("dumpsys window policy | grep -i -E 'isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen' | head -10")
-        assert not re.search(r"(?:isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen)[=:]\s*true",pre,re.I),"Keyguard visible; no UI interaction"
-        current=primary()
-        known,target,playing_before=media()
-        assert known or not playing_before,"Unrelated media active; did not alter"
-        v=adb("dumpsys package "+mel+" | grep -m1 versionName=")
-        print("MELON_VERSION",re.findall(r"versionName=([0-9.]+)",v)[:1],flush=True)
-        feat=adb("pm has-feature android.software.freeform_window_management")
-        print("FREEFORM_FEATURE",feat.strip() in ("true","1"),flush=True)
-        command=adb("am help | grep -E -- 'windowingMode|resize' | head -24")
-        print("ADB_FREEFORM_OPTIONS","windowingMode" in command,"task resize" in command,flush=True)
-        assert "windowingMode" in command,"The normal activity launch cannot request a freeform window"
-        action="com.iloen.melon.MELON_LYRIC_START_ACTION"
-        intent=" -a "+action+" -c android.intent.category.DEFAULT -p "+mel
-        matched=adb("cmd package resolve-activity --brief"+intent)
-        if not re.search(r"(?m)^com\.iloen\.melon/[A-Za-z0-9_.$]+$",matched):
-            exported=adb("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "+mel)
-            public_main=re.search(r"(?m)^com\.iloen\.melon/[A-Za-z0-9_.$]*MusicBrowserActivity$",exported)
-            assert public_main,"Could not verify the installed Melon public activity"
-            intent=" -a "+action+" -c android.intent.category.DEFAULT -n "+shlex.quote(public_main[0])
-        print("NATIVE_WIDGET_LYRIC_INTENT_SELECTED",True,flush=True)
-        sent=False
-        try:
-            if not playing_before:
-                if current!="fotoo":launch_primary_fotoo()
-                adb(probe+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; sleep 6")
-            known,target,playing=media()
-            print("NATIVE_WINDOW_TEST_MEDIA",known,playing,flush=True)
-            assert known and playing,"No confirmed test playback"
-            r=adb("am start -W --display 0 --windowingMode 5"+intent+" --es activitystartactionname player; sleep 3")
-            sent="Status: ok" in r or "Warning: Activity not started" in r
-            print("NATIVE_LYRIC_ACTIVITY_RESULT",sent,"SECURITY_DENIED",bool(re.search(r"Permission Denial|SecurityException|not allowed",r,re.I)),flush=True)
-            w=native_windows()
-            print("NATIVE_FREEFORM_INITIAL",w,"focus",primary(),flush=True)
-            tasks=adb("dumpsys activity activities | grep -E 'Task\\{.*com\\.iloen\\.melon|Task\\{.*freeform|topResumedActivity' | head -28")
-            choices=[]
-            for line in tasks.splitlines():
-                if mel in line and re.search(r"freeform",line,re.I):
-                    m=re.search(r"#(\d+)",line)
-                    if m:choices.append(int(m[1]))
-            choices=sorted(set(choices))
-            print("VERIFIED_NATIVE_FREEFORM_TASK_COUNT",len(choices),flush=True)
-            if len(choices)==1 and "task resize" in command:
-                adb("am task resize "+str(choices[0])+" 1730 175 2490 755; sleep 2")
-                w=native_windows()
-                print("NATIVE_FREEFORM_RESIZED",w,"focus",primary(),flush=True)
-        finally:
-            if sent and primary()=="melon":
-                adb("input keyevent KEYCODE_BACK; sleep 1")
-            if current in ("fotoo","other") and not launch_primary_fotoo():adb(probe+"frame_open; sleep 2")
-            _,target,playing=media()
-            if not playing_before and target and playing:
-                adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 1")
-                print("ONLY_TEST_TRACK_PAUSED",not media()[2],flush=True)
-            print("FOTOO_RESTORED_AFTER_TEST",primary()=="fotoo",flush=True)
+        locked=bool(re.search(r"(?:isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen)[=:]\s*true",pre,re.I))
+        print("RESTORE_BEFORE",primary(),"OS_LOCK_REPORTED",locked,flush=True)
+        if not locked and primary()!="fotoo":
+            adb("input keyevent KEYCODE_WAKEUP; sleep 1")
+            # The normal Fotoo launcher carries the same auto-slide extras as the
+            # existing Slideshow controller. It does not change any preference.
+            started=launch_primary_fotoo()
+            if not started:
+                adb(probe+"frame_open; sleep 3")
+        for i in range(3):
+            cur=primary()
+            print("RESTORE_FOTOO_PRIMARY",cur=="fotoo","focus",cur,flush=True)
+            if cur=="fotoo":break
+            time.sleep(1)
+        print("RESTORE_TEMP_DISPLAY_STILL_OFF",adb("settings get global overlay_display_devices").strip() in ("","null"),flush=True)
     finally:
         if term:term.close()
         sock.close()
 if __name__=="__main__":
     try:main()
     except Exception as e:
-        print("NATIVE_FREEFORM_PROBE_STOPPED",type(e).__name__,str(e)[:112],flush=True)
+        print("RESTORE_FAILED",type(e).__name__,str(e)[:110],flush=True)
         sys.exit(1)
