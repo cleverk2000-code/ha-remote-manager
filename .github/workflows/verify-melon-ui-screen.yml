@@ -1,0 +1,27 @@
+name: Inspect Melon settings screen privately
+on:
+  push:
+    branches: [verify-melon-native-option-20261219]
+    paths: ['.github/workflows/verify-melon-ui-screen.yml']
+permissions:
+  contents: read
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -m pip install websocket-client
+      - name: Capture only focused Melon UI and encrypt before leaving the runner
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/y700-melon-ui-screen.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melon-ui-encrypted
+          path: melon-screen.cms
+          retention-days: 1
+          if-no-files-found: error
