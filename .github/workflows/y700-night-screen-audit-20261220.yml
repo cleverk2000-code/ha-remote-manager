@@ -154,10 +154,10 @@ jobs:
 
                   package="local.y700.googlevoice"
                   cmds={
-                    "transitions":"logcat -b events -d -v threadtime | grep -E '^12-20 00:48:(37|46|47|53|54)\\.' | grep -E 'wm_(set_resumed_activity|pause_activity|resume_activity|on_resume_called|set_keyguard_shown|on_top_resumed|task_moved|create_activity)|screen_toggled' | head -55",
-                    "activity_flags":"dumpsys activity -a activities | grep -iE 'FTHomeActivity|LockScreenPlayerActivity|mTurnScreenOn|mShowWhenLocked|canTurnScreenOn|mLaunchCanTurnScreenOn|mSleeping=' | head -32",
-                    "window_flags":"dumpsys window windows | grep -A7 -E '^  Window #[0-9]+ Window\\{[^}]*(FTHomeActivity|LockScreenPlayerActivity)' | head -18",
-                    "settings":"date '+%F %T %z'; dumpsys power | grep -E 'mWakefulness=|mLastSleepReason='"
+                    "start":"logcat -d -v threadtime -s ActivityTaskManager:I | grep -E 'com\\.bo\\.fotoo|local\\.y700\\.googlevoice|LockScreenPlayerActivity' | sed -E 's/([0-9a-f]{7,}:)?ActivityRecord\\{[^}]*\\}/[record]/g' | tail -26",
+                    "wm":"logcat -b events -d -v threadtime | grep -Ei 'FTSplashActivity|ScreenWakeActivity|AssistantEntryActivity|LockScreenPlayerActivity|TOP.*FTHomeActivity|wm_new_intent.*FTHomeActivity' | tail -22",
+                    "provenance":"dumpsys activity -a activities | grep -E 'launchedFromUid|mActivityComponent=com.bo.fotoo|mActivityComponent=com.iloen.melon/.player.lockscreen' | head -16; pm list packages -U | grep -E 'package:(com.bo.fotoo|local.y700.googlevoice|com.iloen.melon) '",
+                    "screen":"dumpsys power | grep -E 'mWakefulness=|mLastSleepReason='"
                   }
                   out={k:adb(v)[:12500] for k,v in cmds.items()}
                   from cryptography.hazmat.primitives.asymmetric import padding
