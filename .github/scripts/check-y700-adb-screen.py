@@ -392,73 +392,73 @@ def main():
                             print("NATIVE_GEAR_DIFF",bounds,screen_state(),flush=True)
                             return apply_lyric_settings(x,y)
                         def apply_lyric_settings(x=None,y=None):
-                        opts=nodes(mel)
-                        assert screen_state()[0]=="melon" and any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in opts),"No verified settings activity"
-                        def rect(n):
-                            a=list(map(int,re.findall(r"\d+",n.get("bounds",""))))
-                            return tuple(a) if len(a)==4 else None
-                        def read_opts():
-                            ns=nodes(mel)
-                            values=[int(label(n).removesuffix("%")) for n in ns if re.fullmatch(r"\d{1,3}%",label(n))]
-                            return ns,values
-                        bars=[n for n in opts if (n.get("class") or "").endswith("SeekBar") and n.get("enabled")=="true" and rect(n)]
-                        _,before_values=read_opts()
-                        print("OPACITY_BEFORE",before_values,"SLIDER_BOUNDS",[rect(z) for z in bars],flush=True)
-                        assert len(bars)==1 and len(before_values)==1,"Unverified opacity control"
-                        l,t,r,b=rect(bars[0])
-                        assert (650<l<730 and 1690<r<1790 and 1200<t<1260 and 1250<b<1310),"Unexpected slider geometry"
-                        p_y=(t+b)//2
-                        before_percent=before_values[0]
-                        goal=84
-                        actual=before_percent
-                        if abs(actual-goal)>2:
-                            p_x=round(691+(1734-691)*goal/100)
-                            adb(f"input tap {p_x} {p_y}; "+pulse+"; sleep 1")
-                            opts,values=read_opts()
-                            assert len(values)==1,"Could not read adjusted opacity"
-                            actual=values[0]
-                            if abs(actual-goal)>3 and abs(actual-goal)<=15:
-                                p_x+=round((goal-actual)*(1734-691)/100)
+                            opts=nodes(mel)
+                            assert screen_state()[0]=="melon" and any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in opts),"No verified settings activity"
+                            def rect(n):
+                                a=list(map(int,re.findall(r"\d+",n.get("bounds",""))))
+                                return tuple(a) if len(a)==4 else None
+                            def read_opts():
+                                ns=nodes(mel)
+                                values=[int(label(n).removesuffix("%")) for n in ns if re.fullmatch(r"\d{1,3}%",label(n))]
+                                return ns,values
+                            bars=[n for n in opts if (n.get("class") or "").endswith("SeekBar") and n.get("enabled")=="true" and rect(n)]
+                            _,before_values=read_opts()
+                            print("OPACITY_BEFORE",before_values,"SLIDER_BOUNDS",[rect(z) for z in bars],flush=True)
+                            assert len(bars)==1 and len(before_values)==1,"Unverified opacity control"
+                            l,t,r,b=rect(bars[0])
+                            assert (650<l<730 and 1690<r<1790 and 1200<t<1260 and 1250<b<1310),"Unexpected slider geometry"
+                            p_y=(t+b)//2
+                            before_percent=before_values[0]
+                            goal=84
+                            actual=before_percent
+                            if abs(actual-goal)>2:
+                                p_x=round(691+(1734-691)*goal/100)
                                 adb(f"input tap {p_x} {p_y}; "+pulse+"; sleep 1")
                                 opts,values=read_opts()
-                                assert len(values)==1
+                                assert len(values)==1,"Could not read adjusted opacity"
                                 actual=values[0]
-                        print("OPACITY_PREVIEW",actual,flush=True)
-                        assert abs(actual-goal)<=5,"No matching transparency value; not saving"
-                        buttons=[n for n in opts if label(n)=="확인" and n.get("class")=="android.widget.Button" and n.get("enabled")=="true" and xy(n)]
-                        assert len(buttons)==1 and screen_state()[0]=="melon","Unverified save control"
-                        bx,by=xy(buttons[0])
-                        adb(f"input tap {bx} {by}; "+pulse+"; sleep 1")
-                        if screen_state()[0]=="melon":
-                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
-                        print("RETURN_AFTER_SETTINGS",screen_state(),flush=True)
-                        assert screen_state()[0]=="home" and overlays("NATIVE_AFTER_OPACITY_SAVE"),"Overlay not yet visible after saving"
-                        def window_geometry():
-                            raw=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mAttrs=|mHasSurface=|mViewVisibility=|isVisible=|Frames:|parentFrame='")
-                            chunks=re.split(r"(?=^\s*Window #\d+ Window\{)",raw,flags=re.M)
-                            for v in chunks:
-                                if "com.iloen.melon" in v and re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",v) and "mHasSurface=true" in v:
-                                    return [line.strip() for line in v.splitlines() if "Frames:" in line or "parentFrame=" in line]
-                            return []
-                        g1=window_geometry()
-                        print("NATIVE_RECT_SAVED",g1,flush=True)
-                        # The stored screenshot and the current template agree on the full-width
-                        # header. A horizontal drag on its blank portion must not change apps.
-                        if g1 and x is not None and y is not None and screen_state()[0]=="home":
-                            adb(f"input swipe 2080 {y} 2420 {y} 650; "+pulse+"; sleep 1")
-                            g2=window_geometry()
-                            print("NATIVE_RECT_HORIZONTAL_DRAG",g2,"same",g1==g2,flush=True)
-                            if g2!=g1 and g2 and screen_state()[0]=="home":
-                                adb(f"input swipe 2420 {y} 2080 {y} 650; "+pulse+"; sleep 1")
-                                print("NATIVE_RECT_RESTORED",window_geometry()==g1,flush=True)
-                        if x is not None and y is not None and screen_state()[0]=="home" and overlays("NATIVE_BEFORE_READBACK"):
-                            adb(f"input tap {x} {y}; "+pulse+"; sleep 1")
-                            saved_nodes,saved_values=read_opts()
-                            is_settings=screen_state()[0]=="melon" and any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in saved_nodes)
-                            print("OPACITY_PERSISTED",is_settings and saved_values==[actual],saved_values if is_settings else [],flush=True)
-                            if is_settings:
-                                assert choose(mel,{"취소"}),"Could not close settings without changes"
-                        return
+                                if abs(actual-goal)>3 and abs(actual-goal)<=15:
+                                    p_x+=round((goal-actual)*(1734-691)/100)
+                                    adb(f"input tap {p_x} {p_y}; "+pulse+"; sleep 1")
+                                    opts,values=read_opts()
+                                    assert len(values)==1
+                                    actual=values[0]
+                            print("OPACITY_PREVIEW",actual,flush=True)
+                            assert abs(actual-goal)<=5,"No matching transparency value; not saving"
+                            buttons=[n for n in opts if label(n)=="확인" and n.get("class")=="android.widget.Button" and n.get("enabled")=="true" and xy(n)]
+                            assert len(buttons)==1 and screen_state()[0]=="melon","Unverified save control"
+                            bx,by=xy(buttons[0])
+                            adb(f"input tap {bx} {by}; "+pulse+"; sleep 1")
+                            if screen_state()[0]=="melon":
+                                adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
+                            print("RETURN_AFTER_SETTINGS",screen_state(),flush=True)
+                            assert screen_state()[0]=="home" and overlays("NATIVE_AFTER_OPACITY_SAVE"),"Overlay not yet visible after saving"
+                            def window_geometry():
+                                raw=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mAttrs=|mHasSurface=|mViewVisibility=|isVisible=|Frames:|parentFrame='")
+                                chunks=re.split(r"(?=^\s*Window #\d+ Window\{)",raw,flags=re.M)
+                                for v in chunks:
+                                    if "com.iloen.melon" in v and re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",v) and "mHasSurface=true" in v:
+                                        return [line.strip() for line in v.splitlines() if "Frames:" in line or "parentFrame=" in line]
+                                return []
+                            g1=window_geometry()
+                            print("NATIVE_RECT_SAVED",g1,flush=True)
+                            # The stored screenshot and the current template agree on the full-width
+                            # header. A horizontal drag on its blank portion must not change apps.
+                            if g1 and x is not None and y is not None and screen_state()[0]=="home":
+                                adb(f"input swipe 2080 {y} 2420 {y} 650; "+pulse+"; sleep 1")
+                                g2=window_geometry()
+                                print("NATIVE_RECT_HORIZONTAL_DRAG",g2,"same",g1==g2,flush=True)
+                                if g2!=g1 and g2 and screen_state()[0]=="home":
+                                    adb(f"input swipe 2420 {y} 2080 {y} 650; "+pulse+"; sleep 1")
+                                    print("NATIVE_RECT_RESTORED",window_geometry()==g1,flush=True)
+                            if x is not None and y is not None and screen_state()[0]=="home" and overlays("NATIVE_BEFORE_READBACK"):
+                                adb(f"input tap {x} {y}; "+pulse+"; sleep 1")
+                                saved_nodes,saved_values=read_opts()
+                                is_settings=screen_state()[0]=="melon" and any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in saved_nodes)
+                                print("OPACITY_PERSISTED",is_settings and saved_values==[actual],saved_values if is_settings else [],flush=True)
+                                if is_settings:
+                                    assert choose(mel,{"취소"}),"Could not close settings without changes"
+                            return
                         def already_settings(ns):
                             return any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in ns)
                         if screen_state()[0]=="melon" and already_settings(nodes(mel)):
