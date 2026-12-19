@@ -325,78 +325,39 @@ def main():
                         def ui_playing(frame):
                             return frame.size==(2560,1600) and hashlib.sha256(frame.crop((42,1208,308,1258)).tobytes()).hexdigest()=="818a60617e1dd1f77d38c1508a59e19272296d96c7dd37f7e2dda31023e1b2e5" and hashlib.sha256(frame.crop((2254,1228,2310,1300)).tobytes()).hexdigest()=="29a5375584b805f33a5569a170ed2ec27ca7466270c946073546b08b473f873c"
                         def media_active():
-                            ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                            adb(base+"frame_status; sleep 1")
-                            q=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I '*:S' | tail -12")
-                            m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
-                            ses="session=true playback=3" in q
-                            match=expected in m
-                            print("MEDIA_OBSERVATION",ses,match,flush=True)
-                            return ses and match
-                        def overlays(label):
-                            q=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible=|mViewVisibility=|mAppOpVisibility=|Frames:|parentFrame='")
-                            w=[z for z in re.split(r"(?=^\s*Window #\d+ Window\{)",q,flags=re.M) if "com.iloen.melon" in z and z.strip().startswith("Window #")]
-                            o=[z for z in w if re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",z)]
-                            vis=[z for z in o if "mHasSurface=true" in z and "mAppOpVisibility=false" not in z and not re.search(r"mViewVisibility=0x(?:4|8)\b",z)]
-                            print(label,"MELON_WINDOW",len(o),"VISIBLE_SURFACE",len(vis),"FOTOO",screen_state()[0]=="fotoo",flush=True)
-                            return bool(vis)
-                        def save_cropped_fotoo(label):
-                            if screen_state()[0]!="fotoo":return
-                            enc=screenshot(recipient,label,allow_fotoo=True)
-                            data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
-                            f=Image.open(io.BytesIO(data)).convert("RGB")
-                            if f.size!=(2560,1600):return
-                            buf=io.BytesIO()
-                            f.crop((20,815,2540,1075)).save(buf,format="PNG")
-                            subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-"+label+".age"],input=buf.getvalue(),check=True,capture_output=True)
-                        def observation(ts):
-                            adb(base+"frame_status; sleep 1")
-                            l=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
-                            q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
-                            return l,q
+                            for action in ("android.media.browse.MediaBrowserService","androidx.media3.session.MediaLibraryService","androidx.media3.session.MediaSessionService"):
+                            listing=adb("cmd package query-services --components -a "+action+" -p "+mel)
+                            print("MEDIA_SERVICE_ACTION",action,sorted(set(re.findall(r"com\.iloen\.melon/[A-Za-z0-9_.$]+",listing))),flush=True)
                         ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        before,q=observation(ts)
-                        kind=re.search(r"session=(true|false) playback=(-?\d+)",before)
-                        valid=any(x in q for x in ("퇴사할게","가짜 아이돌","밤편지"))
-                        safe=bool(kind and (kind[1]=="false" or kind[2] in ("0","1","2","-1"))) or valid
-                        print("EXISTING_PLAYBACK_SAFE_FOR_TEST",safe,flush=True)
-                        assert safe,"Do not interrupt a different playing track"
-                        svc=adb("cmd package query-services --components -a android.media.browse.MediaBrowserService -p "+mel+"; cmd package query-services --components -a androidx.media3.session.MediaLibraryService -p "+mel)
-                        components=sorted(set(re.findall(r"com\.iloen\.melon/[A-Za-z0-9_.$]+",svc)))
-                        print("ANDROID_MEDIA_SERVICES",components,flush=True)
-                        act="android.media.action.MEDIA_PLAY_FROM_SEARCH"
-                        ac=adb("cmd package resolve-activity --brief -a "+act+" -p "+mel)
-                        target_act=re.search(r"com\.iloen\.melon/[A-Za-z0-9_.$]+",ac)
-                        print("ANDROID_SEARCH_ACTIVITY",target_act[0] if target_act else "unavailable",flush=True)
-                        assert target_act,"Melon does not advertise the Android public playback action"
-                        adb(base+"frame_open; "+pulse+"; sleep 1")
-                        assert screen_state()[0]=="fotoo"
-                        adb("am force-stop "+mel+"; "+pulse+"; sleep 1")
+                        log,media=observation(ts)
+                        if "session=false" in log and screen_state()[0]=="melon":
+                            exact=im.size==(2560,1600) and hashlib.sha256(im.crop((47,359,619,439)).tobytes()).hexdigest()=="1fd775461ede56532d1e526ee37eeb45160d6bfc71b49a66f4eec2583bf5ddd9" and hashlib.sha256(im.crop((350,589,526,660)).tobytes()).hexdigest()=="391aa2965caeb9192191793d14100c476a748cfbebf8c6fa458d78e8bfe95b54"
+                            print("NATIVE_EXACT_DETAIL_PLAY",exact,flush=True)
+                            if exact:
+                                adb("input tap 445 625; "+pulse+"; sleep 3")
                         ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        before,q=observation(ts)
-                        absent="session=false" in before and "package=com.iloen.melon" not in q
-                        print("COLD_MELON_SESSION_ABSENT",absent,flush=True)
-                        assert absent
-                        method="am start -W -a "+act+" -p "+mel+" --es query "+shlex.quote("소연 퇴사할게여")+" --es android.intent.extra.artist "+shlex.quote("소연")+" --es android.intent.extra.title "+shlex.quote("퇴사할게여")+" --es android.intent.extra.focus vnd.android.cursor.item/audio"
-                        result=adb(method+"; "+pulse+"; sleep 6")
-                        print("STANDARD_INTENT_ACCEPTED","Status: ok" in result or "current task" in result,flush=True)
-                        data,m=observation(ts)
-                        playing="session=true playback=3" in data
-                        requested="퇴사할게" in m
-                        print("STANDARD_COLD_RESULT",requested,playing,screen_state(),flush=True)
-                        if screen_state()[0]=="melon":
-                            snap=observe("android-search-result")
-                            matches=snap.size==(2560,1600) and hashlib.sha256(snap.crop((1075,745,1485,797)).tobytes()).hexdigest()=="205a4dc87fb85b24401562258e91d281a20ff145ebc13b0cef42e0c6bf6c246d"
-                            print("STANDARD_CONFIRMATION_VISIBLE",matches,flush=True)
-                        if requested and playing:
-                            adb(base+"frame_open; "+pulse+"; sleep 3")
-                            native=overlays("STANDARD_COLD_FOTOO")
-                            if native:save_cropped_fotoo("standard-cold-fotoo")
-                        elif playing and not requested:
-                            adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 1")
-                            print("NONMATCHING_TEST_AUDIO_PAUSED",True,flush=True)
-                        if screen_state()[0] not in ("fotoo","system"):
-                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after-standard-command"))
+                        log,media=observation(ts)
+                        warm="session=true" in log
+                        print("ORIGINAL_ROUTE_SESSION_READY",warm,flush=True)
+                        if warm:
+                            adb(base+"frame_open; "+pulse+"; sleep 2")
+                            if screen_state()[0]=="fotoo":
+                                st=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                                adb(base+"command --es phrase "+shlex.quote("아이유 밤편지 틀어 줘")+"; "+pulse+"; sleep 6")
+                                l,m=observation(st)
+                                print("WARM_FIRST_SWITCH","밤편지" in m,"playing","session=true playback=3" in l,
+                                    "cold","COLD_START" in l,"confirmation","playback_prompt_confirmed" in l,flush=True)
+                                adb(base+"frame_open; "+pulse+"; sleep 1")
+                                st=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                                adb(base+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; "+pulse+"; sleep 7")
+                                l,m=observation(st)
+                                print("WARM_NO_LRC_SWITCH","퇴사할게" in m,"playing","session=true playback=3" in l,
+                                    "cold","COLD_START" in l,"confirmation","playback_prompt_confirmed" in l,
+                                    "no_lrc","lookup no matching synced lyrics" in l,flush=True)
+                                if overlays("WARM_FOTOO_FINAL") and "퇴사할게" in m:save_cropped_fotoo("warm-fotoo-no-lrc")
+                            else:print("FOTOO_FRONT_UNVERIFIED",True,flush=True)
+                        elif screen_state()[0]=="melon":
+                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"melons-current-player"))
                         adb(base+"frame_open; "+pulse+"; sleep 1")
                     finally:
                         adb("rm -f "+token)
