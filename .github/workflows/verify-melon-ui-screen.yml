@@ -1,7 +1,7 @@
 name: Inspect Melon settings screen privately
 on:
   push:
-    branches: [verify-melon-native-option-20261219]
+    branches: [y700-melon-ui-private-20261219]
     paths: ['.github/workflows/verify-melon-ui-screen.yml']
 permissions:
   contents: read

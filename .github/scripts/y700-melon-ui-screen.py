@@ -161,15 +161,22 @@ def main():
             return True
         orig=top()
         try:
-            if top()!=mel:
+            def exact_melon_focus():
+                q=adb("dumpsys window | grep 'mCurrentFocus='")
+                live=[x for x in q.splitlines() if "Window{" in x]
+                if not live:
+                    print("WINDOW_FOCUS_NONE",True,flush=True)
+                    return False
+                return all(re.search(r"\bcom\.iloen\.melon/",x) for x in live)
+            if not exact_melon_focus():
                 q=adb("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "+mel)
                 m=re.search(r"(?m)^com\.iloen\.melon/[A-Za-z0-9_.$]+$",q)
                 assert m
-                adb("am start -W -n "+shlex.quote(m[0])+"; sleep 2")
-            def exact_melon_focus():
-                q=adb("dumpsys window | grep -m1 'mCurrentFocus='")
-                return bool(re.search(r"\bcom\.iloen\.melon/",q))
-            assert exact_melon_focus()
+                adb("input keyevent KEYCODE_WAKEUP; am start -W -n "+shlex.quote(m[0])+"; sleep 3")
+            for _ in range(3):
+                if exact_melon_focus():break
+                adb("sleep 2")
+            assert exact_melon_focus(),"Melon activity did not become visible"
             png="/data/local/tmp/dot-melon-"+uuid.uuid4().hex+".png"
             try:
                 size=adb("screencap -p "+png+" && wc -c < "+png).strip()
