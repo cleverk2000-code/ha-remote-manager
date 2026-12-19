@@ -231,15 +231,13 @@ def main():
                 assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
                 def screenshot(recipient, label, prepare=""):
                     assert screen_state()[0]!="system","Do not capture a system dialog"
-                    dispatch=prepare+"; screencap -p" if prepare else "screencap -p"
-                    stage("umask 077; "+raw_prefix+shlex.quote(dispatch)+" > "+png)
-                    n=capture("wc -c < "+png).strip()
-                    nums=re.findall(r"(?m)^\s*(\d{2,8})\s*$",n)
-                    if not nums:
-                        n=capture("stat -c %s "+png).strip()
-                        nums=re.findall(r"(?m)^\s*(\d{2,8})\s*$",n)
-                    assert len(nums)==1 and 8<int(nums[0])<2400000
-                    n=nums[0]
+                    if prepare: adb(prepare)
+                    stage("umask 077; "+raw_prefix+shlex.quote("screencap -p")+" > "+png)
+                    q=capture("printf '\\nFILE_BYTES:%s\\n' \"$(wc -c < "+png+")\"")
+                    m=re.search(r"FILE_BYTES:\s*(\d+)",q)
+                    print("PNG_SIZE_FOUND",int(m[1]) if m else None,flush=True)
+                    assert m and 8<int(m[1])<2400000
+                    n=m[1]
                     assert "89504e470d0a1a0a" in re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))
                     assert screen_state()[0] not in ("system","fotoo")
                     stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
@@ -295,10 +293,12 @@ def main():
                         return max(v[1] for v in im.resize((32,20)).getextrema())>15
                     token="/data/local/tmp/dot-melon-wake-"+uuid.uuid4().hex
                     pulse="input keyevent KEYCODE_SHIFT_LEFT"
-                    keep="touch "+token+"; (trap '' HUP; for i in $(seq 1 38); do test -f "+token+" || exit 0; "+pulse+"; sleep 1; done; rm -f "+token+") </dev/null >/dev/null 2>&1 &"
+                    keep="touch "+token+"; input keyevent KEYCODE_WAKEUP; for i in $(seq 1 60); do test -f "+token+" || exit 0; "+pulse+"; sleep 0.65; done; rm -f "+token
                     guard3=adb("dumpsys window policy | grep -i -E 'isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen' | head -10")
                     assert not re.search(r"(?:isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen)[=:]\s*true",guard3,re.I),"Device locked; no UI interaction"
-                    adb("input keyevent KEYCODE_WAKEUP; "+pulse+"; "+keep)
+                    hkeep=capture("adbshell "+shlex.quote(keep)+" >/dev/null 2>&1 </dev/null & printf '\\nKEY_ACTIVITY_STARTED\\n'")
+                    assert "KEY_ACTIVITY_STARTED" in hkeep
+                    print("KEY_ACTIVITY_STARTED",True,flush=True)
                     try:
                         quick="input keyevent KEYCODE_WAKEUP; "+pulse+"; "+start+" >/dev/null 2>&1; "+pulse+"; sleep 0.5"
                         im=observe("wake-and-open",quick)
