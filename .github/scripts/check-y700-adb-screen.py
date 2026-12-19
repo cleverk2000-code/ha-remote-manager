@@ -373,12 +373,19 @@ def main():
                         print("COLD_VOICE_TEST","퇴사할게" in media,"playing","session=true playback=3" in log,
                             "cold_verified","COLD_START playback_verified" in log,"cold_unverified","COLD_START not_verified" in log,
                             "foreground",screen_state(),flush=True)
-                        if screen_state()[0] not in ("fotoo","system"):
-                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after-cold-native-intent"))
-                        elif screen_state()[0]=="fotoo":
-                            adb(start+"; "+pulse+"; sleep 1")
-                            if screen_state()[0]=="melon":
-                                pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"opened-melon-after-cold-intent"))
+                        if screen_state()[0]=="melon":
+                            snap=observe("cold-confirmation")
+                            matches=snap.size==(2560,1600) and hashlib.sha256(snap.crop((1075,745,1485,797)).tobytes()).hexdigest()=="205a4dc87fb85b24401562258e91d281a20ff145ebc13b0cef42e0c6bf6c246d" and hashlib.sha256(snap.crop((1400,890,1495,942)).tobytes()).hexdigest()=="691b615d1d2c1ba4f4859163bdda2a3a009f64683020f29dd403c96b475dcd9e"
+                            print("EXACT_PLAY_CONFIRMATION",matches,flush=True)
+                            if matches:
+                                adb("input tap 1448 916; "+pulse+"; sleep 5")
+                                log,media=observation(start_ts)
+                                print("CONFIRMED_COLD_PLAYBACK","퇴사할게" in media,"playing","session=true playback=3" in log,flush=True)
+                                adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
+                                overlays("CONFIRMED_HOME")
+                                adb(base+"frame_open; "+pulse+"; sleep 2")
+                                win=overlays("CONFIRMED_FOTOO")
+                                if win and "퇴사할게" in media:save_cropped_fotoo("confirmed-cold-fotoo")
                         adb(base+"frame_open; "+pulse+"; sleep 1")
                     finally:
                         adb("rm -f "+token)
