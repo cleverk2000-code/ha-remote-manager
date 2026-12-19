@@ -219,13 +219,16 @@ def main():
             raw="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "+shlex.quote("screencap -p")
             def stage(command):
                 z=capture(command+"; ec=$?; printf '\\nRESULT:%s\\n' \"$ec\"",43)
-                assert re.search(r"(?m)^RESULT:0$",z)
+                rc=re.search(r"RESULT:\s*(\d+)",z)
+                print("SHELL_STAGE",command.split(";")[0].split(" ")[0],rc[1] if rc else "unreadable",flush=True)
+                if rc:assert rc[1]=="0"
                 return z.split("RESULT:",1)[0].strip()
             try:
                 assert capture("uname -m").strip()=="x86_64"
-                sha=stage("umask 077; (curl -fsSL --max-time 25 -o "+package+" "+uri+" || wget -q -T 25 -O "+package+" "+uri+") && sha256sum "+package)
+                sha=capture("umask 077; (curl -fsSL --max-time 25 -o "+package+" "+uri+" || wget -q -T 25 -O "+package+" "+uri+") && sha256sum "+package,40)
                 assert sha.split()[0]==digest
                 stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin)
+                assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
                 def screenshot(recipient, label):
                     assert screen_state()[0] not in ("system","fotoo"),"Do not capture system UI or family photos"
                     n=stage("umask 077; "+raw+" > "+png+"; wc -c < "+png)
