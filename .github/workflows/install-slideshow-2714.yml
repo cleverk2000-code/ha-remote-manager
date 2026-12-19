@@ -1,0 +1,18 @@
+name: Install signed Slideshow 2.7.14 and verify the Y700
+on:
+  push:
+    branches: [install-slideshow-2714-20261219]
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/install-slideshow-2714.py
