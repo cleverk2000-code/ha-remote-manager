@@ -203,30 +203,31 @@ def main():
             print("CAPTURE_FOCUS",screen_state()[0],flush=True)
             png="/tmp/dot-melon-"+uuid.uuid4().hex+".png"
             certfile=png+".pem"
-            exportname="dot-secure-screen-"+uuid.uuid4().hex+".cms"
+            exportname="dot-secure-screen-"+uuid.uuid4().hex+".age"
             exportdir=capture("for d in /config/www /homeassistant/www; do if test -d \"$d\" && test -w \"$d\"; then printf '%s\\n' \"$d\"; break; fi; done").strip()
             assert exportdir in ("/config/www","/homeassistant/www"),"Existing HA static directory unavailable"
             exportfile=exportdir+"/"+exportname
             exec_helper=helper.replace('req "shell:$4"','req "exec:$4"')
             raw="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "+shlex.quote("screencap -p")
-            cert="-----BEGIN CERTIFICATE-----\nMIIEITCCAomgAwIBAgIUb1K+aJLv039fegNN3u/1ywleNBMwDQYJKoZIhvcNAQEL\nBQAwIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwtc2NyZWVuMB4XDTI2MTIxOTA0\nMTk1NVoXDTI2MTIyMDA0MTk1NVowIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwt\nc2NyZWVuMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAlNqFp6T7H0O0\nqDqJnhkVYQLp9c7/gqm3hPv9t/zm6INRkN8Bo0a7CREh9ecQDoRhy2ljGhuVv7xK\nS8n1qKhday4USUAYculydui01gJEcPD8++MC4TsDJxwceHWJgxyo9iah4wDhToXY\nlJw7N9yx0l1K9i9GzHsCbkCFOz1wZqOmQsgL7ENFmMKc8nhh0vXdFWcfnjsJtW+f\nbjjwKeKieKTa4nb1ZbvwBqEqE2lRmOo87fh1TymNHXDxBSeQJbTIIztTVt7TN1X3\nT7LiC89iGCyV3DB8PdVWvGQL0codRMcIs197682qgS6nrX+fdS2dvBGUuXfv+7Ot\n6SiK3i4NeOPPi+fprsiQ5Hhmr2URJmFkV/GIAy8MCbA9Nfgguc+jpCiAmxPZ/JUE\n2tubeH3Jf8jH1V+eX5b0ffFMMtGN4BPZdvl0COWDwD3zej8+Z3nllLobPtWS+Hva\no6wyd2lFHpPJFh4llJHsZgPCzfQj7jqKIXsDt9LwRyNXCeEgYWGnAgMBAAGjUzBR\nMB0GA1UdDgQWBBQkwO2M6IseapUw31nljVrpVcOvhDAfBgNVHSMEGDAWgBQkwO2M\n6IseapUw31nljVrpVcOvhDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA\nA4IBgQBDP2+UkbXGxx7HBbLbvZkq4KENkZlKLlBFDMbFSB7+aBFzqZZ0cZnr4FtE\nPuDVCVkjmoNqsLp0A4UdNnf5eIk3cY0Xss3sr6cdwsRVaX+xl7eMpwcavRyBZfTv\n528oZ2P+yPVyCwN+2AMgDYR/WQ0jCY8CVB2ROY1fjc9AAWnsPlpnEwNh521UxEww\nU+xVX3b2LiFEQx/1Eyu81PdBFLrqlrLSuwJfou7kR2p+3ojrg/xnqmvjuvIEG/Ox\nyM0X2CjXGjg3KQC9rqPg+CaWRAh1X5SCSPF8IvMYS6V4kIg4ap9gbZsqfGPtwGDx\n3UrnbLejQsGM3wVa2k4Kk5aRxBAVmeLfgzHR7yavea5WkbTevhWjIgf/P1ikhp/L\nqgl04rLHUgo64p6mfzIZ9685gY7CaOKOmA57eA1WBiyZiFD3JKGybqJ5GOvDD6Bo\nOvduc2yHmawhVAZUs+F+YLBngjIE+FCv/4T42xN8bDDM8Lg7LB1GPiBLDGgD1S+P\nGDwsG94=\n-----END CERTIFICATE-----\n"
+            agekey="age19gungq3x630w7h8fwcgwzd53kmw3ujpus3l6rf6w9xnr2780g4asq0txnv"
+            package=png+".tar.gz"
+            agebin=png+".age-tool"
+            ur="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"
+            h="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
             try:
+                assert capture("uname -m").strip()=="x86_64","Unexpected CPU architecture"
                 size=capture("umask 077; "+raw+" > "+png+"; wc -c < "+png,45).strip()
                 assert size.isdigit() and 8<int(size)<2400000,"Invalid PNG size"
                 print("PNG_BYTES",size,flush=True)
                 sig=capture("od -An -N8 -tx1 "+png)
-                assert re.sub(r"\s","",sig)=="89504e470d0a1a0a","Screen bytes are not a PNG"
+                assert re.sub(r"\s","",sig)=="89504e470d0a1a0a"
                 assert ok_focus()
-                assert capture("command -v openssl >/dev/null && echo OPENSSL_OK").strip()=="OPENSSL_OK","HA Terminal does not have OpenSSL"
-                cert64=base64.b64encode(cert.encode()).decode()
-                for k in range(0,len(cert64),300):
-                    capture("umask 077; printf %s "+shlex.quote(cert64[k:k+300])+(" > " if k==0 else " >> ")+certfile+".b64")
-                cert_result=capture("umask 077; base64 -d < "+certfile+".b64 > "+certfile+" && openssl x509 -noout -in "+certfile+" && echo CERT_OK")
-                assert cert_result.strip()=="CERT_OK","HA could not validate the transfer certificate"
-                q=capture("umask 077; openssl cms -encrypt -binary -aes-256-gcm -outform DER -in "+png+" -out "+exportfile+" "+certfile+" && chmod 0644 "+exportfile+" && wc -c < "+exportfile,35).strip()
+                get="umask 077; (curl -fsSL --max-time 25 -o "+package+" "+ur+" || wget -q -T 25 -O "+package+" "+ur+") && sha256sum "+package
+                dl=capture(get,40)
+                assert dl.split()[0]==h,"Verified encryption helper unavailable"
+                q=capture("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin+" && "+agebin+" -r "+agekey+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile+" && wc -c < "+exportfile,35).strip()
                 if not q.isdigit():
                     print("ENCRYPT_ERROR",next((x for x in ("not supported","permission denied","not found","unknown","unable to","error","can't") if x in q.lower()),"unclassified"),flush=True)
-                    q=capture("umask 077; openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "+png+" -out "+exportfile+" "+certfile+" && chmod 0644 "+exportfile+" && wc -c < "+exportfile,35).strip()
                 assert q.isdigit() and int(q)>int(size),"HA encryption step did not emit valid ciphertext"
                 assert int(q)<2700000
                 dh=capture("sha256sum "+exportfile).split()[0]
@@ -237,10 +238,10 @@ def main():
                 import hashlib
                 assert len(ciphertext)==int(q) and hashlib.sha256(ciphertext).hexdigest()==dh,"Encrypted screenshot transfer did not verify"
                 from pathlib import Path
-                Path("melon-screen.cms").write_bytes(ciphertext)
+                Path("melon-screen.age").write_bytes(ciphertext)
                 print("MELON_SCREEN_ENCRYPTED",True,flush=True)
             finally:
-                capture("rm -f "+png+" "+certfile+" "+certfile+".b64 "+exportfile)
+                capture("rm -f "+png+" "+package+" "+agebin+" "+exportfile)
 
         finally:
             if orig=="com.bo.fotoo":
