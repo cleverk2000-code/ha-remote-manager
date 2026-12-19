@@ -1,8 +1,8 @@
-name: Start one test song through Slideshow for live verification
+name: Read why Slideshow test did not start playback
 on:
   push:
     branches: [read-y700-lyrics-20261219-dot]
-    paths: ['.github/workflows/play-y700-via-slideshow.yml']
+    paths: ['.github/workflows/check-y700-lyrics-trace.yml']
 permissions:
   contents: read
 jobs:
@@ -18,4 +18,4 @@ jobs:
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/play-y700-via-slideshow.py
+        run: python .github/scripts/check-y700-lyrics-trace.py
