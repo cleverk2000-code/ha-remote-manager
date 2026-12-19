@@ -1,4 +1,4 @@
-name: Test Y700 native lyric fallback v6
+name: Test Y700 native lyric fallback via Atlas
 on:
   push:
     branches: [main]
@@ -9,14 +9,18 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 9
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: python -m pip install websocket-client
-      - name: Verify native floating lyric visibility and restore permission
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - name: Existing Atlas ingress verification and native lyric test
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/test-y700-native-lyrics.py
+        run: |
+          python .github/scripts/y700-native-atlas-auth.py
+          cp .github/scripts/y700-native-atlas.cjs ./y700-native-atlas.cjs
+          node ./y700-native-atlas.cjs
