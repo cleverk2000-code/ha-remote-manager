@@ -141,11 +141,16 @@ def main():
             q=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='")
             return mel if mel in q else "com.bo.fotoo" if "com.bo.fotoo" in q else p if p in q else ""
         def nodes(pkg):
-            q=adb("uiautomator dump --compressed /dev/tty 2>&1")
-            i=q.find("<hierarchy");j=q.rfind("</hierarchy>")
-            if i<0 or j<i:return []
-            tree=ET.fromstring(q[i:j+len("</hierarchy>")])
-            return [n for n in tree.iter("node") if n.get("package")==pkg]
+            xml_path="/data/local/tmp/y700-lyrics-"+uuid.uuid4().hex+".xml"
+            for attempt in range(2):
+                cmd=f"uiautomator dump --compressed {xml_path} >/dev/null 2>&1 && base64 {xml_path}; rm -f {xml_path}"
+                q=adb(cmd)
+                try:
+                    tree=ET.fromstring(base64.b64decode("".join(q.split()),validate=True))
+                    return [n for n in tree.iter("node") if n.get("package")==pkg]
+                except (ET.ParseError,ValueError):
+                    print("MELON_SETTINGS_XML_RETRY",attempt+1,flush=True)
+            return []
         def label(n):return (n.get("text") or n.get("content-desc") or "").strip()
         def xy(n):
             z=re.findall(r"\d+",n.get("bounds",""))
