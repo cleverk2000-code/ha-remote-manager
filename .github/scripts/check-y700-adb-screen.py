@@ -380,10 +380,32 @@ def main():
                             def score(cx,cy):
                                 base=min(pix[cx-24,cy])
                                 return sum(stroke(cx+x,cy+y,base) for x,y in pos)/len(pos) - sum(stroke(cx+x,cy+y,base) for x,y in neg)/len(neg)
-                            points=[(score(x,y),x,y) for x in range(2385,2400,2) for y in range(28,1534,2)]
-                            val,x,y=max(points)
-                            print("NATIVE_GEAR_TEMPLATE",round(val,3),x,y,flush=True)
-                            if val<.53 or not overlays("NATIVE_GEAR_MATCHED") or screen_state()[0]!="home":return
+                            # Confirm the adjacent close glyph as well, rather than assuming
+                            # the overlay still fills the display in landscape.
+                            def close_score(x,y):
+                                yes=[(d,d) for d in range(-14,15,4)]+[(d,-d) for d in range(-14,15,4)]
+                                no=[(d,0) for d in (-13,-10,10,13)]+[(0,d) for d in (-13,-10,10,13)]
+                                bg=min(pix[x-20,y])
+                                return sum(stroke(x+dx,y+dy,bg) for dx,dy in yes)/len(yes)-sum(stroke(x+dx,y+dy,bg) for dx,dy in no)/len(no)
+                            raw=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mAttrs=|mHasSurface=|mViewVisibility=|isVisible=|Frames:|parentFrame='")
+                            win=[v for v in re.split(r"(?=^\s*Window #\d+ Window\{)",raw,flags=re.M) if "com.iloen.melon" in v and "mHasSurface=true" in v and "APPLICATION_OVERLAY" in v]
+                            print("NATIVE_GEAR_WINDOW",[[line.strip() for line in w.splitlines() if "Frames:" in line or "parentFrame=" in line] for w in win],flush=True)
+                            offsets={1475,1751,2071,2391}
+                            for w in win:
+                                for edge in re.findall(r"(?:frame|display)=\[-?\d+,-?\d+\]\[(\d+),\d+\]",w,flags=re.I):
+                                    if 700<int(edge)<=2560:offsets.add(int(edge)-169)
+                            cxs={x for n in offsets for x in range(n-22,n+23,2) if 500<x<2420}
+                            pts=sorted(((score(x,y),x,y) for x in cxs for y in range(31,1555,3)),reverse=True)[:160]
+                            candidates=[(v+0.22*close_score(x+dx,y),v,close_score(x+dx,y),x,y) for v,x,y in pts if v>.46 for dx in (87,90,92,94,96) if x+dx<2535]
+                            _,val,close,x,y=max(candidates,default=(0,0,0,0,0))
+                            print("NATIVE_GEAR_TEMPLATE",round(val,3),round(close,3),x,y,"candidates",sorted(offsets),flush=True)
+                            if val<.53 or close<.45:
+                                print("NATIVE_GEAR_NO_VERIFIED_MATCH",[(round(v,2),xx,yy) for v,xx,yy in pts[:5]],flush=True)
+                                thumb=io.BytesIO()
+                                before.resize((1024,640)).save(thumb,format="PNG")
+                                subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-home-locator.age"],input=thumb.getvalue(),check=True,capture_output=True)
+                                return
+                            if not overlays("NATIVE_GEAR_MATCHED") or screen_state()[0]!="home":return
                             adb(f"input tap {x} {y}; "+pulse+"; sleep 1")
                             if screen_state()[0] not in ("home","melon"):return
                             after=frame("native-after-gear")
@@ -519,7 +541,8 @@ def main():
                             q=adb("dumpsys media_session | grep -E 'description=|state=PlaybackState' | head -100")
                             found=re.findall(r"session=true playback=(\d+)",z)
                             print("NATIVE_PROBE_STATE",found[-1:] if found else [],[x.strip().split(",")[0][:100] for x in q.splitlines() if "PlaybackState" in x][:5],flush=True)
-                            return ("퇴사할게여" in q),found[-1] if found else None
+                            detected=re.search(r"state=PlaybackStates*{state=(?:PLAYING|PAUSED)((d+))",q)
+                            return ("퇴사할게여" in q),found[-1] if found else detected[1] if detected else None
                         target,playing=playing_probe()
                         print("NATIVE_DIRECT_TEST_PLAYING",playing=="3",target,direct_requested,flush=True)
                         try:
