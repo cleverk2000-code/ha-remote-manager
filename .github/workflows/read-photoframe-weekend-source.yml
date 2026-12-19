@@ -1,0 +1,30 @@
+name: Private scoped PhotoFrame source verification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-photoframe-weekend-source.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -m pip install websocket-client==1.8.0
+      - name: Read only exact source files and encrypt
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python -u .github/scripts/read-photoframe-weekend-source.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pf-weekend-private-source-encrypted
+          path: ${{ runner.temp }}/photoframe-weekend-source.der
+          retention-days: 1
+          if-no-files-found: error
