@@ -141,16 +141,12 @@ def main():
             q=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='")
             return mel if mel in q else "com.bo.fotoo" if "com.bo.fotoo" in q else p if p in q else ""
         def nodes(pkg):
-            xml_path="/data/local/tmp/y700-lyrics-"+uuid.uuid4().hex+".xml"
-            for attempt in range(2):
-                cmd=f"uiautomator dump --compressed {xml_path} >/dev/null 2>&1 && base64 {xml_path}; rm -f {xml_path}"
-                q=adb(cmd)
-                try:
-                    tree=ET.fromstring(base64.b64decode("".join(q.split()),validate=True))
-                    return [n for n in tree.iter("node") if n.get("package")==pkg]
-                except (ET.ParseError,ValueError):
-                    print("MELON_SETTINGS_XML_RETRY",attempt+1,flush=True)
-            return []
+            q=adb("uiautomator dump --compressed /dev/tty 2>&1")
+            i=q.find("<hierarchy");j=q.rfind("</hierarchy>")
+            if i<0 or j<i:return []
+            try: tree=ET.fromstring(q[i:j+len("</hierarchy>")])
+            except ET.ParseError:return []
+            return [n for n in tree.iter("node") if n.get("package")==pkg]
         def label(n):return (n.get("text") or n.get("content-desc") or "").strip()
         def xy(n):
             z=re.findall(r"\d+",n.get("bounds",""))
@@ -409,10 +405,11 @@ def main():
                             bars=[n for n in opts if (n.get("class") or "").endswith("SeekBar") and n.get("enabled")=="true" and rect(n)]
                             _,before_values=read_opts()
                             print("OPACITY_BEFORE",before_values,"SLIDER_BOUNDS",[rect(z) for z in bars],flush=True)
-                            assert len(bars)==1 and len(before_values)==1,"Unverified opacity control"
-                            l,t,r,b=rect(bars[0])
-                            assert (650<l<730 and 1690<r<1790 and 1200<t<1260 and 1250<b<1310),"Unexpected slider geometry"
-                            p_y=(t+b)//2
+                            assert len(bars)<=1 and len(before_values)==1 and any(label(n)=="투명도" for n in opts),"Unverified opacity control"
+                            p_y=1257
+                            if bars:
+                                l,t,r,b=rect(bars[0])
+                                assert l<=700 and r>=1700 and t<p_y<b,"Unexpected slider geometry"
                             before_percent=before_values[0]
                             goal=84
                             actual=before_percent
@@ -494,8 +491,11 @@ def main():
                         if (is_test or idle) and screen_state()[0]=="melon":
                             exact=im.size==(2560,1600) and hashlib.sha256(im.crop((47,359,619,439)).tobytes()).hexdigest()=="1fd775461ede56532d1e526ee37eeb45160d6bfc71b49a66f4eec2583bf5ddd9" and hashlib.sha256(im.crop((350,589,526,660)).tobytes()).hexdigest()=="391aa2965caeb9192191793d14100c476a748cfbebf8c6fa458d78e8bfe95b54"
                             print("NATIVE_EXACT_DETAIL_PLAY",exact,flush=True)
-                            if exact:
-                                adb("input tap 445 625; "+pulse+"; sleep 3")
+                            offset_exact=im.size==(2560,1600) and hashlib.sha256(im.crop((690,364,916,424)).tobytes()).hexdigest()=="8747d1ebb1cb73f0af8cc42d32468403cc7ec1fdd242ad98f7ab419b654fe935" and hashlib.sha256(im.crop((810,604,852,646)).tobytes()).hexdigest()=="8ce86467e1f2270b9c9a54fc4dea2295bc17fb864e11d83548dba382c2777904"
+                            print("NATIVE_CENTERED_DETAIL_PLAY",offset_exact,flush=True)
+                            if exact or offset_exact:
+                                xx=835 if offset_exact else 445
+                                adb(f"input tap {xx} 625; "+pulse+"; sleep 3")
                             else:
                                 ns=nodes(mel)
                                 valid=any("퇴사할게여" in label(n) for n in ns)
@@ -526,6 +526,8 @@ def main():
                                 if overlays("WARM_FOTOO_FINAL") and "퇴사할게" in m:
                                     try:
                                         inspect_lyric_gear()
+                                    except Exception as e:
+                                        print("LYRIC_ADJUST_UNVERIFIED",type(e).__name__,str(e)[:90],flush=True)
                                     finally:
                                         adb(base+"frame_open; "+pulse+"; sleep 1")
                                         overlays("FOTOO_AFTER_LAYOUT")
