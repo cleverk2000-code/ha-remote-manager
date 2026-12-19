@@ -17,7 +17,7 @@ jobs:
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
         run: |
           python3 - <<'PY'
-          import json, os, re, urllib.request, urllib.error, urllib.parse
+          import json, os, re, urllib.request, urllib.error, urllib.parse, time
           base=os.environ["HA_URL"].rstrip("/")
           assert urllib.parse.urlsplit(base).scheme=="https"
           class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -40,18 +40,21 @@ jobs:
           status=call("status")
           ver=re.search(r"versionName=([0-9.]+)",str(status.get("slideshow","")))
           print("installed_version="+(ver.group(1) if ver else "unknown"))
-          result=call("logcat",{"lines":1000})
-          log=result.get("log","")
-          print("log_lines="+str(len(log.splitlines())))
-          allowed=re.compile(r"(track changed duration_ms=\d+|lookup started|lookup matched lines=\d+|lookup no matching synced lyrics|lookup error=[A-Za-z]+|overlay attached|overlay attach failed=[A-Za-z]+|overlay visible: lyric slots=\d+ populated=\d+)")
-          entries=[]
-          for line in log.splitlines():
-              if "Y700Lyrics" in line:
-                  m=allowed.fullmatch(line.split("Y700Lyrics",1)[-1].split(":",1)[-1].strip())
-                  if m: entries.append(m.group(1))
-          print("lyrics_status_count="+str(len(entries)))
-          for msg in entries[-25:]: print("lyrics: "+msg)
-          audio=call("audio_status").get("audio","")
-          print("melon_audio_mentioned="+str("com.iloen.melon" in audio))
-          print("audio_playback_started="+str(bool(re.search(r"state\s*[:=]\s*started",audio,re.I))))
+          for attempt in range(4):
+              print('snapshot='+str(attempt+1),flush=True)
+              result=call("logcat",{"lines":1000})
+              log=result.get("log","")
+              print("log_lines="+str(len(log.splitlines())))
+              allowed=re.compile(r"(track changed duration_ms=\d+|lookup started|lookup matched lines=\d+|lookup no matching synced lyrics|lookup error=[A-Za-z]+|overlay attached|overlay attach failed=[A-Za-z]+|overlay visible: lyric slots=\d+ populated=\d+|enabled=(?:true|false) show=(?:true|false) mode=(?:native|external))")
+              entries=[]
+              for line in log.splitlines():
+                  if "Y700Lyrics" in line:
+                      m=allowed.fullmatch(line.split("Y700Lyrics",1)[-1].split(":",1)[-1].strip())
+                      if m: entries.append(m.group(1))
+              print("lyrics_status_count="+str(len(entries)))
+              for msg in entries[-25:]: print("lyrics: "+msg)
+              audio=call("audio_status").get("audio","")
+              print("melon_audio_mentioned="+str("com.iloen.melon" in audio))
+              print("audio_playback_started="+str(bool(re.search(r"state\s*[:=]\s*started",audio,re.I))))
+              if attempt<3: time.sleep(15)
           PY
