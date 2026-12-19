@@ -106,7 +106,7 @@ jobs:
                           if raw[:1]==b"0": buf+=raw[1:]
                           if len(buf)>1500000: raise RuntimeError("Terminal response exceeded limit")
                           if end.encode() in buf:
-                              data=buf.rsplit(start.encode(),1)[1].split(end.encode(),1)[0]
+                              data=buf.split(start.encode(),1)[1].split(end.encode(),1)[0]
                               data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
                               return data.decode(errors="replace").replace("\r","").strip()
                       raise RuntimeError("Terminal capture timed out")
@@ -122,9 +122,9 @@ jobs:
                   candidates=list(dict.fromkeys(x for x in candidates if isinstance(x,str) and re.fullmatch(r"[A-Za-z0-9_.-]+",x)))
                   helper='exec 8<>/dev/tcp/"$1"/"$2" || exit 12; req(){ printf "%04x%s" "${#1}" "$1" >&8; IFS= read -r -N 4 ack <&8; [[ "$ack" = OKAY ]] || { echo "ADB_HANDSHAKE_FAILED"; exit 13; }; }; req "host:transport:$3"; req "shell:$4"; cat <&8'
                   def adb(cmd,timeout=45):
-                      return capture("adbshell "+shlex.quote(cmd)+" | awk '{print; if(NR%5==0){fflush();system(\"sleep 0.08\")}}'",timeout)
+                      return capture("adbshell "+shlex.quote(cmd),timeout)
                   found=False
-                  for index,server in enumerate(candidates*2):
+                  for index,server in enumerate(candidates):
                       shellfn="adbshell(){ LC_ALL=C timeout 35 bash -c "+shlex.quote(helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+' "$1"; }'
                       send(shellfn+"; printf '\\nY7%s\\n' ADB_READY");wait("Y7ADB_READY")
                       ident=adb("getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model")
@@ -152,23 +152,19 @@ jobs:
 
 
 
+                  package="local.y700.googlevoice"
                   cmds={
-                    "trace": "logcat -b system -d -v threadtime | grep -E '^12-20 00:4' | grep -E 'PowerManagerService: (Waking up from|Going to sleep due to)|ActivityTaskManager: START .*com.bo.fotoo|ActivityTaskManager: START .*(ScreenWakeActivity|[.]melon)' | tail -33 | sed -E 's/.*(00:4[0-9]:[0-9.]+).*PowerManagerService: /\\1 /; s/.*(00:4[0-9]:[0-9.]+).*START .*cmp=([^ ]+).*from uid ([0-9]+).*result code=/\\1 START \\2 uid=\\3 result=/' | cut -c1-165",
-                    "top": "dumpsys activity activities | grep -iE 'keyguardshowing|TurnScreenOnActivity=|mTopOccludesActivity|mFocusedApp=|mFocusedRootTask=|mFocusedTask=|mLastPausedActivity:.*(fotoo|melon)|mLastResumedActivity|focusedRootTask=|topResumedActivity|TurnScreenOn=|keyguardOccluded|Occluded=' | head -25 | cut -c1-290; dumpsys window policy | grep -Ei 'occlud|TurnScreenOn|keyguardshowing|keyguardGoingAway' | head -20 | cut -c1-200",
-                    "flags": "for a in com.bo.fotoo/.ui.home.FTHomeActivity com.bo.fotoo/.ui.splash.FTSplashActivity com.iloen.melon/.player.lockscreen.LockScreenPlayerActivity local.y700.googlevoice/local.y700.sensevoice.ScreenWakeActivity; do echo \"$a\"; cmd package resolve-activity --user 0 -n \"$a\" | grep -iE 'ActivityInfo|flags=|[Tt]urn[Ss]creen|showWhenLocked|no activity|name=(com|local)|exception' | head -6 | cut -c1-185; done",
-                    "starter": "dumpsys activity starter | grep -iE '(lastStartActivity|lastStartReason|lastStartActivityResult|mStartActivity|mLastStartActivityTime|com[.]bo[.]fotoo|mCallingUid|mLaunchMode|movedToFront)' | head -22 | cut -c1-210",
-                    "front": "dumpsys usagestats | grep -E 'time=\"2026-12-(19 (18|19|2.)|20 00):' | grep -E 'ACTIVITY_(RESUMED|PAUSED).*package=(com.bo.fotoo|com.iloen.melon|local.y700.googlevoice)|KEYGUARD_(HIDDEN|SHOWN)|FOREGROUND_SERVICE_(START|STOP).*MotionService' | cut -c1-140 | tail -22",
-                    "any": "dumpsys usagestats | awk '/time=\"2026-12-(19 (19|2.)|20 00):/ && /type=ACTIVITY_RESUMED/{if ($0 ~ /package=com.bo.fotoo/)f++;else if($0 ~ /package=com.iloen.melon/)m++;else if($0 ~ /package=local.y700.googlevoice/)y++;else o++}END{print \"resumes after 19\", f+0,m+0,y+0,o+0}'",
-                    "wakecounts": "dumpsys batterystats --history | awk '/\\+3d[12][0-9]h/ {t=substr($1,4,2)*3600+substr($1,7,2)*60+substr($1,10,2)+substr($1,13,3)/1000; if(t>=71451.3 && t<81051.3) {if(/screenwake=/) {n++; if(n==1) print \"first\",$0; last=$0; a[substr($0,index($0,\"screenwake=\"),90)]++}if(/[ +-]screen( |$)/){if(/\\+screen/)u++;if(/-screen/)v++} if(/[+-]top=/)top++}} END {print \"last\",last; print \"total\",n+0,\"on\",u+0,\"off\",v+0,\"topchanges\",top+0;for(x in a)print x,a[x]}'",
-                    "bound": "dumpsys batterystats --history | grep -E '[+]3d(19h(49|50|51|52)m|22h(30|31|38|39)m)' | grep -E 'screenwake=|[ +-]screen( |$)|[+-]top=.*(com.bo.fotoo|local.y700.googlevoice|com.iloen.melon)|[+-]camera' | cut -c1-155 | tail -56",
-                    "lasttop": "dumpsys batterystats --history | grep -E '[+-]top=.*(com[.]bo[.]fotoo|com[.]iloen[.]melon|local[.]y700[.]googlevoice)|([+-]camera)' | tail -14 | cut -c1-150; date '+%F %T %z'; dumpsys power | grep -E 'mLast(Wake|Sleep)|mWakefulness=' | head -6",
+                    "start":"logcat -d -v threadtime -s ActivityTaskManager:I | grep -E 'com\\.bo\\.fotoo|local\\.y700\\.googlevoice|LockScreenPlayerActivity' | sed -E 's/([0-9a-f]{7,}:)?ActivityRecord\\{[^}]*\\}/[record]/g' | tail -26",
+                    "wm":"logcat -b events -d -v threadtime | grep -Ei 'FTSplashActivity|ScreenWakeActivity|AssistantEntryActivity|LockScreenPlayerActivity|TOP.*FTHomeActivity|wm_new_intent.*FTHomeActivity' | tail -22",
+                    "provenance":"dumpsys activity -a activities | grep -E 'launchedFromUid|mActivityComponent=com.bo.fotoo|mActivityComponent=com.iloen.melon/.player.lockscreen' | head -16; pm list packages -U | grep -E 'package:(com.bo.fotoo|local.y700.googlevoice|com.iloen.melon) '",
+                    "screen":"dumpsys power | grep -E 'mWakefulness=|mLastSleepReason='"
                   }
-                  out={k:adb(v)[:50000] for k,v in cmds.items()}
+                  out={k:adb(v)[:12500] for k,v in cmds.items()}
                   from cryptography.hazmat.primitives.asymmetric import padding
                   from cryptography.hazmat.primitives import hashes,serialization
                   from cryptography.hazmat.primitives.ciphers.aead import AESGCM
                   import zlib
-                  pem=b"-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAogpTat3tGu4U0JwMoLBD\nXM1G0TdwMhVUjQaLvlDLi9Ch4rsh+Fl3No4tC/vtl3l8L3V4iRSJGvQfo00aSrMq\nGTvY5HEnUp3fgI4/HLKxy1c72uKFlz5WItdSvVdiuPfGA/Jd0a6CNjEyJX+1sBZz\nhSXuglHjSglauHisFR+nmWsQANX+efk03zU/nRJPKBXwUgv5ju2v8xT15FbBEeUu\nYWqpaos6xyh8kGO5hB47P68bS8EIOMejW4wXd8cgX8S/aaZEavspJRLt4U6NO5y6\ntFwjrWeaCcIDIkTwBvWxrsmxZe0FnX4xuhKID5ptRjP4h687FCfrtuJ+7UpnsdeR\nfW4HdFv0w4pyNXKnn3SV6QflZLSSxSFFyjxrNPLEBIPa3x1m2lCXhjSuOGYe8c2O\nCAqMk8GfaIJ981sL/3B4rKcaJmZJBIDKLY3lY2ie/j41EAIgOJPDUVLjTclvXOh/\n+oDl4j8KqFYWuxs/gG+umhU+XHLOtXw7WyvyOledxm65AgMBAAE=\n-----END PUBLIC KEY-----\n"
+                  pem=b'-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwVmHAx7Kmf9zneX+jwyv\n3ezNm46ZMj+ePW13K+froUXPAxuHdndnGnz+nHgYhF/DS/UJ3qsmdX4Un/0vr6ax\n7+tIpCBCcEHpDrvcl3wfjmR1hNbVagzwRU27PwVEnstUHpHqjmZxkv1gw6UeqThV\nfUYmfOq3aKjB7UUPtKgOX4mBHyIGYEiT69H1vo7KBJ0MnGChd7uBShY+np/RW93n\nHC2tbVKwBL/K8e06AQU0TpmNIqXVG10NmdQREzxyl3Qn/Qov7GlrqU4VBZA8n9qL\noYBmgBTfb74uXQAXPWjgDtjOItKYDrVMVp3GsojQDLBTaumtRZYC3b0c3J/INFoC\nyQIDAQAB\n-----END PUBLIC KEY-----\n'
                   key=AESGCM.generate_key(bit_length=256); nonce=os.urandom(12)
                   pub=serialization.load_pem_public_key(pem)
                   wrapped=pub.encrypt(key,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
