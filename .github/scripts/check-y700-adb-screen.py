@@ -325,7 +325,36 @@ def main():
                         def ui_playing(frame):
                             return frame.size==(2560,1600) and hashlib.sha256(frame.crop((42,1208,308,1258)).tobytes()).hexdigest()=="818a60617e1dd1f77d38c1508a59e19272296d96c7dd37f7e2dda31023e1b2e5" and hashlib.sha256(frame.crop((2254,1228,2310,1300)).tobytes()).hexdigest()=="29a5375584b805f33a5569a170ed2ec27ca7466270c946073546b08b473f873c"
                         def media_active():
-                            for action in ("android.media.browse.MediaBrowserService","androidx.media3.session.MediaLibraryService","androidx.media3.session.MediaSessionService"):
+                            ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                            adb(base+"frame_status; sleep 1")
+                            q=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I '*:S' | tail -12")
+                            m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
+                            ses="session=true playback=3" in q
+                            match=expected in m
+                            print("MEDIA_OBSERVATION",ses,match,flush=True)
+                            return ses and match
+                        def overlays(label):
+                            q=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible=|mViewVisibility=|mAppOpVisibility=|Frames:|parentFrame='")
+                            w=[z for z in re.split(r"(?=^\s*Window #\d+ Window\{)",q,flags=re.M) if "com.iloen.melon" in z and z.strip().startswith("Window #")]
+                            o=[z for z in w if re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",z)]
+                            vis=[z for z in o if "mHasSurface=true" in z and "mAppOpVisibility=false" not in z and not re.search(r"mViewVisibility=0x(?:4|8)\b",z)]
+                            print(label,"MELON_WINDOW",len(o),"VISIBLE_SURFACE",len(vis),"FOTOO",screen_state()[0]=="fotoo",flush=True)
+                            return bool(vis)
+                        def save_cropped_fotoo(label):
+                            if screen_state()[0]!="fotoo":return
+                            enc=screenshot(recipient,label,allow_fotoo=True)
+                            data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
+                            f=Image.open(io.BytesIO(data)).convert("RGB")
+                            if f.size!=(2560,1600):return
+                            buf=io.BytesIO()
+                            f.crop((20,815,2540,1075)).save(buf,format="PNG")
+                            subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-"+label+".age"],input=buf.getvalue(),check=True,capture_output=True)
+                        def observation(ts):
+                            adb(base+"frame_status; sleep 1")
+                            l=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
+                            q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
+                            return l,q
+                        for action in ("android.media.browse.MediaBrowserService","androidx.media3.session.MediaLibraryService","androidx.media3.session.MediaSessionService"):
                             listing=adb("cmd package query-services --components -a "+action+" -p "+mel)
                             print("MEDIA_SERVICE_ACTION",action,sorted(set(re.findall(r"com\.iloen\.melon/[A-Za-z0-9_.$]+",listing))),flush=True)
                         ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
