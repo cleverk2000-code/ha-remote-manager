@@ -1,7 +1,8 @@
-name: Identify and recover Y700 Melon audio session
+name: Verify recovered Slideshow voice route and lyrics
 on:
   push:
     branches: [y700-melon-cold-session-20261219]
+    paths: ['.github/workflows/verify-y700-recovered-lyrics.yml']
 permissions:
   contents: read
 jobs:
@@ -16,4 +17,4 @@ jobs:
       - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/melon-session-y700.py
+        run: python .github/scripts/verify-y700-recovered-lyrics.py

@@ -145,61 +145,37 @@ def main():
 
 
 
-        app="local.y700.googlevoice";mel="com.iloen.melon"
-        probe="am broadcast -n "+app+"/local.y700.sensevoice.MelonProbeReceiver -a "+app+".MELON_MEDIA_PROBE --es method "
-        before=adb("dumpsys window | grep -m3 -E 'mCurrentFocus=|mFocusedApp='")
-        def measure(label):
-            m=adb("dumpsys media_session")
-            # Exact Melon record headings only. Ignore references in dispatch history.
-            s=re.findall(r"(?im)^\s*package\s*=\s*com\.iloen\.melon.+?(?=^\s*package\s*=|\Z)",m,re.S|re.M)
-            codes=[re.search(r"PlaybackState\s*\{\s*state\s*=\s*(\d+)",x) for x in s]
-            s3=any(x and x[1]=="3" for x in codes)
-            package=adb("cmd package list packages -U com.iloen.melon")
-            muid=re.search(r"package:com\.iloen\.melon\s+uid:(\d+)",package)
-            audio=adb("dumpsys audio | grep -Ei 'state:started|state:paused|state:stopped|player piid' | tail -140")
-            active=bool(muid and any(re.search(r"(?<!\d)"+re.escape(muid[1])+r"(?!\d)",line) and re.search(r"state:\s*started",line,re.I) for line in audio.splitlines()))
-            print(label,"EXACT_MELON_RECORDS",len(s),"STATES",[x[1] for x in codes if x],"AUDIO_ACTIVE",active,"TITLE_VERIFY",any("좋은 날" in x for x in s),flush=True)
-            return s3 or active
-        listener=adb("settings get secure enabled_notification_listeners")
-        print("LISTENER_GRANTED",bool(re.search(r"local\.y700\.googlevoice/[A-Za-z0-9_.]*MelonListener",listener)),flush=True)
-        adb(probe+"frame_status; sleep 1")
-        def state():
-            o=adb("logcat -d -s Y700LyricProbe:I '*:S' | tail -10")
-            pat=r"frame_running=(?:true|false) frame_enabled=(?:true|false) voice_active=(?:true|false) mode=\w+ show=(?:true|false) accessibility=(?:true|false) session=(?:true|false) playback=-?\d+"
-            s=re.findall(pat,o);return s[-1] if s else "unavailable"
-        print("SLIDESHOW",state(),flush=True)
-        if not measure("BASE"):
-            try:
-                uri="melonapp://play?ctype=1&menuid=0&cid=3051244"
-                v=adb("am start -W -a android.intent.action.VIEW -d "+shlex.quote(uri)+" -p "+mel+"; sleep 3")
-                print("DEEPLINK",next((x for x in ["Status: ok","Permission Denial","Error","Warning"] if x.lower() in v.lower()),"other"),flush=True)
-                measure("AFTER_DEEPLINK")
-                xml=adb("uiautomator dump --compressed /dev/tty 2>&1")
-                i=xml.find("<hierarchy");j=xml.rfind("</hierarchy>")
-                print("UI","xml",i>=0 and j>=i,"idle","idle state" in xml.lower(),"null_root","null root" in xml.lower(),"permission_error","permission denied" in xml.lower(),"invocation_error",bool(re.search(r"exception|failed|not found",xml,re.I)),flush=True)
-                if i>=0 and j>=i:
-                    import xml.etree.ElementTree as ET
-                    doc=ET.fromstring(xml[i:j+len("</hierarchy>")])
-                    nodes=list(doc.iter("node"))
-                    labels=[" ".join((n.get("text",""),n.get("content-desc",""))) for n in nodes]
-                    print("MELON_PROMPT","ACCOUNT",any(re.search(r"로그인이 필요|로그인해 주세요|로그인하세요",s) for s in labels),"NETWORK",any(re.search(r"네트워크|연결할 수 없",s) for s in labels),"PLAY_CONFIRM",any(re.search(r"재생하시겠|곡을 재생",s) for s in labels),flush=True)
-                    # Confirm a track only if the actual track-replay modal is present.
-                    if any(re.search(r"재생하시겠|곡을 재생",s) for s in labels):
-                        controls=set()
-                        for n in nodes:
-                            if n.get("package")!=mel or n.get("clickable")!="true":continue
-                            if (n.get("text") or n.get("content-desc") or "").strip() not in {"확인","재생","예"}:continue
-                            bounds=re.findall(r"\d+",n.get("bounds",""))
-                            if len(bounds)==4:
-                                a,b,c,d=map(int,bounds);controls.add(((a+c)//2,(b+d)//2))
-                        if len(controls)==1:
-                            x,y=controls.pop();adb(f"input tap {x} {y}; sleep 4")
-                measure("AFTER_UI")
-            finally:
-                if "com.bo.fotoo" in before:adb(probe+"frame_open; sleep 4")
-        measure("FINAL")
-        adb(probe+"frame_status; sleep 1")
-        print("SLIDESHOW_FINAL",state(),flush=True)
+        app="local.y700.googlevoice"
+        base="am broadcast -n "+app+"/local.y700.sensevoice.MelonProbeReceiver -a "+app+".MELON_MEDIA_PROBE --es method "
+        def fo():return "com.bo.fotoo" in adb("dumpsys window | grep -m3 -E 'mCurrentFocus=|mFocusedApp='")
+        if not fo():adb(base+"frame_open; sleep 4")
+        assert fo(),"Slideshow could not restore Fotoo; no song test sent"
+        def status(since):
+            adb(base+"frame_status; sleep 1")
+            t=adb("logcat -d -T "+shlex.quote(since)+" -s Y700LyricProbe:I '*:S' | tail -10")
+            r=re.findall(r"frame_running=(?:true|false) frame_enabled=(?:true|false) voice_active=(?:true|false) mode=\w+ show=(?:true|false) accessibility=(?:true|false) session=(?:true|false) playback=-?\d+",t)
+            return r[-1] if r else ""
+        for label,phrase,expected in [("HIT","아이유의 좋은 날 틀어 줘","좋은 날"),("MISS","멜론에서 소연의 퇴사할게요 틀어 줘","퇴사할게")]:
+            mark=adb("date '+%m-%d %H:%M:%S.000'").strip()
+            assert re.fullmatch(r"\d\d-\d\d \d\d:\d\d:\d\d\.000",mark)
+            v=status(mark)
+            print(label,"START_FOTOO",fo(),"START_STATUS",v,flush=True)
+            if not ("session=true" in v):
+                break
+            res=adb(base+"command --es phrase "+shlex.quote(phrase)+"; sleep 8")
+            print(label,"SENT","Broadcast completed" in res,flush=True)
+            adb("sleep 7")
+            v=status(mark)
+            l=adb("logcat -d -T "+shlex.quote(mark)+" -s Y700LyricHybrid:I Y700Lyrics:I Y700Melon:I '*:S' | tail -120")
+            media=adb("dumpsys media_session")
+            w=adb("dumpsys window windows")
+            b=re.split(r"(?=^\s*Window #\d+ Window\{)",w,flags=re.M)[1:]
+            def visible(x):
+                return "mHasSurface=true" in x and not re.search(r"isVisible=false|mAppOpVisibility=false|mViewVisibility=0x(?:4|8)\b",x)
+            mel=sum("com.iloen.melon" in x and "APPLICATION_OVERLAY" in x and visible(x) for x in b)
+            lw=sum("Slideshow Lyrics" in x and visible(x) for x in b)
+            print(label,"PLAYING","session=true playback=3" in v,"TRACK",expected in media,"FOTOO",fo(),"INTENT_VERIFIED","TRACK_VERIFIED" in l,"LRC_MATCH",bool(re.search(r"lookup matched lines=\d+",l)),"FIVE",bool(re.search(r"lyric slots=5",l)),"MISSING","lookup no matching synced lyrics" in l,"MASK","native_window=true covers=true" in l,"LRC_WIN",lw,"MELON_WIN",mel,flush=True)
+            if not fo():adb(base+"frame_open; sleep 4")
     finally:
         if term:term.close()
         sock.close()
