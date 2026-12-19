@@ -2,7 +2,7 @@ name: Check the Y700 screen over ADB
 on:
   push:
     branches: [y700-melon-adb-screen-confirm-20261219]
-    paths: ['.github/workflows/check-y700-adb-screen.yml']
+    paths: ['.github/workflows/check-y700-adb-screen.yml', '.github/scripts/check-y700-adb-screen.py']
 permissions:
   contents: read
 jobs:

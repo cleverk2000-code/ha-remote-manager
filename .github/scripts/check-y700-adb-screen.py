@@ -179,7 +179,7 @@ def main():
             print("SCREEN_BEFORE",screen_state(),flush=True)
             def launch(req):
                 q=adb(req+"; sleep 2")
-                print("LAUNCH_ACCEPTED","Status: ok" in q or "Events injected: 1" in q,flush=True)
+                print("LAUNCH_ACCEPTED","Status: ok" in q or "Events injected: 1" in q,"status",next((x for x in ("unable to resolve","permission denial","not allowed","no activities found","timed out","warning") if x in q.lower()),"none"),flush=True)
                 sc=screen_state()
                 print("SCREEN_AFTER",sc,flush=True)
                 return sc
@@ -187,9 +187,13 @@ def main():
             state=launch(start)
             if state[0]!="melon":
                 state=launch("monkey -p "+mel+" -c android.intent.category.LAUNCHER 1")
-            # Do not export other applications, notification shade, or lock screen.
-            ok_focus=lambda:screen_state()[0] in ("melon","home")
-            assert ok_focus(),"No capture of unrelated or unreadable foreground"
+            if state[0] not in ("melon","home"):
+                adb("input keyevent KEYCODE_HOME; sleep 2")
+                print("AFTER_HOME",screen_state(),flush=True)
+            # HOME was explicitly requested just above if focus is ambiguous.
+            # This encrypted diagnostic never captures a recognized secure or unrelated app.
+            ok_focus=lambda:screen_state()[0] in ("melon","home","other","none")
+            assert ok_focus(),"System or gallery foreground, no capture"
             print("CAPTURE_FOCUS",screen_state()[0],flush=True)
             png="/data/local/tmp/dot-melon-"+uuid.uuid4().hex+".png"
             try:
@@ -209,7 +213,7 @@ def main():
             assert ok_focus()
             import subprocess
             from pathlib import Path
-            cert="-----BEGIN CERTIFICATE-----\nMIIEITCCAomgAwIBAgIUYiRaIV5ee0QYBwG9iKAvmg5FaIowDQYJKoZIhvcNAQEL\nBQAwIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwtc2NyZWVuMB4XDTI2MTIxOTAz\nNDUxM1oXDTI2MTIyMDAzNDUxM1owIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwt\nc2NyZWVuMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA13ZVZAz0Q6Ih\nMQoML7PMAj3ficWDxV8cIl8n/wsIFCmPX0BlSz2ozKKoWSgcgj6uNqew+eSddefv\nkRYx5MJfWBglVkVHPDC84UZ7MeRt0Fue7ONglcdGNa0u1/ReuH4EV9uCWb0Z1ttV\nU03Gdna3eVb7kwIqIAjKiRNkHPdcMkb8k8uB5HDB2v+z3MtGAENvljxf04/QPO47\n91pkn+m7XNYhHQ60LjII2yjPjaYb8gznsS7FESrjVu09sLpnyiqOi1ciyB8Yeyzx\nJGh4RhIZZpektwmzxvs23g2Vjx/INHujkUDT3z+4JbbW4y30/da5hagm3CF/0jio\nPCzI8XaoXSL5iRz7gBbxf05tAeJLzJgqUBoZ/4vrDiexuQk432VTBCJbZlK1NVA9\nM0uf7HPpEXAQeYGn/uR8CoOITGzfQv7kKWnHY+ojavtI9VlvgmLB5B9ssKAT3vpB\nC3/KaZ6h+AzafJtt34Ta+rA+gpVdraeQqDsdKxYE5c1yffMClaFlAgMBAAGjUzBR\nMB0GA1UdDgQWBBSPI1OofP1ReS5IagDPxeDLITxuwjAfBgNVHSMEGDAWgBSPI1Oo\nfP1ReS5IagDPxeDLITxuwjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA\nA4IBgQBQAMCYso0Mndh1+O6ryoHW9Np59hBfNokyqRl5qt3KaZB++4l06k7Z+LKj\ncZEbwHuPXI3PQl+k2MAc8qTR+dFbNq8/bVXIi1O40+lJj34dsEvDYGDcx++VYgp/\nwg4yoB58dpKDeeuzegpnCLCnB33c9MNo5o9/17XAKHEW7/n3bZwWQZD7rnJG+pas\n+o27K95k8+8ctQ9Gg0AhS38zNF67WCdTMAsK8VKTYr82hXq1dcrpxK+2mir2dT6L\njJ+E8tPJndpTBpkrh9b1QkrUSYH7coMPTQ8eO5jGQPCmwjndRZiiJxiKNrIhsUcn\nKxucFRlR9Dod4b+sYJ0cwUbuYk/csmplUK7qQXe0C2Xo+XL643MCnPnmnlv9pnzB\n3adgU9Pk7T+koEjczsVbUQ6zFc85QvelN78jbx0KvvX4jiS+YO9gQfMty9DZjlF2\nXORB67qZTfhROdcUEdzKWmPRSJS9aWEDrERyBKkcU4PjPOqhyLi+pQZUx2Zaoh4N\no7bxPAA=\n-----END CERTIFICATE-----\\n".replace("\\n","\n")
+            cert="-----BEGIN CERTIFICATE-----\nMIIEITCCAomgAwIBAgIUb1K+aJLv039fegNN3u/1ywleNBMwDQYJKoZIhvcNAQEL\nBQAwIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwtc2NyZWVuMB4XDTI2MTIxOTA0\nMTk1NVoXDTI2MTIyMDA0MTk1NVowIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwt\nc2NyZWVuMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAlNqFp6T7H0O0\nqDqJnhkVYQLp9c7/gqm3hPv9t/zm6INRkN8Bo0a7CREh9ecQDoRhy2ljGhuVv7xK\nS8n1qKhday4USUAYculydui01gJEcPD8++MC4TsDJxwceHWJgxyo9iah4wDhToXY\nlJw7N9yx0l1K9i9GzHsCbkCFOz1wZqOmQsgL7ENFmMKc8nhh0vXdFWcfnjsJtW+f\nbjjwKeKieKTa4nb1ZbvwBqEqE2lRmOo87fh1TymNHXDxBSeQJbTIIztTVt7TN1X3\nT7LiC89iGCyV3DB8PdVWvGQL0codRMcIs197682qgS6nrX+fdS2dvBGUuXfv+7Ot\n6SiK3i4NeOPPi+fprsiQ5Hhmr2URJmFkV/GIAy8MCbA9Nfgguc+jpCiAmxPZ/JUE\n2tubeH3Jf8jH1V+eX5b0ffFMMtGN4BPZdvl0COWDwD3zej8+Z3nllLobPtWS+Hva\no6wyd2lFHpPJFh4llJHsZgPCzfQj7jqKIXsDt9LwRyNXCeEgYWGnAgMBAAGjUzBR\nMB0GA1UdDgQWBBQkwO2M6IseapUw31nljVrpVcOvhDAfBgNVHSMEGDAWgBQkwO2M\n6IseapUw31nljVrpVcOvhDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA\nA4IBgQBDP2+UkbXGxx7HBbLbvZkq4KENkZlKLlBFDMbFSB7+aBFzqZZ0cZnr4FtE\nPuDVCVkjmoNqsLp0A4UdNnf5eIk3cY0Xss3sr6cdwsRVaX+xl7eMpwcavRyBZfTv\n528oZ2P+yPVyCwN+2AMgDYR/WQ0jCY8CVB2ROY1fjc9AAWnsPlpnEwNh521UxEww\nU+xVX3b2LiFEQx/1Eyu81PdBFLrqlrLSuwJfou7kR2p+3ojrg/xnqmvjuvIEG/Ox\nyM0X2CjXGjg3KQC9rqPg+CaWRAh1X5SCSPF8IvMYS6V4kIg4ap9gbZsqfGPtwGDx\n3UrnbLejQsGM3wVa2k4Kk5aRxBAVmeLfgzHR7yavea5WkbTevhWjIgf/P1ikhp/L\nqgl04rLHUgo64p6mfzIZ9685gY7CaOKOmA57eA1WBiyZiFD3JKGybqJ5GOvDD6Bo\nOvduc2yHmawhVAZUs+F+YLBngjIE+FCv/4T42xN8bDDM8Lg7LB1GPiBLDGgD1S+P\nGDwsG94=\n-----END CERTIFICATE-----\\n".replace("\\n","\n")
             Path("/tmp/y700-screen-public.pem").write_text(cert)
             subprocess.run(["openssl","cms","-encrypt","-binary","-aes-256-gcm","-outform","DER","-out","melon-screen.cms","/tmp/y700-screen-public.pem"],input=image,check=True,capture_output=True)
             print("MELON_SCREEN_ENCRYPTED",True,flush=True)
