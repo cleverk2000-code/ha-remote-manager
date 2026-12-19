@@ -79,8 +79,10 @@ def main():
             send(line)
             deadline=time.monotonic()+timeout; buf=b""
             while time.monotonic()<deadline:
-                term.settimeout(max(.2,deadline-time.monotonic()))
-                raw=term.recv()
+                term.settimeout(min(4,max(.2,deadline-time.monotonic())))
+                try:raw=term.recv()
+                except websocket.WebSocketTimeoutException:
+                    term.ping();continue
                 if isinstance(raw,str): raw=raw.encode()
                 if raw[:1]==b"0": buf+=raw[1:]
                 if len(buf)>1500000: raise RuntimeError("Terminal response exceeded limit")
@@ -161,6 +163,12 @@ def main():
             w=windows(); print(label,"mode",mode(),"melon_overlay_windows",w[0],"visible",w[1],"lrc_window",w[2],"media_state",media(),flush=True)
             return w
 
+
+        def pause(seconds):
+            end=time.monotonic()+seconds
+            while time.monotonic()<end:
+                term.ping()
+                time.sleep(min(2,max(0,end-time.monotonic())))
         original=mode()
         original_media=media()
         print("STARTING_PERMISSION",original,"STARTING_MEDIA_STATE",original_media,flush=True)
@@ -169,8 +177,9 @@ def main():
         original_frame="com.bo.fotoo" in foreground
         started=False;setting_changed=False;permission_changed=False
         def launch(pkg):
-            adb("monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");time.sleep(3)
+            adb("monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");pause(3)
         def ui():
+            print("READING_MELON_UI",flush=True)
             raw=adb("uiautomator dump --compressed /sdcard/y7_float_test.xml >/dev/null 2>&1 && cat /sdcard/y7_float_test.xml; rm -f /sdcard/y7_float_test.xml",48)
             i=raw.find("<hierarchy");j=raw.rfind("</hierarchy>")
             if i<0 or j<i:return None
@@ -195,12 +204,12 @@ def main():
         def tap(n):
             b=[int(x) for x in re.findall(r"\d+",n.get("bounds",""))]
             if len(b)!=4:return False
-            adb("input tap "+str((b[0]+b[2])//2)+" "+str((b[1]+b[3])//2));time.sleep(2);return True
+            adb("input tap "+str((b[0]+b[2])//2)+" "+str((b[1]+b[3])//2));pause(2);return True
         def scroll(root):
             s=adb("wm size")
             m=re.findall(r"(\d+)x(\d+)",s)
             if not m:return
-            x,y=map(int,m[-1]);adb("input swipe %d %d %d %d 350"%(x//2,y*4//5,x//2,y//4));time.sleep(1)
+            x,y=map(int,m[-1]);adb("input swipe %d %d %d %d 350"%(x//2,y*4//5,x//2,y//4));pause(1)
         def row_switch(root):
             n=find(root,{"플로팅가사"})
             if n is None:return None,None
@@ -234,13 +243,16 @@ def main():
             return root,None,None
         try:
             adb("input keyevent KEYCODE_WAKEUP")
+            print("WAKE_SENT",flush=True)
             if original_media!=3:
                 launch("com.iloen.melon")
+                print("MELON_LAUNCHED_STATE",media(),flush=True)
                 if media()!=-1:
-                    adb("cmd media_session dispatch play");time.sleep(4)
+                    adb("cmd media_session dispatch play");pause(4)
                 if media()!=3:
                     adb("am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method command --es phrase "+shlex.quote("아이유의 좋은 날 틀어 줘"))
-                    time.sleep(13)
+                    print("PLAY_PROBE_SENT",flush=True)
+                    pause(13)
                 started=media()==3
             print("PLAYBACK_TEST",media(),flush=True)
             if media()==3:
@@ -259,7 +271,7 @@ def main():
                             setting_changed=True
                             root=ui();_,confirmed=row_switch(root);print("NATIVE_SETTING_AFTER_TAP",confirmed,flush=True)
                     if media()==3:
-                        launch("com.bo.fotoo");time.sleep(3)
+                        launch("com.bo.fotoo");pause(3)
                     before=stat("NATIVE_BASELINE")
             if mode()!="allow" or before[1]==0:
                 print("NATIVE_OVERLAY_NOT_VISIBLE_NO_TOGGLE",flush=True)
