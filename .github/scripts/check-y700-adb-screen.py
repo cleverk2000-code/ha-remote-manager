@@ -488,14 +488,18 @@ def main():
                                 if any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in ns) and any(label(n)=="투명도" for n in ns):
                                     print("NATIVE_SETTINGS_OPEN",True,flush=True)
                                     return True
-                                print("NATIVE_MENU_LABELS",[(label(n),xy(n)) for n in ns if 0<len(label(n))<=25 and any(w in label(n) for w in ("설정","메뉴","뒤로","마이뮤직","플로팅","홈"))][:20],flush=True)
+                                print("NATIVE_MENU_LABELS",[(label(n),xy(n)) for n in ns if 0<len(label(n))<=25 and any(w in label(n) for w in ("설정","메뉴","뒤로","마이뮤직","플로팅","홈","바로가기"))][:20],flush=True)
                                 matches=[]
-                                for target in ("플로팅가사설정","전체메뉴","전체","더보기","설정","앱설정","환경설정"):
+                                for target in ("플로팅가사설정","설정","앱설정","환경설정","전체메뉴","전체","더보기","바로가기"):
                                     pts={xy(n) for n in ns if re.sub(r"\s+","",label(n))==target and n.get("enabled")=="true" and xy(n)}
                                     if len(pts)==1:
                                         matches=[target,pts.pop()]
                                         break
                                 if not matches:
+                                    if attempt==0 and any(label(n)=="홈" and xy(n) and xy(n)[1]>1300 for n in ns):
+                                        print("NATIVE_SETTINGS_OPEN_SHORTCUTS",True,flush=True)
+                                        adb("input tap 1792 1400; "+pulse+"; sleep 1.5")
+                                        continue
                                     print("NATIVE_SETTINGS_MENU_NOT_EXPOSED",len(ns),flush=True)
                                     return False
                                 name,(xx,yy)=matches
