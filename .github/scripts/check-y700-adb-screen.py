@@ -224,20 +224,22 @@ def main():
                 if rc:assert rc[1]=="0"
                 return z.split("RESULT:",1)[0].strip()
             try:
-                assert capture("uname -m").strip()=="x86_64"
+                assert "x86_64" in capture("uname -m").split()
                 sha=capture("umask 077; (curl -fsSL --max-time 25 -o "+package+" "+uri+" || wget -q -T 25 -O "+package+" "+uri+") && sha256sum "+package,40)
-                assert sha.split()[0]==digest
+                assert digest in re.findall(r"\b[0-9a-f]{64}\b",sha),"Verified age release unavailable"
                 stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin)
                 assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
                 def screenshot(recipient, label):
                     assert screen_state()[0] not in ("system","fotoo"),"Do not capture system UI or family photos"
                     n=stage("umask 077; "+raw+" > "+png+"; wc -c < "+png)
-                    assert n.isdigit() and 8<int(n)<2400000
+                    nums=re.findall(r"(?m)^\s*(\d{2,8})\s*$",n)
+                    assert len(nums)==1 and 8<int(nums[0])<2400000
+                    n=nums[0]
                     assert re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))=="89504e470d0a1a0a"
                     assert screen_state()[0] not in ("system","fotoo")
                     stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
-                    size=int(capture("wc -c < "+exportfile).strip())
-                    h=capture("sha256sum "+exportfile).split()[0]
+                    size=int(re.findall(r"(?m)^\s*(\d{2,8})\s*$",capture("wc -c < "+exportfile))[0])
+                    h=re.findall(r"\b[0-9a-f]{64}\b",capture("sha256sum "+exportfile))[0]
                     req=urllib.request.Request(origin+"/local/"+exportname+"?snapshot="+uuid.uuid4().hex,headers={"Cache-Control":"no-cache"})
                     with op.open(req,timeout=15) as response: enc=response.read(size+1)
                     assert len(enc)==size and hashlib.sha256(enc).hexdigest()==h
