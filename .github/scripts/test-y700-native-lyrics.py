@@ -169,136 +169,27 @@ def main():
             while time.monotonic()<end:
                 term.ping()
                 time.sleep(min(2,max(0,end-time.monotonic())))
-        original=mode()
-        original_media=media()
-        print("STARTING_PERMISSION",original,"STARTING_MEDIA_STATE",original_media,flush=True)
-        foreground=adb("dumpsys activity activities | grep -m 1 -E 'mResumedActivity|topResumedActivity'")
-        original_melon="com.iloen.melon" in foreground
-        original_frame="com.bo.fotoo" in foreground
-        started=False;setting_changed=False;permission_changed=False
-        def launch(pkg):
-            adb("monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");pause(3)
-        def ui():
-            print("READING_MELON_UI",flush=True)
-            raw=adb("uiautomator dump --compressed /sdcard/y7_float_test.xml >/dev/null 2>&1 && cat /sdcard/y7_float_test.xml; rm -f /sdcard/y7_float_test.xml",48)
-            i=raw.find("<hierarchy");j=raw.rfind("</hierarchy>")
-            if i<0 or j<i:return None
-            return ET.fromstring(raw[i:j+12])
-        def label(n):return ((n.get("text") or "")+" "+(n.get("content-desc") or "")).strip()
-        def norm(s):return re.sub(r"\s+","",s)
-        allowed={"전체메뉴","메뉴","더보기","설정","고급","플로팅가사","플로팅가사설정","ON","OFF","켜기","끄기","확인","닫기","이전","재생","일시정지","플레이어","뒤로가기"}
-        def describe(root):
-            if root is None:return
-            nodes=[n for n in root.iter("node") if n.get("package")=="com.iloen.melon"]
-            out=[]
-            for n in nodes:
-                t=norm(label(n)); rid=n.get("resource-id","").split("/")[-1]
-                if t in allowed or (rid and re.search(r"(menu|setting|floating|switch|btn_play|btn_pause|toolbar|more|back)",rid,re.I)):
-                    out.append((t if t in allowed else "",rid if re.fullmatch(r"[a-zA-Z0-9_]+",rid) else "",n.get("bounds",""),n.get("checked","")))
-            print("MELON_UI_CONTROLS",out[:30],flush=True)
-        def find(root,items):
-            if root is None:return None
-            for n in root.iter("node"):
-                if n.get("package")=="com.iloen.melon" and norm(label(n)) in items:return n
-            return None
-        def tap(n):
-            b=[int(x) for x in re.findall(r"\d+",n.get("bounds",""))]
-            if len(b)!=4:return False
-            adb("input tap "+str((b[0]+b[2])//2)+" "+str((b[1]+b[3])//2));pause(2);return True
-        def scroll(root):
-            s=adb("wm size")
-            m=re.findall(r"(\d+)x(\d+)",s)
-            if not m:return
-            x,y=map(int,m[-1]);adb("input swipe %d %d %d %d 350"%(x//2,y*4//5,x//2,y//4));pause(1)
-        def row_switch(root):
-            n=find(root,{"플로팅가사"})
-            if n is None:return None,None
-            parents={c:p for p in root.iter() for c in p}
-            for p in [n,parents.get(n),parents.get(parents.get(n))]:
-                if p is None:continue
-                items=list(p.iter("node"))
-                if len(items)>22:continue
-                for e in items:
-                    t=norm(label(e))
-                    if e.get("checkable")=="true" or t in ("ON","OFF","켜기","끄기"):
-                        on=e.get("checked")=="true" or t in ("ON","켜기")
-                        return e,on
-            return n,None
-        def to_float_settings():
-            launch("com.iloen.melon")
-            root=ui();describe(root)
-            for step in range(8):
-                n,on=row_switch(root)
-                if n is not None:return root,n,on
-                target=find(root,{"고급"})
-                if target is None:target=find(root,{"설정"})
-                if target is None and step==0:target=find(root,{"전체메뉴","메뉴"})
-                if target is not None:
-                    tap(target);root=ui();describe(root);continue
-                if root is None:break
-                # Scroll only within Melon's settings-like menu, not arbitrary pages.
-                if step>=1:
-                    scroll(root);root=ui();describe(root);continue
-                break
-            return root,None,None
-        try:
-            adb("input keyevent KEYCODE_WAKEUP")
-            print("WAKE_SENT",flush=True)
-            if original_media!=3:
-                launch("com.iloen.melon")
-                print("MELON_LAUNCHED_STATE",media(),flush=True)
-                if media()!=-1:
-                    adb("cmd media_session dispatch play");pause(4)
-                if media()!=3:
-                    adb("am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method command --es phrase "+shlex.quote("아이유의 좋은 날 틀어 줘"))
-                    print("PLAY_PROBE_SENT",flush=True)
-                    pause(13)
-                started=media()==3
-            print("PLAYBACK_TEST",media(),flush=True)
-            if media()==3:
-                launch("com.bo.fotoo")
-            before=stat("BEFORE")
-            if before[1]==0:
-                root,n,on=to_float_settings()
-                if n is None or on is None:
-                    print("NATIVE_SETTING_NOT_AUTOMATICALLY_IDENTIFIED",flush=True)
-                else:
-                    print("NATIVE_SETTING_INITIAL",on,flush=True)
-                    if not on:
-                        if original!="allow":
-                            adb("cmd appops set --user current com.iloen.melon SYSTEM_ALERT_WINDOW allow");permission_changed=True
-                        if tap(n):
-                            setting_changed=True
-                            root=ui();_,confirmed=row_switch(root);print("NATIVE_SETTING_AFTER_TAP",confirmed,flush=True)
-                    if media()==3:
-                        launch("com.bo.fotoo");pause(3)
-                    before=stat("NATIVE_BASELINE")
-            if mode()!="allow" or before[1]==0:
-                print("NATIVE_OVERLAY_NOT_VISIBLE_NO_TOGGLE",flush=True)
-            else:
+
+        for attempt in range(12):
+            original=mode();state=media();before=windows()
+            print("SNAPSHOT",attempt+1,"permission",original,"media",state,"native_windows",before[0],"native_visible",before[1],"LRC",before[2],flush=True)
+            if original=="allow" and before[1]>0:
                 restore="cmd appops set --user current com.iloen.melon SYSTEM_ALERT_WINDOW allow"
                 block="cmd appops set --user current com.iloen.melon SYSTEM_ALERT_WINDOW ignore"
-                cmd="trap '"+restore+"' 0 1 2 15; "+block+" && sleep 3; echo Y7BLOCKED; "+windows_cmd+"; "+restore+"; sleep 4; echo Y7RESTORED; "+windows_cmd+"; trap - 0 1 2 15"
-                result=adb(cmd,50)
-                hid,ret=result.split("Y7BLOCKED",1)[1].split("Y7RESTORED",1)
-                hidden=windows(hid);after=windows(ret)
-                print("BLOCKED",hidden,"RESTORED",after,"MEDIA_DURING_TEST_END",media(),flush=True)
-                print("TOGGLE_WORKED",before[1]>0 and hidden[1]==0 and after[1]>0,flush=True)
-        finally:
-            if setting_changed:
+                cmd="trap '"+restore+"' 0 1 2 15; "+block+" && sleep 2; echo Y7BLOCKED; "+windows_cmd+"; "+restore+"; sleep 3; echo Y7RESTORED; "+windows_cmd+"; trap - 0 1 2 15"
                 try:
-                    root,n,on=to_float_settings()
-                    if n is not None and on is True:tap(n)
-                    _,check=row_switch(ui())
-                    print("NATIVE_SETTING_RESTORED",check is False,flush=True)
-                except Exception:print("NATIVE_SETTING_RESTORE_UNCONFIRMED",flush=True)
-            if mode()!=original and original in ("allow","ignore","deny","default","foreground"):
-                adb("cmd appops set --user current com.iloen.melon SYSTEM_ALERT_WINDOW "+original)
-            if started and media()==3:
-                adb("cmd media_session dispatch pause")
-            if original_frame:launch("com.bo.fotoo")
-            elif original_melon:launch("com.iloen.melon")
-            print("FINAL_PERMISSION",mode(),"FINAL_MEDIA_STATE",media(),flush=True)
+                    result=adb(cmd,50)
+                    hid,ret=result.split("Y7BLOCKED",1)[1].split("Y7RESTORED",1)
+                    hidden=windows(hid);after=windows(ret)
+                    print("BLOCKED",hidden,"RESTORED",after,"MEDIA_END",media(),flush=True)
+                    print("TOGGLE_WORKED",before[1]>0 and hidden[1]==0 and after[1]>0,"PERMISSION_RESTORED",mode()==original,flush=True)
+                finally:
+                    if mode()!=original:adb(restore)
+                break
+            # Send actual terminal traffic, not only websocket pings.
+            time.sleep(2);capture("true")
+        else:
+            print("NO_VISIBLE_MELON_NATIVE_OVERLAY",flush=True)
     finally:
         if term: term.close()
         sock.close()
