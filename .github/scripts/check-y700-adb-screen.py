@@ -170,7 +170,9 @@ def main():
                 if mel not in w or not re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",w):continue
                 d=re.search(r"mDisplayId=(\d+)",w)
                 box=re.search(r"(?<!\w)frame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]",w)
-                out.append({"display":int(d[1]) if d else None,"visible":"mHasSurface=true" in w and not re.search(r"mViewVisibility=0x(?:4|8)\b",w),"bounds":list(map(int,box.groups())) if box else None})
+                label=w.splitlines()[0].lower()
+                markers={k:(k in label) for k in ("lyric","toast","floating")}
+                out.append({"kind":markers,"display":int(d[1]) if d else None,"visible":"mHasSurface=true" in w and not re.search(r"mViewVisibility=0x(?:4|8)\b",w),"bounds":list(map(int,box.groups())) if box else None})
             return out
         def media():
             m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
@@ -197,7 +199,7 @@ def main():
             if not re.search(r"(?m)^com\.bo\.fotoo/(?:com\.bo\.fotoo\.ui\.splash\.FTSplashActivity|\.ui\.splash\.FTSplashActivity)$",c):return False
             adb("am start -W --display 0 -f 0x10200000 -n com.bo.fotoo/com.bo.fotoo.ui.splash.FTSplashActivity --ez EXTRA_ALARM_START true --ei EXTRA_SRC 5; sleep 2")
             return primary()=="fotoo"
-        def save_live_samples(bounds,virtual):
+        def save_live_samples(bounds,virtual,require_fotoo=True):
             def screen_state():return (primary(),None)
             import hashlib, io, pathlib, subprocess, tarfile, tempfile
             from PIL import Image
@@ -265,7 +267,7 @@ def main():
                     if min(x2-x1,y2-y1)<24 or x2-x1>650 or y2-y1>350:return
                     crops=[]
                     for j in range(2):
-                        if primary()!="fotoo":
+                        if (require_fotoo and primary()!="fotoo") or primary()=="system":
                             print("LIVE_CAPTURE_UNVERIFIED_FOTOO",primary(),flush=True)
                             return
                         enc=screenshot(recipient,"virtual-scaled-native-"+str(j),allow_fotoo=True)
@@ -332,24 +334,25 @@ def main():
             print("VIRTUAL_BACKGROUND_TRIGGER", "Status: ok" in w,
                 "SETTINGS_ON_VIRTUAL","settings" in areas.get(virtual,[]),
                 "FOTOO_ON_PRIMARY","fotoo" in areas.get(0,[]),flush=True)
-            was_fotoo="fotoo" in baseline.get(0,[])
+            was_fotoo="fotoo" in baseline.get(0,[]) or not baseline.get(0)
             preview=launch_primary_fotoo() if was_fotoo else False
             print("PRIMARY_FOTOO_WITH_VIRTUAL",preview,primary(),task_displays(),flush=True)
             found=None
+            physical_only=None
             for step in range(4):
                 ds=focus()
                 layers=overlays()
                 print("LIVE_NATIVE_LAYER",step,"virtual",any(x["display"]==virtual and x["visible"] for x in layers),
                       "primary",any(x["display"]==0 and x["visible"] for x in layers),layers,
                       "FOTOO_PRIMARY_FOCUS",any("com.bo.fotoo" in x for x in ds.get(0,[])),flush=True)
-                if preview and primary()=="fotoo":
-                    for w in layers:
-                        if w["display"]==0 and w["visible"] and w["bounds"]:
-                            found=w["bounds"]
+                for w in layers:
+                    if w["display"]==0 and w["visible"] and w["bounds"]:
+                        physical_only=w["bounds"]
+                        if preview and primary()=="fotoo":found=w["bounds"]
                 time.sleep(1)
                 if found:break
-            if found:
-                try:save_live_samples(found,virtual)
+            if found or physical_only:
+                try:save_live_samples(found or physical_only,virtual,bool(found))
                 except Exception as e:print("VIRTUAL_CAPTURE_UNVERIFIED",type(e).__name__,str(e)[:70],flush=True)
         finally:
             if created:
