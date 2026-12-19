@@ -134,6 +134,14 @@ def main():
             serial_match=hardware.casefold() in identities
             model_match=model.casefold() in identities
             print("ADB_CANDIDATE",index+1,"serial_match",serial_match,"model_match",model_match,"error",next((k for k in ("Connection refused","No route to host","not found","No such file","Permission denied","timed out","Name or service not known","syntax error","ADB_HANDSHAKE_FAILED") if k.lower() in ident.lower()),"none"),flush=True)
+            if serial_match and not model_match:
+                more=adb("getprop ro.product.model; getprop ro.product.vendor.model; getprop ro.product.device; getprop ro.product.name; getprop ro.product.brand; pm path local.y700.googlevoice; getprop ro.serialno")
+                rows=[x.strip().casefold() for x in more.splitlines()]
+                family=any(re.fullmatch(r"(?:tb-?)?320f[cx].*|.*y700.*|.*legion.*",x) for x in rows)
+                same=hardware.casefold() in rows
+                slideshow=any(x.startswith("package:") and ("local.y700.googlevoice" in x) for x in rows)
+                print("ADB_RECHECK","same_serial",same,"y700_family",family,"slideshow",slideshow,flush=True)
+                model_match=same and family and slideshow
             if serial_match and model_match:
                 found=True;break
         assert found,"No verified tablet ADB server from HA terminal"
