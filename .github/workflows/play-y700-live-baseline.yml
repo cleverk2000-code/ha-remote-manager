@@ -1,7 +1,8 @@
-name: Read Y700 live lyric windows without changing playback
+name: Test synced and native lyrics during verified Fotoo playback
 on:
   push:
     branches: [y700-lyrics-runtime-baseline-20261219]
+    paths: ['.github/workflows/play-y700-live-baseline.yml']
 permissions:
   contents: read
 jobs:
@@ -16,4 +17,4 @@ jobs:
       - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/read-y700-lyric-windows.py
+        run: python .github/scripts/play-y700-live-baseline.py

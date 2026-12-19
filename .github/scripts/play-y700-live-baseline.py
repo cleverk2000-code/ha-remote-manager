@@ -133,29 +133,37 @@ def main():
 
 
 
-
-        p="local.y700.googlevoice"; mel="com.iloen.melon"
-        probe="am broadcast -n "+p+"/local.y700.sensevoice.MelonProbeReceiver -a "+p+".MELON_MEDIA_PROBE --es method frame_status"
-        ctx=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='")
-        print("FOCUS","FOTOO" if "com.bo.fotoo" in ctx else "MELON" if mel in ctx else "OTHER",flush=True)
-        adb(probe+"; sleep 1")
-        l=adb("logcat -d -t 4500 | grep -E 'Y700LyricProbe|Y700LyricHybrid|Y700Lyrics' | tail -65")
-        probes=re.findall(r"frame_running=(?:true|false) frame_enabled=(?:true|false) voice_active=(?:true|false) mode=\w+ show=(?:true|false) accessibility=(?:true|false) session=(?:true|false) playback=-?\d+",l)
-        print("FRAME_STATUS",probes[-1] if probes else "unavailable",flush=True)
-        states=re.findall(r"lookup started|lookup matched lines=\d+|lookup no matching synced lyrics|lookup error=\w+|LRC priority trusted=\w+ native_window=\w+ covers=\w+|native fallback active|overlay visible: lyric slots=\d+ populated=\d+",l)
-        print("LYRIC_EVENTS",states[-12:],flush=True)
-        w=adb("dumpsys window windows")
-        blocks=re.split(r"(?=^\s*Window #\d+ Window\{)",w,flags=re.M)[1:]
-        for x in blocks:
-            kind="NATIVE" if mel in x else "LRC" if "Slideshow Lyrics" in x else None
-            if not kind:continue
-            ty=re.search(r"\bty=([A-Z0-9_]+)",x)
-            active="mHasSurface=true" in x and not re.search(r"isVisible=false|mAppOpVisibility=false|mViewVisibility=0x(?:4|8)\b",x)
-            box=re.findall(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",x)
-            print("WINDOW",kind,"type",ty[1] if ty else "unknown","visible",active,"size",box[:1],flush=True)
-        sf=adb("dumpsys SurfaceFlinger --list | grep -Ei 'Slideshow Lyrics|FloatingLyric|FloatLyric'")
-        services=adb("dumpsys activity services com.iloen.melon | grep -i lyric | head -20")
-        print("SURFACES","OURS","Slideshow Lyrics" in sf,"NATIVE",bool(re.search(r"FloatingLyric|FloatLyric",sf,re.I)),"NATIVE_SERVICE",bool(re.search(r"FloatingLyric|FloatLyric",services,re.I)),flush=True)
+        app="local.y700.googlevoice"
+        base="am broadcast -n "+app+"/local.y700.sensevoice.MelonProbeReceiver -a "+app+".MELON_MEDIA_PROBE --es method "
+        def fo():return "com.bo.fotoo" in adb("dumpsys window | grep -m3 -E 'mCurrentFocus=|mFocusedApp='")
+        if not fo():adb(base+"frame_open; sleep 4")
+        assert fo(),"Slideshow could not restore Fotoo; no song test sent"
+        def status(since):
+            adb(base+"frame_status; sleep 1")
+            t=adb("logcat -d -T "+shlex.quote(since)+" -s Y700LyricProbe:I '*:S' | tail -10")
+            r=re.findall(r"frame_running=(?:true|false) frame_enabled=(?:true|false) voice_active=(?:true|false) mode=\w+ show=(?:true|false) accessibility=(?:true|false) session=(?:true|false) playback=-?\d+",t)
+            return r[-1] if r else ""
+        for label,phrase,expected in [("HIT","아이유의 좋은 날 틀어 줘","좋은 날"),("MISS","멜론에서 소연의 퇴사할게요 틀어 줘","퇴사할게")]:
+            mark=adb("date '+%m-%d %H:%M:%S.000'").strip()
+            assert re.fullmatch(r"\d\d-\d\d \d\d:\d\d:\d\d\.000",mark)
+            v=status(mark)
+            print(label,"START_FOTOO",fo(),"START_STATUS",v,flush=True)
+            if not ("session=true" in v):
+                break
+            res=adb(base+"command --es phrase "+shlex.quote(phrase)+"; sleep 8")
+            print(label,"SENT","Broadcast completed" in res,flush=True)
+            adb("sleep 7")
+            v=status(mark)
+            l=adb("logcat -d -T "+shlex.quote(mark)+" -s Y700LyricHybrid:I Y700Lyrics:I Y700Melon:I '*:S' | tail -120")
+            media=adb("dumpsys media_session")
+            w=adb("dumpsys window windows")
+            b=re.split(r"(?=^\s*Window #\d+ Window\{)",w,flags=re.M)[1:]
+            def visible(x):
+                return "mHasSurface=true" in x and not re.search(r"isVisible=false|mAppOpVisibility=false|mViewVisibility=0x(?:4|8)\b",x)
+            mel=sum("com.iloen.melon" in x and "APPLICATION_OVERLAY" in x and visible(x) for x in b)
+            lw=sum("Slideshow Lyrics" in x and visible(x) for x in b)
+            print(label,"PLAYING","session=true playback=3" in v,"TRACK",expected in media,"FOTOO",fo(),"INTENT_VERIFIED","TRACK_VERIFIED" in l,"LRC_MATCH",bool(re.search(r"lookup matched lines=\d+",l)),"FIVE",bool(re.search(r"lyric slots=5",l)),"MISSING","lookup no matching synced lyrics" in l,"MASK","native_window=true covers=true" in l,"LRC_WIN",lw,"MELON_WIN",mel,flush=True)
+            if not fo():adb(base+"frame_open; sleep 4")
     finally:
         if term:term.close()
         sock.close()
