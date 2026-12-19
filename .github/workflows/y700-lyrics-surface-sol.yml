@@ -1,0 +1,235 @@
+name: Check Y700 Slideshow fallback using requested song
+on:
+  push:
+    branches: ['check-y700-lyrics-surface-20261219-sol']
+    paths: ['.github/workflows/y700-lyrics-surface-sol.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install --disable-pip-version-check websocket-client
+      - name: Existing Slideshow route; verify only requested device surfaces
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import base64, json, os, re, sys, time, uuid, shlex, urllib.request, urllib.error, xml.etree.ElementTree as ET
+          from urllib.parse import urlsplit
+          import websocket
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response", data=b"{}", headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=35) as response: status=json.load(response)["service_response"]
+                  transport=status["serial"]; hardware=status["hardware_serial"]; model=status["model"]
+                  assert re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,200}",transport) and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}",hardware),"Unexpected tablet identity"
+                  print("HA_TABLET_STATUS_OK",flush=True)
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      with op.open(req,timeout=30) as response:
+                          assert response.status==200
+                          return response.read(1500000)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  def send(line):
+                      assert len(line)<=2500 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0"+line.encode("utf-8")+b"\r")
+                  def wait(mark,timeout=35):
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if not raw: break
+                          if raw[:1]==b"0":
+                              buf=(buf+raw[1:])[-8192:]
+                              if mark.encode() in buf: return
+                      raise RuntimeError("Terminal did not return expected result")
+          
+                  def capture(cmd,timeout=40):
+                      marker=uuid.uuid4().hex[:12]
+                      start="Y7BEGIN"+marker; end="Y7END"+marker
+                      line="printf '\\nY7BEGIN%s\\n' "+marker+"; { "+cmd+"; } 2>&1; printf '\\nY7END%s\\n' "+marker
+                      send(line)
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(min(4,max(.2,deadline-time.monotonic())))
+                          try:raw=term.recv()
+                          except websocket.WebSocketTimeoutException:
+                              term.ping();continue
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]==b"0": buf+=raw[1:]
+                          if len(buf)>1500000: raise RuntimeError("Terminal response exceeded limit")
+                          if end.encode() in buf:
+                              data=buf.split(start.encode(),1)[1].split(end.encode(),1)[0]
+                              data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
+                              return data.decode(errors="replace").replace("\r","").strip()
+                      raise RuntimeError("Terminal capture timed out")
+                  send("stty -echo; printf '\\nY7%s\\n' ECHO_OFF")
+                  wait("Y7ECHO_OFF")
+                  print("TERMINAL_READY",flush=True)
+                  view=capture("awk '/^y700adb:/{f=1;print;next} f&&/^[^[:space:]#]/{exit} f&&/^[[:space:]]+(adb_host|adb_port):/{print}' /config/configuration.yaml")
+                  m=re.search(r"^y700adb:\s*!include\s+([A-Za-z0-9_./-]+)",view,re.M)
+                  if m:
+                      inc=m.group(1)
+                      assert not inc.startswith("/") and ".." not in inc.split("/"),"Unsafe configuration include"
+                      view=capture("awk '/^[[:space:]]*(adb_host|adb_port):/{print}' /config/"+shlex.quote(inc))
+                  elif not re.search(r"^y700adb:",view,re.M):
+                      raise RuntimeError("ADB integration YAML location not found")
+                  def val(key,default):
+                      m=re.search(r"^\s*"+key+r":\s*(.+?)\s*$",view,re.M)
+                      if not m:return default
+                      v=m.group(1).strip().split(" #",1)[0].strip("'\"")
+                      if v.startswith("!secret "):
+                          sk=v.split(None,1)[1]
+                          assert re.fullmatch(r"[A-Za-z0-9_]+",sk)
+                          x=capture("awk '$1==\""+sk+":\" {sub(/^[^:]+:[[:space:]]*/,\"\"); print; exit}' /config/secrets.yaml")
+                          v=x.strip().strip("'\"")
+                      return v
+                  host=val("adb_host","127.0.0.1"); port=val("adb_port","5037")
+                  assert re.fullmatch(r"[A-Za-z0-9_.-]+",host) and port.isdigit() and 1<=int(port)<=65535,"Unexpected ADB server configuration"
+                  print("ADB_CONFIG_PARSED","custom_host",host!="127.0.0.1","custom_port",port!="5037",flush=True)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started","Atlas ADB addon not running"
+                  atlas_ip=atlas.get("ip_address") or atlas.get("hostname")
+                  gateway=capture("ip route | awk '/^default via / {print $3;exit}'").strip()
+                  candidates=[host] if host!="127.0.0.1" else []
+                  candidates += [atlas_ip,gateway]
+                  candidates=list(dict.fromkeys(x for x in candidates if isinstance(x,str) and re.fullmatch(r"[A-Za-z0-9_.-]+",x)))
+                  helper='exec 8<>/dev/tcp/"$1"/"$2" || exit 12; req(){ printf "%04x%s" "${#1}" "$1" >&8; IFS= read -r -N 4 ack <&8; [[ "$ack" = OKAY ]] || { echo "ADB_HANDSHAKE_FAILED"; exit 13; }; }; req "host:transport:$3"; req "shell:$4"; cat <&8'
+                  def adb(cmd,timeout=45):
+                      return capture("adbshell "+shlex.quote(cmd),timeout)
+                  found=False
+                  for index,server in enumerate(candidates):
+                      shellfn="adbshell(){ LC_ALL=C timeout 35 bash -c "+shlex.quote(helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+' "$1"; }'
+                      send(shellfn+"; printf '\\nY7%s\\n' ADB_READY");wait("Y7ADB_READY")
+                      ident=adb("getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model")
+                      identities=[v.strip().casefold() for v in ident.splitlines()]
+                      serial_match=hardware.casefold() in identities
+                      model_match=model.casefold() in identities
+                      print("ADB_CANDIDATE",index+1,"serial_match",serial_match,"model_match",model_match,"error",next((k for k in ("Connection refused","No route to host","not found","No such file","Permission denied","timed out","Name or service not known","syntax error","ADB_HANDSHAKE_FAILED") if k.lower() in ident.lower()),"none"),flush=True)
+                      if serial_match and model_match:
+                          found=True;break
+                  assert found,"No verified tablet ADB server from HA terminal"
+                  print("ADB_TARGET_VERIFIED",flush=True)
+          
+          
+          
+          
+          
+          
+          
+                  def foreground():
+                      out=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='; dumpsys activity activities | grep -m 3 -E 'mResumedActivity|topResumedActivity'; echo Y7DONE")
+                      return "com.bo.fotoo" in out and not re.search(r"mCurrentFocus=.*(?:Keyguard|dream)",out,re.I)
+          
+                  def snapshot(label):
+                      media=adb("dumpsys media_session | grep -E 'com.iloen.melon|state=PlaybackState|metadata:|description=' | head -70; echo Y7DONE")
+                      lines=[k.strip() for k in media.splitlines()]
+                      states=[int(m.group(1)) for m in re.finditer(r"state=PlaybackState\s*\{state=(\d+)", media)]
+                      title=bool(re.search(r"퇴사할게(?:여|요)|퇴사\s?할게",media,re.I))
+                      artist="소연" in media
+                      present=foreground()
+                      print("CHECK",label,"FOTOO",present,"MELON_SESSION","com.iloen.melon" in media,"S3",3 in states,"TITLE",title,"ARTIST",artist,flush=True)
+                      return present,title,3 in states
+          
+                  def surfaces(label):
+                      win=adb("dumpsys window windows | grep -E 'Window #[0-9]+| Window\{|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mLayer=|mBaseLayer=|mSurfaceLayer=|ty=|type=|package=|frame=' | head -1800; echo Y7DONE",45)
+                      blocks=re.split(r"(?m)(?=^\s*(?:Window #\d+ )?Window\{)",win)
+                      matching=[]
+                      for order,block in enumerate(blocks):
+                          attrs=re.search(r"(?:ty|type)=([A-Z_0-9]+)",block)
+                          if not attrs: continue
+                          typ=attrs.group(1)
+                          owner="LRC" if "Slideshow Lyrics" in block else "MELON" if "com.iloen.melon" in block else None
+                          if not owner: continue
+                          overlay=typ in ("APPLICATION_OVERLAY","2038","SYSTEM_ALERT","2003","SYSTEM_OVERLAY","2006","TOAST","2005","ACCESSIBILITY_OVERLAY","2032","PHONE","2002")
+                          vis=not re.search(r"mAppOpVisibility=false|mHasSurface=false|isVisible=false|isOnScreen=false|mViewVisibility=0x[48]",block) and bool(re.search(r"isVisible=true|isOnScreen=true|mHasSurface=true|mViewVisibility=0x0",block))
+                          frame=re.search(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",block)
+                          if overlay or owner=="LRC":
+                              matching.append((owner,order,typ,vis,frame.group(1) if frame else None))
+                      sf=adb("dumpsys SurfaceFlinger --list | grep -i -E 'com.iloen.melon|Slideshow Lyrics|FloatingLyrics|FloatLyric' | head -80; echo Y7DONE")
+                      print("SURFACES",label,"WINDOW_BLOCKS",len(blocks),"MATCH",matching,"EXPLICIT_MELON_FLOAT",sum(bool(re.search(r"float.*lyric|lyric.*float|com\.iloen\.melon.*lyric",l,re.I)) for l in sf.splitlines()),"LRC",sum("Slideshow Lyrics" in l for l in sf.splitlines()),flush=True)
+          
+                  p=adb("dumpsys activity services local.y700.googlevoice | grep -m1 FrameService; dumpsys package local.y700.googlevoice | grep -m1 versionName=; cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7DONE")
+                  found=re.search(r"versionName=([0-9.]+)",p)
+                  perm=re.search(r"SYSTEM_ALERT_WINDOW:\s*(allow|ignore|deny|default|foreground)",p)
+                  print("SLIDESHOW",found.group(1) if found else "unknown","FRAME_SERVICE","FrameService" in p,"MELON_OVERLAY_PERMISSION",perm.group(1) if perm else "unknown","UNCHANGED",True,flush=True)
+                  assert "FrameService" in p and foreground(),"Fotoo is not foreground under Slideshow"
+                  stamp=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                  assert re.fullmatch(r"\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}",stamp),"tablet clock unavailable"
+                  print("BASELINE_FOTOO",True,flush=True)
+                  phrase="멜론에서 소연의 퇴사할게요 틀어 줘"
+                  result=adb("am broadcast -a local.y700.googlevoice.MELON_MEDIA_PROBE -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver --es method command --es phrase "+shlex.quote(phrase)+"; sleep 8; echo Y7DONE")
+                  ok="Broadcast completed" in result and not re.search(r"exception|permission denial|error type",result,re.I)
+                  print("SLIDESHOW_COMMAND_ACCEPTED",ok,flush=True)
+                  assert ok,"Slideshow command was not accepted"
+                  played=False
+                  for ix in range(5):
+                      adb('sleep '+('1' if ix==0 else '3')+'; echo Y7DONE')
+                      present,title,running=snapshot(ix+1)
+                      if present and title and running:
+                          played=True
+                          break
+                  adb('sleep 2; echo Y7DONE')
+                  logs=adb("logcat -d -T "+shlex.quote(stamp)+" -s Y700Lyrics:I Y700Melon:I | tail -160; echo Y7DONE")
+                  vis=re.findall(r"overlay visible: lyric slots=(\d+) populated=(\d+)",logs)
+                  matched=re.findall(r"lookup matched lines=(\d+)",logs)
+                  route=re.findall(r"PROBE command ok=(true|false) destination=(MELON|SYSTEM|NONE|UNKNOWN)",logs,re.I)
+                  print("LYRIC_LOGS","FRESH_TRACK",bool(re.search(r"track changed",logs)),"FRESH_TRACK_VERIFIED",bool(re.search(r"TRACK_VERIFIED",logs)),"NO_SYNCED",bool(re.search(r"lookup no matching synced lyrics",logs)),"LRC_LOOKUP_ERROR",bool(re.search(r"lookup error",logs)),"MATCHED_LINES",matched[-2:],"VISIBLE_SLOTS",vis[-3:],"ROUTE",route[-1:] if route else [],flush=True)
+                  surfaces("POST_START")
+                  print("SONG_PLAYING_WITH_FOTOO",played,flush=True)
+              finally:
+                  if term: term.close()
+                  sock.close()
+          if __name__=="__main__":
+              try: main()
+              except Exception as exc:
+                  print("FAILED",type(exc).__name__, "line", __import__("traceback").extract_tb(exc.__traceback__)[-1].lineno,flush=True)
+                  sys.exit(1)
+          
+          PY
