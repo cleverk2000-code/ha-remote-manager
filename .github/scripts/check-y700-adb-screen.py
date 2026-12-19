@@ -231,8 +231,12 @@ def main():
                 assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
                 def screenshot(recipient, label):
                     assert screen_state()[0] not in ("system","fotoo"),"Do not capture system UI or family photos"
-                    n=stage("umask 077; "+raw+" > "+png+"; wc -c < "+png)
+                    stage("umask 077; "+raw+" > "+png)
+                    n=capture("wc -c < "+png).strip()
                     nums=re.findall(r"(?m)^\s*(\d{2,8})\s*$",n)
+                    if not nums:
+                        n=capture("stat -c %s "+png).strip()
+                        nums=re.findall(r"(?m)^\s*(\d{2,8})\s*$",n)
                     assert len(nums)==1 and 8<int(nums[0])<2400000
                     n=nums[0]
                     assert re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))=="89504e470d0a1a0a"
@@ -282,7 +286,7 @@ def main():
                         guard2=adb("dumpsys window policy | grep -i -E 'isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen' | head -10")
                         assert not re.search(r"(?:isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen)[=:]\s*true",guard2,re.I),"Device locked; no UI interaction"
                         adb(base+"frame_open; sleep 1")
-                        adb(start+"; sleep 2")
+                        adb(start+"; sleep 1")
                         print("FOCUS_AFTER_FRESH_WAKE",screen_state(),flush=True)
                     im=observe("before")
                     known=im.size==(2560,1600) and hashlib.sha256(im.crop((43,365,306,422)).tobytes()).hexdigest()=="5ff63b5d95e4ef15b09456e8e5d98cf2c2e72cb9e814466575d0d54be36d5bdc" and hashlib.sha256(im.crop((50,574,854,674)).tobytes()).hexdigest()=="a500f6f45d04ef0404e9ac5bf2d232e2b49c1ed2882994d2e3f6c14c610ca901"
