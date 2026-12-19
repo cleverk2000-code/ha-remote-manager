@@ -1,4 +1,4 @@
-name: Verify active test track and lyric surfaces without permission changes
+name: Inspect both lyric windows after restoring Fotoo foreground
 on:
   push:
     branches: [main]

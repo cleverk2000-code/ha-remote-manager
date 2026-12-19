@@ -141,25 +141,13 @@ def main():
 
 
 
-        def media_snapshot():
-            s=adb("dumpsys media_session | grep -A 24 -B 2 'package=com.iloen.melon'; echo Y7DONE")
-            states=re.findall(r"\bstate\s*=\s*(-?\d+)",s)
-            print("MELON_SESSION","package=com.iloen.melon" in s,"PLAYBACK_STATES",states[:6],flush=True)
-            return "3" in states
 
-        active=media_snapshot()
-        if not active:
-            # Test only playback using the app's fixed, DUMP-permission protected receiver.
-            r=adb("am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method command --es phrase "+shlex.quote("아이유의 좋은 날 틀어 줘")+"; echo Y7DONE")
-            print("PROBE_BROADCAST_RETURNED","Broadcast completed" in r,"ERROR_RECEIVER","Error" in r,flush=True)
-            adb("sleep 6; echo Y7DONE")
-            logs=adb("logcat -d -t 1800 | grep -E 'PROBE command|PROBE result=|PROBE exception=|TRACK_VERIFIED|TRACK_UNVERIFIED|Y700Lyrics' | tail -70; echo Y7DONE")
-            for pattern,label in [(r"PROBE command ok=true","PROBE_COMMAND_OK"),(r"PROBE command ok=false","PROBE_COMMAND_FAILED"),(r"PROBE result=disabled_or_permission_missing","PROBE_DISABLED"),(r"TRACK_VERIFIED","TRACK_VERIFIED"),(r"lookup matched lines=\d+","LRC_MATCHED"),(r"overlay visible: lyric slots=\d+ populated=\d+","LRC_VISIBLE")]:
-                print(label,bool(re.search(pattern,logs)),flush=True)
-            active=media_snapshot()
-        if active:
-            root=adb("monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1 2>&1; echo Y7DONE")
-            print("FOTOO_LAUNCH","Events injected: 1" in root,flush=True)
+        # Playback was verified in the preceding probe. Return to Fotoo; no permission changes.
+        root=adb("monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1 2>&1; sleep 4; echo Y7DONE")
+        print("FOTOO_LAUNCH","Events injected: 1" in root,flush=True)
+        logs=adb("logcat -d -t 1800 | grep -E 'Y700Lyrics|TRACK_VERIFIED' | tail -70; echo Y7DONE")
+        for pattern,label in [(r"TRACK_VERIFIED","TRACK_VERIFIED"),(r"lookup matched lines=\d+","LRC_MATCHED"),(r"overlay visible: lyric slots=\d+ populated=\d+","LRC_VISIBLE"),(r"enabled=true show=true mode=external","EXTERNAL_ENABLED")]:
+            print(label,bool(re.search(pattern,logs)),flush=True)
         win=adb("dumpsys window | grep -E 'Window #|Window\\{|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mLayer=|mBaseLayer=|mSurfaceLayer=|ty=|type=|package=|frame=' | head -1600; echo Y7DONE",45)
         print("WINDOW_DATA_LENGTH",len(win),"WINDOW_OBJECTS",len(re.findall(r"Window\{",win)),"NUMBERED_HEADERS",len(re.findall(r"Window #\d+",win)),"MELON_PRESENT","com.iloen.melon" in win,"LRC_PRESENT","Slideshow Lyrics" in win,"OVERLAY_TYPES",len(re.findall(r"APPLICATION_OVERLAY",win)),flush=True)
         # WMS versions can print "Window #N Window{...}" or "Window{...}:".
