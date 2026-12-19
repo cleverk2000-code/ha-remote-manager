@@ -1,4 +1,4 @@
-name: Inspect lyric windows using existing Slideshow autoplay entry
+name: Use Slideshow app's actual Fotoo start button before overlay inspection
 on:
   push:
     branches: [main]
