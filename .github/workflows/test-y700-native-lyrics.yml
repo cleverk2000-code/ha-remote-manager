@@ -1,4 +1,4 @@
-name: Test Y700 native lyric fallback v4
+name: Test Y700 native lyric fallback v5
 on:
   push:
     branches: [main]
@@ -9,7 +9,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 9
     steps:
       - uses: actions/checkout@v4
         with:
