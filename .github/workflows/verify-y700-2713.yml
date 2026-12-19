@@ -1,13 +1,12 @@
-name: Use running Slideshow service's normal screen-on launch route
+name: Verify installed Y700 2.7.13 on actual playback
 on:
   push:
-    branches: [main]
-    paths: ['.github/workflows/test-y700-native-lyrics.yml']
-  workflow_dispatch:
+    branches: [verify-y700-2713-slideshow-20261219]
+    paths: ['.github/workflows/verify-y700-2713.yml']
 permissions:
   contents: read
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -15,8 +14,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python -m pip install websocket-client
-      - name: Request test playback and observe overlay window order
+      - name: Check playback and overlay without reinstalling
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/test-y700-native-lyrics.py
+        run: python .github/scripts/verify-y700-2713.py
