@@ -269,8 +269,6 @@ def main():
                         enc=screenshot(recipient,label,prepare)
                         data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
                         im=Image.open(io.BytesIO(data)).convert("RGB")
-                        if max(v[1] for v in im.resize((32,20)).getextrema())>15:
-                            subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-"+label+".age"],input=data,check=True,capture_output=True)
                         return im
                     expected="가짜 아이돌"
                     def actual_power_state():
@@ -298,7 +296,7 @@ def main():
                         return max(v[1] for v in im.resize((32,20)).getextrema())>15
                     token="/data/local/tmp/dot-melon-wake-"+uuid.uuid4().hex
                     pulse="input keyevent KEYCODE_SHIFT_LEFT"
-                    keep="touch "+token+"; input keyevent KEYCODE_WAKEUP; for i in $(seq 1 60); do test -f "+token+" || exit 0; "+pulse+"; sleep 0.65; done; rm -f "+token
+                    keep="touch "+token+"; input keyevent KEYCODE_WAKEUP; for i in $(seq 1 150); do test -f "+token+" || exit 0; "+pulse+"; sleep 0.65; done; rm -f "+token
                     guard3=adb("dumpsys window policy | grep -i -E 'isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen' | head -10")
                     assert not re.search(r"(?:isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen)[=:]\s*true",guard3,re.I),"Device locked; no UI interaction"
                     hkeep=capture("adbshell "+shlex.quote(keep)+" >/dev/null 2>&1 </dev/null & printf '\\nKEY_ACTIVITY_STARTED\\n'")
@@ -354,9 +352,57 @@ def main():
                             l=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
                             q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
                             return l,q
-                        for action in ("android.media.browse.MediaBrowserService","androidx.media3.session.MediaLibraryService","androidx.media3.session.MediaSessionService"):
-                            listing=adb("cmd package query-services --components -a "+action+" -p "+mel)
-                            print("MEDIA_SERVICE_ACTION",action,sorted(set(re.findall(r"com\.iloen\.melon/[A-Za-z0-9_.$]+",listing))),flush=True)
+                        def inspect_lyric_gear():
+                            assert screen_state()[0]=="fotoo"
+                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
+                            if screen_state()[0]!="home" or not overlays("NATIVE_BEFORE_GEAR"):
+                                print("GEAR_HOME_NOT_READY",screen_state(),flush=True)
+                                return
+                            def frame(label):
+                                enc=screenshot(recipient,label)
+                                data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
+                                return Image.open(io.BytesIO(data)).convert("RGB")
+                            before=frame("native-before-gear")
+                            if before.size!=(2560,1600):return
+                            shape=(
+                                ".................","........#........","......#...#......","...###....###....","..#..........#...",
+                                "..#...........#..",".#.....###....#..","..#...#...#...#..","..#...#...#......","..#...#..#....#..",
+                                ".......##.....#..","..#...........#..","...##......#.#...",".....##...#......","......#####......",
+                                ".................",".................")
+                            pos=[(3*(i-8),3*(j-8)) for j,row in enumerate(shape) for i,ch in enumerate(row) if ch=="#"]
+                            neg=[(3*(i-8),3*(j-8)) for j,row in enumerate(shape) for i,ch in enumerate(row) if ch=="." and all((abs(3*(i-8)-x)+abs(3*(j-8)-y))>=6 for x,y in pos)]
+                            pix=before.load()
+                            def stroke(x,y,base):
+                                r,g,b=pix[x,y]
+                                return min(r,g,b)>max(95,base+25) and max(r,g,b)-min(r,g,b)<60
+                            def score(cx,cy):
+                                base=min(pix[cx-24,cy])
+                                return sum(stroke(cx+x,cy+y,base) for x,y in pos)/len(pos) - sum(stroke(cx+x,cy+y,base) for x,y in neg)/len(neg)
+                            points=[(score(x,y),x,y) for x in range(2385,2400,2) for y in range(28,1534,2)]
+                            val,x,y=max(points)
+                            print("NATIVE_GEAR_TEMPLATE",round(val,3),x,y,flush=True)
+                            if val<.53 or not overlays("NATIVE_GEAR_MATCHED") or screen_state()[0]!="home":return
+                            adb(f"input tap {x} {y}; "+pulse+"; sleep 1")
+                            if screen_state()[0] not in ("home","melon"):return
+                            after=frame("native-after-gear")
+                            if after.size!=before.size:return
+                            from PIL import ImageChops, ImageFilter
+                            dif=ImageChops.difference(before,after).convert("L").point(lambda n:255 if n>18 else 0)
+                            bounds=dif.getbbox()
+                            print("NATIVE_GEAR_DIFF",bounds,screen_state(),flush=True)
+                            opts=nodes(mel)
+                            known=re.compile(r"설정|글자|크기|투명|가사|폰트|색상|배경|닫기|저장|적용|위치|이동|확인|취소")
+                            for n in opts:
+                                v=label(n)
+                                if 0<len(v)<=30 and known.search(v):
+                                    print("MELON_SETTING_CONTROL",v,n.get("class"),xy(n),flush=True)
+                            if bounds:
+                                # Upload only the changed material on neutral gray; no static wallpaper.
+                                mask=dif.filter(ImageFilter.MaxFilter(5))
+                                clean=Image.composite(after,Image.new("RGB",after.size,(96,96,96)),mask)
+                                buf=io.BytesIO()
+                                clean.crop(bounds).save(buf,format="PNG")
+                                subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-native-gear-diff.age"],input=buf.getvalue(),check=True,capture_output=True)
                         ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
                         log,media=observation(ts)
                         is_test=any(track in media for track in ("퇴사할게","밤편지","가짜 아이돌"))
@@ -390,7 +436,11 @@ def main():
                                 print("WARM_NO_LRC_SWITCH","퇴사할게" in m,"playing","session=true playback=3" in l,
                                     "cold","COLD_START" in l,"confirmation","playback_prompt_confirmed" in l,
                                     "no_lrc","lookup no matching synced lyrics" in l,flush=True)
-                                if overlays("WARM_FOTOO_FINAL") and "퇴사할게" in m:save_cropped_fotoo("warm-fotoo-no-lrc")
+                                if overlays("WARM_FOTOO_FINAL") and "퇴사할게" in m:
+                                    try:
+                                        inspect_lyric_gear()
+                                    finally:
+                                        adb(base+"frame_open; "+pulse+"; sleep 1")
                                 if "퇴사할게" in m and "session=true playback=3" in l:
                                     adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 2")
                                     pt=adb("date '+%m-%d %H:%M:%S.000'").strip()
