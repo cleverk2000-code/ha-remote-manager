@@ -358,8 +358,9 @@ def main():
                         init,current=observation(initial_ts)
                         valid=any(x in current for x in ("퇴사할게","가짜 아이돌","밤편지"))
                         no_session="session=false" in init
-                        print("COLD_VISUAL_INITIAL",valid,no_session,flush=True)
-                        assert valid or no_session,"Do not interrupt a different playback session"
+                        idle=bool(re.search(r"session=true playback=(?:0|1|2)(?!\d)",init))
+                        print("COLD_VISUAL_INITIAL",valid,no_session,idle,flush=True)
+                        assert valid or no_session or idle,"Do not interrupt a different active playback session"
                         adb(base+"frame_open; "+pulse+"; sleep 1")
                         assert screen_state()[0]=="fotoo"
                         if not no_session:adb("am force-stop "+mel+"; "+pulse+"; sleep 1")

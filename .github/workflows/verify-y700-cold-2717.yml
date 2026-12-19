@@ -2,7 +2,7 @@ name: Install and verify signed Y700 2.7.17 cold playback
 on:
   push:
     branches: [verify-y700-cold-2717-20261219]
-    paths: ['.github/workflows/verify-y700-cold-2717.yml']
+    paths: ['.github/workflows/verify-y700-cold-2717.yml', '.github/scripts/verify-y700-cold-2717.py']
 permissions:
   contents: read
 jobs:
