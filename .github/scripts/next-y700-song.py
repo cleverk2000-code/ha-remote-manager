@@ -94,27 +94,7 @@ def main():
         send("stty -echo; printf '\\nY7%s\\n' ECHO_OFF")
         wait("Y7ECHO_OFF")
         print("TERMINAL_READY",flush=True)
-        view=capture("awk '/^y700adb:/{f=1;print;next} f&&/^[^[:space:]#]/{exit} f&&/^[[:space:]]+(adb_host|adb_port):/{print}' /config/configuration.yaml")
-        m=re.search(r"^y700adb:\s*!include\s+([A-Za-z0-9_./-]+)",view,re.M)
-        if m:
-            inc=m.group(1)
-            assert not inc.startswith("/") and ".." not in inc.split("/"),"Unsafe configuration include"
-            view=capture("awk '/^[[:space:]]*(adb_host|adb_port):/{print}' /config/"+shlex.quote(inc))
-        elif not re.search(r"^y700adb:",view,re.M):
-            raise RuntimeError("ADB integration YAML location not found")
-        def val(key,default):
-            m=re.search(r"^\s*"+key+r":\s*(.+?)\s*$",view,re.M)
-            if not m:return default
-            v=m.group(1).strip().split(" #",1)[0].strip("'\"")
-            if v.startswith("!secret "):
-                sk=v.split(None,1)[1]
-                assert re.fullmatch(r"[A-Za-z0-9_]+",sk)
-                x=capture("awk '$1==\""+sk+":\" {sub(/^[^:]+:[[:space:]]*/,\"\"); print; exit}' /config/secrets.yaml")
-                v=x.strip().strip("'\"")
-            return v
-        host=val("adb_host","127.0.0.1"); port=val("adb_port","5037")
-        assert re.fullmatch(r"[A-Za-z0-9_.-]+",host) and port.isdigit() and 1<=int(port)<=65535,"Unexpected ADB server configuration"
-        print("ADB_CONFIG_PARSED","custom_host",host!="127.0.0.1","custom_port",port!="5037",flush=True)
+        host="127.0.0.1"; port="5037"
         atlas=supervisor("/addons/e22a62a5_adb_server/info")
         assert atlas.get("state")=="started","Atlas ADB addon not running"
         atlas_ip=atlas.get("ip_address") or atlas.get("hostname")
@@ -173,6 +153,9 @@ def main():
         adb("sleep 6")
         t1,active=title()
         logs=adb("logcat -d -T "+shlex.quote(mark)+" -s Y700Melon:I '*:S' | tail -35")
+        w=adb("dumpsys SurfaceFlinger --list | grep -Ei 'Slideshow Lyrics|FloatingLyric|FloatLyric'")
+        lx=adb("logcat -d -T "+shlex.quote(mark)+" -s Y700Lyrics:I Y700LyricHybrid:I '*:S' | tail -35")
+        print("LYRIC_SURFACES","lrc","Slideshow Lyrics" in w,"native",bool(re.search(r"FloatingLyric|FloatLyric",w,re.I)),"fresh_synced",bool(re.search(r"lookup matched lines=\d+",lx)),"fallback","native fallback active" in lx,flush=True)
         print("IU_GOOD_DAY_MATCH",("좋은 날" in t1 and "아이유" in t1),"SONG_CHANGED",bool(t0 and t1 and t0!=t1),"APP_VERIFIED",bool(re.search(r"(?:PROBE command ok=true|TRACK_VERIFIED)",logs)),"STILL_MELON",active,flush=True)
     finally:
         if term: term.close()
