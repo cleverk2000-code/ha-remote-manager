@@ -1,4 +1,4 @@
-name: Test Y700 native lyric fallback v2
+name: Test Y700 native lyric fallback v3
 on:
   push:
     branches: [main]

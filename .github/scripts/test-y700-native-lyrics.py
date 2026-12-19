@@ -117,14 +117,17 @@ def main():
             return v
         host=val("adb_host","127.0.0.1"); port=val("adb_port","5037")
         assert re.fullmatch(r"[A-Za-z0-9_.-]+",host) and port.isdigit() and 1<=int(port)<=65535,"Unexpected ADB server configuration"
-        print("ADB_CONFIG_PARSED",flush=True)
+        print("ADB_CONFIG_PARSED","custom_host",host!="127.0.0.1","custom_port",port!="5037",flush=True)
+        avail=capture("for c in adb bash python3 timeout; do if command -v $c >/dev/null 2>&1; then printf \"%s available\\n\" $c; fi; done")
+        print("TOOLS",[(x,x+" available" in avail) for x in ("adb","bash","python3","timeout")],flush=True)
         # Use ADB smart socket, and never publish host, serial, raw output or media metadata.
-        helper='exec 8<>/dev/tcp/"$1"/"$2" || exit 12; req(){ printf "%04x%s" "${#1}" "$1" >&8; IFS= read -r -N 4 ack <&8; [[ "$ack" = OKAY ]] || exit 13; }; req "host:transport:$3"; req "shell:$4"; cat <&8'
+        helper='exec 8<>/dev/tcp/"$1"/"$2" || exit 12; req(){ printf "%04x%s" "${#1}" "$1" >&8; IFS= read -r -N 4 ack <&8; [[ "$ack" = OKAY ]] || { echo "ADB_HANDSHAKE_FAILED"; exit 13; }; }; req "host:transport:$3"; req "shell:$4"; cat <&8'
         shellfn="adbshell(){ LC_ALL=C timeout 35 bash -c "+shlex.quote(helper)+" _ "+shlex.quote(host)+" "+shlex.quote(port)+" "+shlex.quote(transport)+' "$1"; }'
         send(shellfn+"; printf '\\nY7%s\\n' ADB_READY");wait("Y7ADB_READY")
         def adb(cmd,timeout=45):
             return capture("adbshell "+shlex.quote(cmd),timeout)
-        ident=adb("getprop ro.serialno; getprop ro.product.model")
+        ident=adb("getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model")
+        print("IDENT_RECV","length",len(ident),"lines",len(ident.splitlines()),"serial_match",hardware.casefold() in ident.casefold(),"model_match",model.casefold() in ident.casefold(),"known_error",next((k for k in ("Connection refused","No route to host","not found","No such file","Permission denied","timed out","command not found","Name or service not known","syntax error","ADB_HANDSHAKE_FAILED") if k.lower() in ident.lower()),"none"),flush=True)
         assert hardware.casefold() in [v.strip().casefold() for v in ident.splitlines()] and model.casefold() in [v.strip().casefold() for v in ident.splitlines()],"Tablet identity did not match HA service"
         print("ADB_TARGET_VERIFIED",flush=True)
         def mode():
