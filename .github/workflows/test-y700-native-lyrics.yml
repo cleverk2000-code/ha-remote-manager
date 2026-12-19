@@ -1,4 +1,4 @@
-name: Inspect both lyric windows after restoring Fotoo foreground
+name: Inspect lyric windows using existing Slideshow autoplay entry
 on:
   push:
     branches: [main]

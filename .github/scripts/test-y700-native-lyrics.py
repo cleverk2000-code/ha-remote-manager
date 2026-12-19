@@ -143,8 +143,10 @@ def main():
 
 
         # Playback was verified in the preceding probe. Return to Fotoo; no permission changes.
-        root=adb("monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1 2>&1; sleep 4; echo Y7DONE")
-        print("FOTOO_LAUNCH","Events injected: 1" in root,flush=True)
+        root=adb("am start -n com.bo.fotoo/com.bo.fotoo.ui.splash.FTSplashActivity -f 0x10200000 --ez EXTRA_ALARM_START true --ei EXTRA_SRC 5; sleep 4; echo Y7DONE")
+        print("SLIDESHOW_AUTOPLAY_LAUNCH","Starting: Intent" in root,"ERROR",bool(re.search(r"Error type|Exception",root)),flush=True)
+        focus=adb("dumpsys activity activities | grep -m 2 -E 'topResumedActivity|mResumedActivity'; echo Y7DONE")
+        print("FOTOO_FOREGROUND","com.bo.fotoo" in focus,"FOTOO_SLIDESHOW_ACTIVITY",bool(re.search(r"slideshow|slide.?show|playback|viewer|photo.?view",focus,re.I)),flush=True)
         logs=adb("logcat -d -t 1800 | grep -E 'Y700Lyrics|TRACK_VERIFIED' | tail -70; echo Y7DONE")
         for pattern,label in [(r"TRACK_VERIFIED","TRACK_VERIFIED"),(r"lookup matched lines=\d+","LRC_MATCHED"),(r"overlay visible: lyric slots=\d+ populated=\d+","LRC_VISIBLE"),(r"enabled=true show=true mode=external","EXTERNAL_ENABLED")]:
             print(label,bool(re.search(pattern,logs)),flush=True)
