@@ -229,7 +229,7 @@ def main():
                 assert digest in re.findall(r"\b[0-9a-f]{64}\b",sha),"Verified age release unavailable"
                 stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin)
                 assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
-                def screenshot(recipient, label, prepare="", allow_fotoo=False):
+                def screenshot(recipient, label, prepare=""):
                     assert screen_state()[0]!="system","Do not capture a system dialog"
                     if prepare: adb(prepare)
                     stage("umask 077; "+raw_prefix+shlex.quote("screencap -p")+" > "+png)
@@ -241,7 +241,7 @@ def main():
                     assert "89504e470d0a1a0a" in re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))
                     focused=screen_state()[0]
                     print("CAPTURED_FOREGROUND",focused,flush=True)
-                    assert focused!="system" and (focused!="fotoo" or allow_fotoo)
+                    assert focused not in ("system","fotoo")
                     stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
                     size=int(re.findall(r"(?m)^\s*(\d{2,8})\s*$",capture("wc -c < "+exportfile))[0])
                     h=re.findall(r"\b[0-9a-f]{64}\b",capture("sha256sum "+exportfile))[0]
@@ -322,71 +322,18 @@ def main():
                             normal="input keyevent KEYCODE_WAKEUP; sleep 0.5; input swipe 1280 1450 1280 620 330; sleep 0.7; "+start+" >/dev/null 2>&1; "+pulse+"; sleep 0.5"
                             im=observe("after-open-lock-gesture",normal)
                             print("AFTER_NORMAL_LOCK_GESTURE",screen_state(),visible(im),flush=True)
-                        def ui_playing(frame):
-                            return frame.size==(2560,1600) and hashlib.sha256(frame.crop((42,1208,308,1258)).tobytes()).hexdigest()=="818a60617e1dd1f77d38c1508a59e19272296d96c7dd37f7e2dda31023e1b2e5" and hashlib.sha256(frame.crop((2254,1228,2310,1300)).tobytes()).hexdigest()=="29a5375584b805f33a5569a170ed2ec27ca7466270c946073546b08b473f873c"
-                        def media_active():
-                            ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                            adb(base+"frame_status; sleep 1")
-                            q=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I '*:S' | tail -12")
-                            m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
-                            ses="session=true playback=3" in q
-                            match=expected in m
-                            print("MEDIA_OBSERVATION",ses,match,flush=True)
-                            return ses and match
-                        def overlays(label):
-                            q=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible=|mViewVisibility=|mAppOpVisibility=|Frames:|parentFrame='")
-                            w=[z for z in re.split(r"(?=^\s*Window #\d+ Window\{)",q,flags=re.M) if "com.iloen.melon" in z and z.strip().startswith("Window #")]
-                            o=[z for z in w if re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",z)]
-                            vis=[z for z in o if "mHasSurface=true" in z and "mAppOpVisibility=false" not in z and not re.search(r"mViewVisibility=0x(?:4|8)\b",z)]
-                            print(label,"MELON_WINDOW",len(o),"VISIBLE_SURFACE",len(vis),"FOTOO",screen_state()[0]=="fotoo",flush=True)
-                            return bool(vis)
-                        def save_cropped_fotoo(label):
-                            if screen_state()[0]!="fotoo":return
-                            enc=screenshot(recipient,label,allow_fotoo=True)
-                            data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
-                            f=Image.open(io.BytesIO(data)).convert("RGB")
-                            if f.size!=(2560,1600):return
-                            buf=io.BytesIO()
-                            f.crop((20,815,2540,1075)).save(buf,format="PNG")
-                            subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-"+label+".age"],input=buf.getvalue(),check=True,capture_output=True)
-                        def observation(ts):
-                            adb(base+"frame_status; sleep 1")
-                            l=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
-                            q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
-                            return l,q
-                        initial_ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        init,current=observation(initial_ts)
-                        valid=any(x in current for x in ("퇴사할게","가짜 아이돌","밤편지"))
-                        no_session="session=false" in init
-                        print("COLD_VISUAL_INITIAL",valid,no_session,flush=True)
-                        assert valid or no_session,"Do not interrupt a different playback session"
-                        adb(base+"frame_open; "+pulse+"; sleep 1")
-                        assert screen_state()[0]=="fotoo"
-                        if not no_session:adb("am force-stop "+mel+"; "+pulse+"; sleep 1")
-                        ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        before,q=observation(ts)
-                        absent="session=false" in before and "package=com.iloen.melon" not in q
-                        assert absent
-                        start_ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        adb(base+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; "+pulse+"; sleep 8")
-                        log,media=observation(start_ts)
-                        print("COLD_VOICE_TEST","퇴사할게" in media,"playing","session=true playback=3" in log,
-                            "cold_verified","COLD_START playback_verified" in log,"cold_unverified","COLD_START not_verified" in log,
-                            "foreground",screen_state(),flush=True)
-                        if screen_state()[0]=="melon":
-                            snap=observe("cold-confirmation")
-                            matches=snap.size==(2560,1600) and hashlib.sha256(snap.crop((1075,745,1485,797)).tobytes()).hexdigest()=="205a4dc87fb85b24401562258e91d281a20ff145ebc13b0cef42e0c6bf6c246d" and hashlib.sha256(snap.crop((1400,890,1495,942)).tobytes()).hexdigest()=="691b615d1d2c1ba4f4859163bdda2a3a009f64683020f29dd403c96b475dcd9e"
-                            print("EXACT_PLAY_CONFIRMATION",matches,flush=True)
-                            if matches:
-                                adb("input tap 1448 916; "+pulse+"; sleep 5")
-                                log,media=observation(start_ts)
-                                print("CONFIRMED_COLD_PLAYBACK","퇴사할게" in media,"playing","session=true playback=3" in log,flush=True)
-                                adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
-                                overlays("CONFIRMED_HOME")
-                                adb(base+"frame_open; "+pulse+"; sleep 2")
-                                win=overlays("CONFIRMED_FOTOO")
-                                if win and "퇴사할게" in media:save_cropped_fotoo("confirmed-cold-fotoo")
-                        adb(base+"frame_open; "+pulse+"; sleep 1")
+                        adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 2")
+                        current=screen_state()[0]
+                        print("GEAR_HOME",current,flush=True)
+                        if current=="home":
+                            home=observe("native-settings-before")
+                            gear=home.size==(2560,1600) and hashlib.sha256(home.crop((2365,849,2419,894)).tobytes()).hexdigest()=="66b7601f01871f6bcfb6d73dff587a6433f6075ff15bb9e9c3a56041f90c55e3"
+                            print("VERIFIED_NATIVE_GEAR",gear,flush=True)
+                            if gear and screen_state()[0]=="home":
+                                adb("input tap 2392 873; "+pulse+"; sleep 2")
+                                pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"melon's-floating-settings"))
+                                adb("input keyevent KEYCODE_BACK; "+pulse+"; sleep 1")
+                        adb(base+"frame_open; "+pulse+"; sleep 2")
                     finally:
                         adb("rm -f "+token)
             finally:
