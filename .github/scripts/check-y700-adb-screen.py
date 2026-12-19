@@ -268,7 +268,10 @@ def main():
                     def observe(label,prepare=""):
                         enc=screenshot(recipient,label,prepare)
                         data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
-                        return Image.open(io.BytesIO(data)).convert("RGB")
+                        im=Image.open(io.BytesIO(data)).convert("RGB")
+                        if max(v[1] for v in im.resize((32,20)).getextrema())>15:
+                            subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-"+label+".age"],input=data,check=True,capture_output=True)
+                        return im
                     expected="가짜 아이돌"
                     def actual_power_state():
                         a=adb("dumpsys power | grep -E 'mWakefulness=|Display Power: state=' | head -8")
