@@ -293,34 +293,47 @@ def main():
                         return im.size==(2560,1600) and hashlib.sha256(im.crop((43,365,306,422)).tobytes()).hexdigest()=="5ff63b5d95e4ef15b09456e8e5d98cf2c2e72cb9e814466575d0d54be36d5bdc" and hashlib.sha256(im.crop((50,574,854,674)).tobytes()).hexdigest()=="a500f6f45d04ef0404e9ac5bf2d232e2b49c1ed2882994d2e3f6c14c610ca901"
                     def visible(im):
                         return max(v[1] for v in im.resize((32,20)).getextrema())>15
-                    quick="input keyevent KEYCODE_WAKEUP; sleep 0.25; "+start+" >/dev/null 2>&1; sleep 0.4"
-                    im=observe("wake-and-open",quick)
-                    print("WAKE_FRAME_VISIBLE",visible(im),screen_state(),flush=True)
-                    if not visible(im):
-                        mode,display=actual_power_state()
-                        print("DISPLAY_WHEN_BLACK",mode,display,flush=True)
-                        if mode in ("Asleep","Dozing","Dreaming") or display in ("OFF","DOZE"):
-                            im=observe("power-and-open",quick.replace("KEYCODE_WAKEUP","KEYCODE_POWER",1))
-                            print("POWER_FRAME_VISIBLE",visible(im),screen_state(),flush=True)
-                    known=screen_ok(im)
-                    print("VISIBLE_EXACT_PLAY_CONTROL",known,flush=True)
-                    state_before=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -100")
-                    def song_ready():
-                        return expected in state_before and "com.iloen.melon" in state_before
-                    if known:
-                        adb("input tap 445 626; sleep 5")
-                    elif screen_state()[0]=="melon" and visible(im) and song_ready():
-                        adb("input keyevent KEYCODE_MEDIA_PLAY; sleep 5")
-                        print("MELON_MEDIA_BUTTON_USED",True,flush=True)
-                    def actual_track():
-                        m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState|state=3' | head -100")
-                        return expected in m and bool(re.search(r"PlaybackState\s*\{\s*state=3\b",m))
-                    active=actual_track()
-                    print("MELON_APP_PLAYBACK_VERIFIED",active,flush=True)
-                    if active:
-                        adb("input keyevent KEYCODE_HOME; sleep 2")
-                        print("HOME_PLAYBACK",actual_track(),screen_state()[0],flush=True)
-                    pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after"))
+                    token="/data/local/tmp/dot-melon-wake-"+uuid.uuid4().hex
+                    pulse="input keyevent KEYCODE_SHIFT_LEFT"
+                    keep="touch "+token+"; (trap '' HUP; for i in $(seq 1 38); do test -f "+token+" || exit 0; "+pulse+"; sleep 1; done; rm -f "+token+") </dev/null >/dev/null 2>&1 &"
+                    guard3=adb("dumpsys window policy | grep -i -E 'isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen' | head -10")
+                    assert not re.search(r"(?:isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen)[=:]\s*true",guard3,re.I),"Device locked; no UI interaction"
+                    adb("input keyevent KEYCODE_WAKEUP; "+pulse+"; "+keep)
+                    try:
+                        quick="input keyevent KEYCODE_WAKEUP; "+pulse+"; "+start+" >/dev/null 2>&1; "+pulse+"; sleep 0.5"
+                        im=observe("wake-and-open",quick)
+                        print("WAKE_FRAME_VISIBLE",visible(im),screen_state(),flush=True)
+                        if not visible(im):
+                            mode,display=actual_power_state()
+                            print("DISPLAY_WHEN_BLACK",mode,display,flush=True)
+                            if mode in ("Asleep","Dozing","Dreaming") or display in ("OFF","DOZE"):
+                                im=observe("power-and-open",quick.replace("KEYCODE_WAKEUP","KEYCODE_POWER",1))
+                                print("POWER_FRAME_VISIBLE",visible(im),screen_state(),flush=True)
+                        known=screen_ok(im)
+                        print("VISIBLE_EXACT_PLAY_CONTROL",known,flush=True)
+                        state_before=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -100")
+                        def song_ready():
+                            return expected in state_before and "com.iloen.melon" in state_before
+                        if known:
+                            adb("input tap 445 626; "+pulse+"; sleep 4")
+                        elif screen_state()[0]=="melon" and visible(im) and song_ready():
+                            adb("input keyevent KEYCODE_MEDIA_PLAY; "+pulse+"; sleep 4")
+                            print("MELON_MEDIA_BUTTON_USED",True,flush=True)
+                        def actual_track():
+                            m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState|state=3' | head -100")
+                            return expected in m and bool(re.search(r"PlaybackState\s*\{\s*state=3\b",m))
+                        active=actual_track()
+                        print("MELON_APP_PLAYBACK_VERIFIED",active,flush=True)
+                        if active:
+                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
+                            print("HOME_PLAYBACK",actual_track(),screen_state()[0],flush=True)
+                            q=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible='")
+                            w=[z for z in re.split(r"(?=^\s*Window #\d+ Window\{)",q,flags=re.M) if "com.iloen.melon" in z and z.strip().startswith("Window #")]
+                            o=[z for z in w if re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",z)]
+                            print("HOME_NATIVE_WINDOW",len(o),sum("mHasSurface=true" in z for z in o),flush=True)
+                        pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after"))
+                    finally:
+                        adb("rm -f "+token)
             finally:
                 capture("rm -f "+png+" "+package+" "+agebin+" "+exportfile)
 
