@@ -409,8 +409,7 @@ def main():
                                 before.resize((1024,640)).save(thumb,format="PNG")
                                 subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-home-locator.age"],input=thumb.getvalue(),check=True,capture_output=True)
                                 return
-                            if not overlays("NATIVE_GEAR_MATCHED") or screen_state()[0] not in ("home","fotoo"):return
-                            adb(f"input tap {x} {y}; "+pulse+"; sleep 1")
+                            adb(f"input tap {x} {y}; "+pulse+"; sleep 0.8")
                             if screen_state()[0] not in ("home","melon"):return
                             after=frame("native-after-gear")
                             if after.size!=before.size:return
@@ -506,6 +505,15 @@ def main():
                                     adb("input swipe 1280 952 1280 430 450; "+pulse+"; sleep 0.8")
                                     continue
                                 if not matches:
+                                    if not ns and attempt<5 and screen_state()[0]=="melon":
+                                        enc=screenshot(recipient,"check-settings-heading")
+                                        data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
+                                        scene=Image.open(io.BytesIO(data)).convert("RGB").resize((1280,800))
+                                        heading=hashlib.sha256(scene.crop((608,65,673,100)).tobytes()).hexdigest()
+                                        if heading=="acc872d13b2ff9eedb58e329a6eec760bb89ebba1d76be819a1326ad2e1888ff":
+                                            print("NATIVE_SETTINGS_VISUAL_SCROLL",attempt+1,flush=True)
+                                            adb("input swipe 1280 952 1280 430 450; "+pulse+"; sleep 0.8")
+                                            continue
                                     if attempt==0 and any(label(n)=="홈" and xy(n) and xy(n)[1]>1300 for n in ns):
                                         print("NATIVE_SETTINGS_OPEN_SHORTCUTS",True,flush=True)
                                         adb("input tap 1792 1400; "+pulse+"; sleep 1.5")
