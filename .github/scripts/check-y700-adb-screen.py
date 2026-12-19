@@ -354,8 +354,9 @@ def main():
                             q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
                             return l,q
                         def inspect_lyric_gear():
-                            assert screen_state()[0]=="fotoo"
-                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
+                            if screen_state()[0]!="home":
+                                assert screen_state()[0] in ("melon","fotoo")
+                                adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
                             if screen_state()[0]!="home" or not overlays("NATIVE_BEFORE_GEAR"):
                                 print("GEAR_HOME_NOT_READY",screen_state(),flush=True)
                                 return
@@ -488,6 +489,7 @@ def main():
                                         adb(base+"frame_open; "+pulse+"; sleep 1")
                                         overlays("FOTOO_AFTER_LAYOUT")
                                     return
+                        direct_requested=False
                         if (is_test or idle) and screen_state()[0]=="melon":
                             exact=im.size==(2560,1600) and hashlib.sha256(im.crop((47,359,619,439)).tobytes()).hexdigest()=="1fd775461ede56532d1e526ee37eeb45160d6bfc71b49a66f4eec2583bf5ddd9" and hashlib.sha256(im.crop((350,589,526,660)).tobytes()).hexdigest()=="391aa2965caeb9192191793d14100c476a748cfbebf8c6fa458d78e8bfe95b54"
                             print("NATIVE_EXACT_DETAIL_PLAY",exact,flush=True)
@@ -495,7 +497,9 @@ def main():
                             print("NATIVE_CENTERED_DETAIL_PLAY",offset_exact,flush=True)
                             if exact or offset_exact:
                                 xx=835 if offset_exact else 445
-                                adb(f"input tap {xx} 625; "+pulse+"; sleep 3")
+                                button_x=890 if offset_exact else xx
+                                adb(f"input tap {button_x} 625; "+pulse+"; sleep 4")
+                                direct_requested=True
                             else:
                                 ns=nodes(mel)
                                 valid=any("퇴사할게여" in label(n) for n in ns)
@@ -503,32 +507,40 @@ def main():
                                 print("MELON_DETAIL_LABELED",valid,sorted(playable),flush=True)
                                 if valid and len(playable)==1:
                                     xx,yy=playable.pop()
-                                    adb(f"input tap {xx} {yy}; "+pulse+"; sleep 3")
+                                    adb(f"input tap {xx} {yy}; "+pulse+"; sleep 4")
+                                    direct_requested=True
                                 else:
                                     buf=io.BytesIO()
                                     im.crop((0,328,920,760)).save(buf,format="PNG")
                                     subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-native-detail-controls.age"],input=buf.getvalue(),check=True,capture_output=True)
-                        current=adb("dumpsys media_session | grep -E 'description=|state=PlaybackState' | head -100")
-                        playing=bool(re.search(r"state=PlaybackState\s*\{state=3",current))
-                        target="퇴사할게여" in current
-                        print("NATIVE_DIRECT_TEST_PLAYING",playing,target,flush=True)
+                        def playing_probe():
+                            adb(base+"frame_status; sleep 0.5")
+                            z=adb("logcat -d -t 120 -s Y700LyricProbe:I '*:S' | tail -8")
+                            q=adb("dumpsys media_session | grep -E 'description=|state=PlaybackState' | head -100")
+                            found=re.findall(r"session=true playback=(\d+)",z)
+                            print("NATIVE_PROBE_STATE",found[-1:] if found else [],[x.strip().split(",")[0][:100] for x in q.splitlines() if "PlaybackState" in x][:5],flush=True)
+                            return ("퇴사할게여" in q),found[-1] if found else None
+                        target,playing=playing_probe()
+                        print("NATIVE_DIRECT_TEST_PLAYING",playing=="3",target,direct_requested,flush=True)
                         try:
-                            if (is_test or idle) and playing and target:
-                                adb(base+"frame_open; "+pulse+"; sleep 1")
-                                if overlays("WARM_FOTOO_FINAL") and screen_state()[0]=="fotoo":
+                            if (is_test or idle) and target and (direct_requested or playing=="3"):
+                                adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 2")
+                                if overlays("LAYOUT_NATIVE_HOME") and screen_state()[0]=="home":
                                     inspect_lyric_gear()
-                                else:
-                                    print("NATIVE_OVERLAY_NOT_READY",screen_state(),flush=True)
+                                elif playing!="3" and direct_requested and screen_state()[0]=="home":
+                                    adb("input keyevent KEYCODE_MEDIA_PLAY; "+pulse+"; sleep 2")
+                                    if overlays("LAYOUT_RESUMED_NATIVE_HOME") and screen_state()[0]=="home":
+                                        inspect_lyric_gear()
                         except Exception as e:
                             print("LYRIC_ADJUST_UNVERIFIED",type(e).__name__,str(e)[:90],flush=True)
                         finally:
                             adb(base+"frame_open; "+pulse+"; sleep 1")
                             overlays("FOTOO_AFTER_LAYOUT")
-                            q=adb("dumpsys media_session | grep -E 'description=|state=PlaybackState' | head -100")
-                            if (is_test or idle) and "퇴사할게여" in q and re.search(r"state=PlaybackState\s*\{state=3",q):
+                            belongs,state=playing_probe()
+                            if (is_test or idle) and belongs and state=="3":
                                 adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 1")
-                                q=adb("dumpsys media_session | grep -E 'description=|state=PlaybackState' | head -100")
-                                print("LAYOUT_TEST_LEFT_PAUSED", "퇴사할게여" in q and bool(re.search(r"state=PlaybackState\s*\{state=2",q)),flush=True)
+                                belongs,state=playing_probe()
+                                print("LAYOUT_TEST_LEFT_PAUSED",belongs and state=="2",flush=True)
                     finally:
                         adb("rm -f "+token)
             finally:
