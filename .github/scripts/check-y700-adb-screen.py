@@ -359,14 +359,13 @@ def main():
                             q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
                             return l,q
                         def inspect_lyric_gear():
-                            if screen_state()[0]!="home":
-                                assert screen_state()[0] in ("melon","fotoo")
-                                adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
-                            if screen_state()[0]!="home" or not overlays("NATIVE_BEFORE_GEAR"):
+                            if screen_state()[0] not in ("home","fotoo"):
+                                return
+                            if not overlays("NATIVE_BEFORE_GEAR"):
                                 print("GEAR_HOME_NOT_READY",screen_state(),flush=True)
                                 return
                             def frame(label):
-                                enc=screenshot(recipient,label)
+                                enc=screenshot(recipient,label,allow_fotoo=screen_state()[0]=="fotoo")
                                 data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
                                 return Image.open(io.BytesIO(data)).convert("RGB")
                             before=frame("native-before-gear")
@@ -410,7 +409,7 @@ def main():
                                 before.resize((1024,640)).save(thumb,format="PNG")
                                 subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-home-locator.age"],input=thumb.getvalue(),check=True,capture_output=True)
                                 return
-                            if not overlays("NATIVE_GEAR_MATCHED") or screen_state()[0]!="home":return
+                            if not overlays("NATIVE_GEAR_MATCHED") or screen_state()[0] not in ("home","fotoo"):return
                             adb(f"input tap {x} {y}; "+pulse+"; sleep 1")
                             if screen_state()[0] not in ("home","melon"):return
                             after=frame("native-after-gear")
@@ -459,9 +458,15 @@ def main():
                             assert len(buttons)==1 and screen_state()[0]=="melon","Unverified save control"
                             bx,by=xy(buttons[0])
                             adb(f"input tap {bx} {by}; "+pulse+"; sleep 1")
+                            print("NATIVE_SETTINGS_SAVE_TAPPED",actual,flush=True)
+                            if x is None and screen_state()[0]=="melon":
+                                if open_by_menu():
+                                    persisted_nodes,persisted_values=read_opts()
+                                    print("OPACITY_PERSISTED",persisted_values==[actual],persisted_values,flush=True)
+                                    choose(mel,{"취소"})
+                                return
                             if screen_state()[0]=="melon":
                                 adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
-                            print("NATIVE_SETTINGS_SAVE_TAPPED",actual,flush=True)
                             print("RETURN_AFTER_SETTINGS",screen_state(),flush=True)
                             assert screen_state()[0]=="home" and overlays("NATIVE_AFTER_OPACITY_SAVE"),"Overlay not yet visible after saving"
                             def window_geometry():
@@ -482,7 +487,7 @@ def main():
                                     assert choose(mel,{"취소"}),"Could not close settings without changes"
                             return
                         def open_by_menu():
-                            for attempt in range(7):
+                            for attempt in range(10):
                                 if screen_state()[0]!="melon":return False
                                 ns=nodes(mel)
                                 if any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in ns) and any(label(n)=="투명도" for n in ns):
@@ -490,11 +495,16 @@ def main():
                                     return True
                                 print("NATIVE_MENU_LABELS",[(label(n),xy(n)) for n in ns if 0<len(label(n))<=25 and any(w in label(n) for w in ("설정","메뉴","뒤로","마이뮤직","플로팅","홈","바로가기"))][:20],flush=True)
                                 matches=[]
-                                for target in ("플로팅가사설정","설정","앱설정","환경설정","전체메뉴","전체","더보기","바로가기"):
-                                    pts={xy(n) for n in ns if re.sub(r"\s+","",label(n))==target and n.get("enabled")=="true" and xy(n)}
+                                for target in ("플로팅가사설정","플로팅가사","설정","앱설정","환경설정","전체메뉴","전체","더보기","바로가기"):
+                                    pts={xy(n) for n in ns if re.sub(r"\s+","",label(n))==target and n.get("enabled")=="true" and xy(n) and not (target=="설정" and 1150<xy(n)[0]<1410 and xy(n)[1]<300)}
                                     if len(pts)==1:
                                         matches=[target,pts.pop()]
                                         break
+                                settings_page=any(label(n)=="설정" and xy(n) and 1150<xy(n)[0]<1410 and xy(n)[1]<300 for n in ns)
+                                if settings_page and (not matches or matches[0] not in ("플로팅가사설정","플로팅가사")):
+                                    # Scroll the settings body, above the fixed player/ad.
+                                    adb("input swipe 1280 952 1280 430 450; "+pulse+"; sleep 0.8")
+                                    continue
                                 if not matches:
                                     if attempt==0 and any(label(n)=="홈" and xy(n) and xy(n)[1]>1300 for n in ns):
                                         print("NATIVE_SETTINGS_OPEN_SHORTCUTS",True,flush=True)
@@ -586,7 +596,7 @@ def main():
                             found=re.findall(r"session=true playback=(\d+)",z)
                             print("NATIVE_PROBE_STATE",found[-1:] if found else [],[x.strip().split(",")[0][:100] for x in q.splitlines() if "PlaybackState" in x][:5],flush=True)
                             detected=re.search(r"state=PlaybackStates*{state=(?:PLAYING|PAUSED)((d+))",q)
-                            return ("퇴사할게여" in q),found[-1] if found else detected[1] if detected else None
+                            return ("퇴사할게여" in q or "퇴사할게" in q),detected[1] if detected else found[-1] if found else None
                         target,playing=playing_probe()
                         print("NATIVE_DIRECT_TEST_PLAYING",playing=="3",target,direct_requested,flush=True)
                         try:
@@ -604,6 +614,10 @@ def main():
                                         time.sleep(1.5)
                                     if attempt==1 and playing!="3" and direct_requested and screen_state()[0]=="home":
                                         adb("input keyevent KEYCODE_MEDIA_PLAY; "+pulse+"; sleep 2")
+                                else:
+                                    adb(base+"frame_open; "+pulse+"; sleep 3")
+                                    if screen_state()[0]=="fotoo" and overlays("NATIVE_GEAR_ON_FOTOO"):
+                                        inspect_lyric_gear()
                         except Exception as e:
                             print("LYRIC_ADJUST_UNVERIFIED",type(e).__name__,str(e)[:90],flush=True)
                         finally:
