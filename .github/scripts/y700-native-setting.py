@@ -94,27 +94,7 @@ def main():
         send("stty -echo; printf '\\nY7%s\\n' ECHO_OFF")
         wait("Y7ECHO_OFF")
         print("TERMINAL_READY",flush=True)
-        view=capture("awk '/^y700adb:/{f=1;print;next} f&&/^[^[:space:]#]/{exit} f&&/^[[:space:]]+(adb_host|adb_port):/{print}' /config/configuration.yaml")
-        m=re.search(r"^y700adb:\s*!include\s+([A-Za-z0-9_./-]+)",view,re.M)
-        if m:
-            inc=m.group(1)
-            assert not inc.startswith("/") and ".." not in inc.split("/"),"Unsafe configuration include"
-            view=capture("awk '/^[[:space:]]*(adb_host|adb_port):/{print}' /config/"+shlex.quote(inc))
-        elif not re.search(r"^y700adb:",view,re.M):
-            raise RuntimeError("ADB integration YAML location not found")
-        def val(key,default):
-            m=re.search(r"^\s*"+key+r":\s*(.+?)\s*$",view,re.M)
-            if not m:return default
-            v=m.group(1).strip().split(" #",1)[0].strip("'\"")
-            if v.startswith("!secret "):
-                sk=v.split(None,1)[1]
-                assert re.fullmatch(r"[A-Za-z0-9_]+",sk)
-                x=capture("awk '$1==\""+sk+":\" {sub(/^[^:]+:[[:space:]]*/,\"\"); print; exit}' /config/secrets.yaml")
-                v=x.strip().strip("'\"")
-            return v
-        host=val("adb_host","127.0.0.1"); port=val("adb_port","5037")
-        assert re.fullmatch(r"[A-Za-z0-9_.-]+",host) and port.isdigit() and 1<=int(port)<=65535,"Unexpected ADB server configuration"
-        print("ADB_CONFIG_PARSED","custom_host",host!="127.0.0.1","custom_port",port!="5037",flush=True)
+        host="127.0.0.1"; port="5037"
         atlas=supervisor("/addons/e22a62a5_adb_server/info")
         assert atlas.get("state")=="started","Atlas ADB addon not running"
         atlas_ip=atlas.get("ip_address") or atlas.get("hostname")
@@ -134,6 +114,14 @@ def main():
             serial_match=hardware.casefold() in identities
             model_match=model.casefold() in identities
             print("ADB_CANDIDATE",index+1,"serial_match",serial_match,"model_match",model_match,"error",next((k for k in ("Connection refused","No route to host","not found","No such file","Permission denied","timed out","Name or service not known","syntax error","ADB_HANDSHAKE_FAILED") if k.lower() in ident.lower()),"none"),flush=True)
+            if serial_match and not model_match:
+                more=adb("getprop ro.product.model; getprop ro.product.vendor.model; getprop ro.product.device; getprop ro.product.name; getprop ro.product.brand; pm path local.y700.googlevoice; getprop ro.serialno")
+                rows=[x.strip().casefold() for x in more.splitlines()]
+                family=any(re.fullmatch(r"(?:tb-?)?320f[cx].*|.*y700.*|.*legion.*",x) for x in rows)
+                same=hardware.casefold() in rows
+                slideshow=any(x.startswith("package:") and ("local.y700.googlevoice" in x) for x in rows)
+                print("ADB_RECHECK","same_serial",same,"y700_family",family,"slideshow",slideshow,flush=True)
+                model_match=same and family and slideshow
             if serial_match and model_match:
                 found=True;break
         assert found,"No verified tablet ADB server from HA terminal"
@@ -144,37 +132,84 @@ def main():
 
 
 
-        # FrameService already running: invoke its normal screen-on route instead of opening Fotoo directly.
-        pre=adb("dumpsys activity services local.y700.googlevoice | grep 'FrameService' | head -8; echo Y7DONE")
-        print("FRAME_SERVICE_PRESENT","FrameService" in pre,flush=True)
-        if "FrameService" in pre:
-            adb("input keyevent KEYCODE_SLEEP; sleep 1; input keyevent KEYCODE_WAKEUP; sleep 4; echo Y7DONE")
-            print("NORMAL_SCREEN_ON_ROUTE_TRIGGERED",True,flush=True)
-        focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp=|mShowingLockscreen=|isStatusBarKeyguard='; echo Y7DONE")
-        print("FOTOO_FOREGROUND","com.bo.fotoo" in focus,"FOTOO_SLIDESHOW_ACTIVITY",bool(re.search(r"slideshow|slide.?show|playback|viewer|photo.?view",focus,re.I)),flush=True)
-        logs=adb("logcat -d -t 1800 | grep -E 'Y700Lyrics|TRACK_VERIFIED' | tail -70; echo Y7DONE")
-        for pattern,label in [(r"TRACK_VERIFIED","TRACK_VERIFIED"),(r"lookup matched lines=\d+","LRC_MATCHED"),(r"overlay visible: lyric slots=\d+ populated=\d+","LRC_VISIBLE"),(r"enabled=true show=true mode=external","EXTERNAL_ENABLED")]:
-            print(label,bool(re.search(pattern,logs)),flush=True)
-        win=adb("dumpsys window | grep -E 'Window #|Window\\{|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mLayer=|mBaseLayer=|mSurfaceLayer=|ty=|type=|package=|frame=' | head -1600; echo Y7DONE",45)
-        print("WINDOW_DATA_LENGTH",len(win),"WINDOW_OBJECTS",len(re.findall(r"Window\{",win)),"NUMBERED_HEADERS",len(re.findall(r"Window #\d+",win)),"MELON_PRESENT","com.iloen.melon" in win,"LRC_PRESENT","Slideshow Lyrics" in win,"OVERLAY_TYPES",len(re.findall(r"APPLICATION_OVERLAY",win)),flush=True)
-        # WMS versions can print "Window #N Window{...}" or "Window{...}:".
-        blocks=re.split(r"(?=^\s*(?:Window #\d+ )?Window\{)",win,flags=re.M)
-        for order,block in enumerate(blocks[1:],1):
-            if "com.iloen.melon" not in block and "Slideshow Lyrics" not in block:continue
-            typ=re.search(r"ty=([A-Z_0-9]+)",block)
-            visible=not re.search(r"mAppOpVisibility=false|mHasSurface=false|isVisible=false|isOnScreen=false|mViewVisibility=0x[48]",block) and bool(re.search(r"isVisible=true|isOnScreen=true|mHasSurface=true|mViewVisibility=0x0",block))
-            frames=re.findall(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",block)
-            print("WINDOW","LRC" if "Slideshow Lyrics" in block else "MELON",order,"type",typ.group(1) if typ else "unknown","visible",visible,"frame",frames[:2],flush=True)
-        sf=adb("dumpsys SurfaceFlinger --list | grep -E 'com.iloen.melon|Slideshow Lyrics|FloatingLyrics|FloatLyric' | head -40; echo Y7DONE")
-        print("SURFACE_NATIVE_CANDIDATES",sum("com.iloen.melon" in l or "FloatingLyrics" in l or "FloatLyric" in l for l in sf.splitlines()),"SURFACE_EXPLICIT_FLOAT",sum(bool(re.search(r"float|lyric",l,re.I)) and "Slideshow Lyrics" not in l for l in sf.splitlines()),"SURFACE_LRC_CANDIDATES",sum("Slideshow Lyrics" in l for l in sf.splitlines()),flush=True)
-        perm=adb("cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7DONE")
-        m=re.search(r"SYSTEM_ALERT_WINDOW:\s*(allow|ignore|deny|default|foreground)",perm)
-        print("MELON_PERMISSION",m.group(1) if m else "unknown","PERMISSION_UNCHANGED",True,flush=True)
+
+
+        p="local.y700.googlevoice";mel="com.iloen.melon"
+        import xml.etree.ElementTree as ET
+        base="am broadcast -n "+p+"/local.y700.sensevoice.MelonProbeReceiver -a "+p+".MELON_MEDIA_PROBE --es method "
+        def top():
+            q=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='")
+            return mel if mel in q else "com.bo.fotoo" if "com.bo.fotoo" in q else p if p in q else ""
+        def nodes(pkg):
+            q=adb("uiautomator dump --compressed /dev/tty 2>&1")
+            i=q.find("<hierarchy");j=q.rfind("</hierarchy>")
+            if i<0 or j<i:return []
+            tree=ET.fromstring(q[i:j+len("</hierarchy>")])
+            return [n for n in tree.iter("node") if n.get("package")==pkg]
+        def label(n):return (n.get("text") or n.get("content-desc") or "").strip()
+        def xy(n):
+            z=re.findall(r"\d+",n.get("bounds",""))
+            if len(z)!=4:return None
+            a,b,c,d=map(int,z);return ((a+c)//2,(b+d)//2)
+        def choose(pkg,labels,upper=False):
+            if top()!=pkg:return False
+            pts={xy(n) for n in nodes(pkg) if label(n) in labels and n.get("enabled")=="true" and xy(n)}
+            if upper:pts={v for v in pts if v[1]<350}
+            if len(pts)!=1:return False
+            x,y=pts.pop()
+            adb(f"input tap {x} {y}; sleep 2")
+            return True
+        orig=top()
+        try:
+            if top()!=mel:
+                q=adb("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "+mel)
+                m=re.search(r"(?m)^com\.iloen\.melon/[A-Za-z0-9_.$]+$",q)
+                assert m
+                adb("am start -W -n "+shlex.quote(m[0])+"; sleep 2")
+            assert top()==mel
+            def hints():
+                nn=nodes(mel)
+                names=["설정","환경설정","메뉴","전체메뉴","전체 메뉴","더보기","더 보기","고급","고급 설정","플로팅 가사","플로팅 가사 설정"]
+                print("VERIFIED_MENU_LABELS",[z for z in names if any(label(n)==z for n in nn)],"nodes",len(nn),flush=True)
+            hints()
+            setting=choose(mel,{"설정","환경설정"},True)
+            if not setting:
+                opened=choose(mel,{"전체메뉴","전체 메뉴","메뉴","더보기","더 보기"},True)
+                print("MENU_OPENED",opened,flush=True)
+                hints()
+                if opened:setting=choose(mel,{"설정","환경설정"})
+            print("SETTING_OPENED",setting,flush=True)
+            if setting:
+                advanced=False
+                for _ in range(4):
+                    advanced=choose(mel,{"고급","고급 설정"})
+                    if advanced:break
+                    if top()!=mel:break
+                    nn=nodes(mel)
+                    if not any("설정" in label(t) for t in nn):break
+                    xywh=re.findall(r"(\d+)x(\d+)",adb("wm size"))
+                    if not xywh:break
+                    w,h=map(int,xywh[-1]);adb(f"input swipe {w//2} {h*3//4} {w//2} {h//3} 400; sleep 1")
+                print("ADVANCED_OPENED",advanced,flush=True)
+                if advanced:
+                    n=nodes(mel)
+                    floating=[v for v in n if label(v).startswith("플로팅 가사") and "설정" not in label(v)]
+                    checked=[(v.get("checked"),v.get("checkable"),label(v)) for v in floating]
+                    points={xy(v) for v in floating if v.get("checkable")=="true" and v.get("checked")=="false" and v.get("enabled")=="true" and xy(v)}
+                    print("FLOATING_SETTING",[(a,b) for a,b,c in checked],"EXACT_OFF_SWITCH",len(points)==1,flush=True)
+                    if len(points)==1:
+                        x,y=points.pop();adb(f"input tap {x} {y}; sleep 2")
+                        nn=nodes(mel)
+                        print("FLOATING_NOW_ON",any(label(v).startswith("플로팅 가사") and v.get("checked")=="true" for v in nn),flush=True)
+        finally:
+            if orig=="com.bo.fotoo":
+                adb(base+"frame_open; sleep 3")
+                print("FOTOO_RESTORED",top()=="com.bo.fotoo",flush=True)
     finally:
-        if term: term.close()
+        if term:term.close()
         sock.close()
 if __name__=="__main__":
     try: main()
-    except Exception as exc:
-        print("FAILED",type(exc).__name__, "line", __import__("traceback").extract_tb(exc.__traceback__)[-1].lineno,flush=True)
+    except Exception as e:
+        print("FAILED",type(e).__name__,"line",__import__("traceback").extract_tb(e.__traceback__)[-1].lineno,flush=True)
         sys.exit(1)
