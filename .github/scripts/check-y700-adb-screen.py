@@ -141,12 +141,17 @@ def main():
             q=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='")
             return mel if mel in q else "com.bo.fotoo" if "com.bo.fotoo" in q else p if p in q else ""
         def nodes(pkg):
-            q=adb("uiautomator dump --compressed /dev/tty 2>&1")
-            i=q.find("<hierarchy");j=q.rfind("</hierarchy>")
-            if i<0 or j<i:return []
-            try: tree=ET.fromstring(q[i:j+len("</hierarchy>")])
-            except ET.ParseError:return []
-            return [n for n in tree.iter("node") if n.get("package")==pkg]
+            fn="/sdcard/dot_lyric_ui_"+uuid.uuid4().hex+".xml"
+            q=adb("uiautomator dump --compressed "+fn+" >/dev/null 2>&1; cat "+fn+"; rm -f "+fn)
+            q=q[q.find("<hierarchy"):] if "<hierarchy" in q else q
+            matches=re.findall(r"<node\b[^<>]*>",q)
+            ns=[]
+            for tag in matches:
+                try:
+                    n=ET.fromstring(tag if tag.endswith("/>") else tag[:-1]+"/>")
+                    if n.get("package")==pkg:ns.append(n)
+                except ET.ParseError:continue
+            return ns
         def label(n):return (n.get("text") or n.get("content-desc") or "").strip()
         def xy(n):
             z=re.findall(r"\d+",n.get("bounds",""))
@@ -477,14 +482,15 @@ def main():
                                     assert choose(mel,{"취소"}),"Could not close settings without changes"
                             return
                         def open_by_menu():
-                            for attempt in range(5):
+                            for attempt in range(7):
                                 if screen_state()[0]!="melon":return False
                                 ns=nodes(mel)
                                 if any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in ns) and any(label(n)=="투명도" for n in ns):
                                     print("NATIVE_SETTINGS_OPEN",True,flush=True)
                                     return True
+                                print("NATIVE_MENU_LABELS",[(label(n),xy(n)) for n in ns if 0<len(label(n))<=25 and any(w in label(n) for w in ("설정","메뉴","뒤로","마이뮤직","플로팅","홈"))][:20],flush=True)
                                 matches=[]
-                                for target in ("플로팅가사설정","전체메뉴","설정"):
+                                for target in ("플로팅가사설정","전체메뉴","전체","더보기","설정","앱설정","환경설정"):
                                     pts={xy(n) for n in ns if re.sub(r"\s+","",label(n))==target and n.get("enabled")=="true" and xy(n)}
                                     if len(pts)==1:
                                         matches=[target,pts.pop()]
@@ -496,7 +502,20 @@ def main():
                                 print("NATIVE_SETTINGS_MENU_STEP",name,flush=True)
                                 adb(f"input tap {xx} {yy}; "+pulse+"; sleep 1.5")
                             return False
-                        if screen_state()[0]=="melon" and open_by_menu():
+                        has_settings=screen_state()[0]=="melon" and open_by_menu()
+                        if not has_settings and screen_state()[0]=="melon" and im.size==(2560,1600):
+                            detail=hashlib.sha256(im.crop((690,364,916,424)).tobytes()).hexdigest()=="8747d1ebb1cb73f0af8cc42d32468403cc7ec1fdd242ad98f7ab419b654fe935"
+                            if detail:
+                                adb("input keyevent KEYCODE_BACK; "+pulse+"; sleep 1.8")
+                                has_settings=screen_state()[0]=="melon" and open_by_menu()
+                            if not has_settings and screen_state()[0]=="melon":
+                                enc=screenshot(recipient,"melon-native-settings-menu")
+                                dat=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
+                                frame=Image.open(io.BytesIO(dat)).convert("RGB")
+                                buf=io.BytesIO()
+                                frame.resize((1280,800)).save(buf,format="PNG")
+                                subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-native-app-menu.age"],input=buf.getvalue(),check=True,capture_output=True)
+                        if has_settings:
                             try:
                                 apply_lyric_settings()
                             except Exception as e:
