@@ -354,29 +354,32 @@ def main():
                             l=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
                             q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
                             return l,q
-                        current=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
+                        initial_ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                        init,current=observation(initial_ts)
                         valid=any(x in current for x in ("퇴사할게","가짜 아이돌","밤편지"))
-                        print("CURRENT_IS_AUTHORIZED_TEST_TRACK",valid,flush=True)
-                        assert valid,"Do not interrupt a different playback session"
-                        adb(base+"frame_open; sleep 1")
-                        assert screen_state()[0]=="fotoo","Do not restart Melon unless the device can display Fotoo"
+                        no_session="session=false" in init
+                        print("COLD_VISUAL_INITIAL",valid,no_session,flush=True)
+                        assert valid or no_session,"Do not interrupt a different playback session"
+                        adb(base+"frame_open; "+pulse+"; sleep 1")
+                        assert screen_state()[0]=="fotoo"
+                        if not no_session:adb("am force-stop "+mel+"; "+pulse+"; sleep 1")
                         ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        adb("am force-stop "+mel+"; "+pulse+"; sleep 1")
                         before,q=observation(ts)
                         absent="session=false" in before and "package=com.iloen.melon" not in q
-                        print("COLD_MELON_SESSION_ABSENT",absent,flush=True)
                         assert absent
                         start_ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
                         adb(base+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; "+pulse+"; sleep 8")
                         log,media=observation(start_ts)
                         print("COLD_VOICE_TEST","퇴사할게" in media,"playing","session=true playback=3" in log,
                             "cold_verified","COLD_START playback_verified" in log,"cold_unverified","COLD_START not_verified" in log,
-                            "no_lrc","lookup no matching synced lyrics" in log,flush=True)
-                        adb(base+"frame_open; "+pulse+"; sleep 1")
-                        win=overlays("COLD_FOTOO")
-                        if win and "퇴사할게" in media:save_cropped_fotoo("cold-fotoo-no-lrc")
+                            "foreground",screen_state(),flush=True)
                         if screen_state()[0] not in ("fotoo","system"):
-                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after"))
+                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after-cold-native-intent"))
+                        elif screen_state()[0]=="fotoo":
+                            adb(start+"; "+pulse+"; sleep 1")
+                            if screen_state()[0]=="melon":
+                                pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"opened-melon-after-cold-intent"))
+                        adb(base+"frame_open; "+pulse+"; sleep 1")
                     finally:
                         adb("rm -f "+token)
             finally:
