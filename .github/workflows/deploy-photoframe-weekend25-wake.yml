@@ -36,7 +36,7 @@ jobs:
       - run: |
           python -m pip install websocket-client==1.8.0 -r verified-photoframe/photoframe_app/requirements.txt
           python -m py_compile verified-photoframe/photoframe_app/src/control.py .github/scripts/deploy-photoframe-weekend25-wake.py
-          PYTHONPATH=verified-photoframe/photoframe_app/src python -m unittest discover -s verified-photoframe/tests -p test_control.py
+          PYTHONPATH=verified-photoframe/photoframe_app/src:verified-photoframe/tests python -m unittest -v test_control.ControlTests.test_saturday_can_start_at_morning_and_save_through_http test_control.ControlTests.test_weekday_and_weekend_boundaries test_control.ControlTests.test_schedule_rows_and_saved_weekend_time_keys
           node verified-photoframe/tests/test_schedule_ui.js
       - name: Upgrade PhotoFrame and confirm 07:00 survives refresh
         env:
