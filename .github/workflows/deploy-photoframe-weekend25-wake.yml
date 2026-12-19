@@ -1,0 +1,45 @@
+name: Deploy PhotoFrame 0.1.25 Saturday wake-boundary fix and verify saved settings
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/deploy-photoframe-weekend25-wake.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 30d80fe20cde0c174d6eec1be22f5f6f8bc8f5f5
+          path: base-photoframe
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: e766c11987507860b0b93c70422da920ae8bd666
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install websocket-client==1.8.0 -r verified-photoframe/photoframe_app/requirements.txt
+          python -m py_compile verified-photoframe/photoframe_app/src/control.py .github/scripts/deploy-photoframe-weekend25-wake.py
+          PYTHONPATH=verified-photoframe/photoframe_app/src python -m unittest discover -s verified-photoframe/tests -p test_control.py
+          node verified-photoframe/tests/test_schedule_ui.js
+      - name: Upgrade PhotoFrame and confirm 07:00 survives refresh
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python -u .github/scripts/deploy-photoframe-weekend25-wake.py
