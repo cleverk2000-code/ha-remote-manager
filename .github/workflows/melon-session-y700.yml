@@ -1,13 +1,11 @@
-name: Use running Slideshow service's normal screen-on launch route
+name: Identify and recover Y700 Melon audio session
 on:
   push:
-    branches: [main]
-    paths: ['.github/workflows/test-y700-native-lyrics.yml']
-  workflow_dispatch:
+    branches: [y700-melon-cold-session-20261219]
 permissions:
   contents: read
 jobs:
-  test:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -15,8 +13,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python -m pip install websocket-client
-      - name: Request test playback and observe overlay window order
-        env:
+      - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/test-y700-native-lyrics.py
+        run: python .github/scripts/melon-session-y700.py

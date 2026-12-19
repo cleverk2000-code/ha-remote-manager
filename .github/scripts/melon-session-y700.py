@@ -144,37 +144,67 @@ def main():
 
 
 
-        # FrameService already running: invoke its normal screen-on route instead of opening Fotoo directly.
-        pre=adb("dumpsys activity services local.y700.googlevoice | grep 'FrameService' | head -8; echo Y7DONE")
-        print("FRAME_SERVICE_PRESENT","FrameService" in pre,flush=True)
-        if "FrameService" in pre:
-            adb("input keyevent KEYCODE_SLEEP; sleep 1; input keyevent KEYCODE_WAKEUP; sleep 4; echo Y7DONE")
-            print("NORMAL_SCREEN_ON_ROUTE_TRIGGERED",True,flush=True)
-        focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp=|mShowingLockscreen=|isStatusBarKeyguard='; echo Y7DONE")
-        print("FOTOO_FOREGROUND","com.bo.fotoo" in focus,"FOTOO_SLIDESHOW_ACTIVITY",bool(re.search(r"slideshow|slide.?show|playback|viewer|photo.?view",focus,re.I)),flush=True)
-        logs=adb("logcat -d -t 1800 | grep -E 'Y700Lyrics|TRACK_VERIFIED' | tail -70; echo Y7DONE")
-        for pattern,label in [(r"TRACK_VERIFIED","TRACK_VERIFIED"),(r"lookup matched lines=\d+","LRC_MATCHED"),(r"overlay visible: lyric slots=\d+ populated=\d+","LRC_VISIBLE"),(r"enabled=true show=true mode=external","EXTERNAL_ENABLED")]:
-            print(label,bool(re.search(pattern,logs)),flush=True)
-        win=adb("dumpsys window | grep -E 'Window #|Window\\{|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mLayer=|mBaseLayer=|mSurfaceLayer=|ty=|type=|package=|frame=' | head -1600; echo Y7DONE",45)
-        print("WINDOW_DATA_LENGTH",len(win),"WINDOW_OBJECTS",len(re.findall(r"Window\{",win)),"NUMBERED_HEADERS",len(re.findall(r"Window #\d+",win)),"MELON_PRESENT","com.iloen.melon" in win,"LRC_PRESENT","Slideshow Lyrics" in win,"OVERLAY_TYPES",len(re.findall(r"APPLICATION_OVERLAY",win)),flush=True)
-        # WMS versions can print "Window #N Window{...}" or "Window{...}:".
-        blocks=re.split(r"(?=^\s*(?:Window #\d+ )?Window\{)",win,flags=re.M)
-        for order,block in enumerate(blocks[1:],1):
-            if "com.iloen.melon" not in block and "Slideshow Lyrics" not in block:continue
-            typ=re.search(r"ty=([A-Z_0-9]+)",block)
-            visible=not re.search(r"mAppOpVisibility=false|mHasSurface=false|isVisible=false|isOnScreen=false|mViewVisibility=0x[48]",block) and bool(re.search(r"isVisible=true|isOnScreen=true|mHasSurface=true|mViewVisibility=0x0",block))
-            frames=re.findall(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",block)
-            print("WINDOW","LRC" if "Slideshow Lyrics" in block else "MELON",order,"type",typ.group(1) if typ else "unknown","visible",visible,"frame",frames[:2],flush=True)
-        sf=adb("dumpsys SurfaceFlinger --list | grep -E 'com.iloen.melon|Slideshow Lyrics|FloatingLyrics|FloatLyric' | head -40; echo Y7DONE")
-        print("SURFACE_NATIVE_CANDIDATES",sum("com.iloen.melon" in l or "FloatingLyrics" in l or "FloatLyric" in l for l in sf.splitlines()),"SURFACE_EXPLICIT_FLOAT",sum(bool(re.search(r"float|lyric",l,re.I)) and "Slideshow Lyrics" not in l for l in sf.splitlines()),"SURFACE_LRC_CANDIDATES",sum("Slideshow Lyrics" in l for l in sf.splitlines()),flush=True)
-        perm=adb("cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7DONE")
-        m=re.search(r"SYSTEM_ALERT_WINDOW:\s*(allow|ignore|deny|default|foreground)",perm)
-        print("MELON_PERMISSION",m.group(1) if m else "unknown","PERMISSION_UNCHANGED",True,flush=True)
+
+        app="local.y700.googlevoice";mel="com.iloen.melon"
+        probe="am broadcast -n "+app+"/local.y700.sensevoice.MelonProbeReceiver -a "+app+".MELON_MEDIA_PROBE --es method "
+        before=adb("dumpsys window | grep -m3 -E 'mCurrentFocus=|mFocusedApp='")
+        def measure(label):
+            m=adb("dumpsys media_session")
+            # Exact Melon record headings only. Ignore references in dispatch history.
+            s=re.findall(r"(?im)^\s*package\s*=\s*com\.iloen\.melon.+?(?=^\s*package\s*=|\Z)",m,re.S|re.M)
+            codes=[re.search(r"PlaybackState\s*\{\s*state\s*=\s*(\d+)",x) for x in s]
+            s3=any(x and x[1]=="3" for x in codes)
+            package=adb("cmd package list packages -U com.iloen.melon")
+            muid=re.search(r"package:com\.iloen\.melon\s+uid:(\d+)",package)
+            audio=adb("dumpsys audio | grep -Ei 'state:started|state:paused|state:stopped|player piid' | tail -140")
+            active=bool(muid and any(re.search(r"(?<!\d)"+re.escape(muid[1])+r"(?!\d)",line) and re.search(r"state:\s*started",line,re.I) for line in audio.splitlines()))
+            print(label,"EXACT_MELON_RECORDS",len(s),"STATES",[x[1] for x in codes if x],"AUDIO_ACTIVE",active,"TITLE_VERIFY",any("좋은 날" in x for x in s),flush=True)
+            return s3 or active
+        listener=adb("settings get secure enabled_notification_listeners")
+        print("LISTENER_GRANTED",bool(re.search(r"local\.y700\.googlevoice/[A-Za-z0-9_.]*MelonListener",listener)),flush=True)
+        adb(probe+"frame_status; sleep 1")
+        def state():
+            o=adb("logcat -d -s Y700LyricProbe:I '*:S' | tail -10")
+            pat=r"frame_running=(?:true|false) frame_enabled=(?:true|false) voice_active=(?:true|false) mode=\w+ show=(?:true|false) accessibility=(?:true|false) session=(?:true|false) playback=-?\d+"
+            s=re.findall(pat,o);return s[-1] if s else "unavailable"
+        print("SLIDESHOW",state(),flush=True)
+        if not measure("BASE"):
+            try:
+                uri="melonapp://play?ctype=1&menuid=0&cid=3051244"
+                v=adb("am start -W -a android.intent.action.VIEW -d "+shlex.quote(uri)+" -p "+mel+"; sleep 3")
+                print("DEEPLINK",next((x for x in ["Status: ok","Permission Denial","Error","Warning"] if x.lower() in v.lower()),"other"),flush=True)
+                measure("AFTER_DEEPLINK")
+                xml=adb("uiautomator dump --compressed /dev/tty 2>&1")
+                i=xml.find("<hierarchy");j=xml.rfind("</hierarchy>")
+                print("UI","xml",i>=0 and j>=i,"idle","idle state" in xml.lower(),"null_root","null root" in xml.lower(),"permission_error","permission denied" in xml.lower(),"invocation_error",bool(re.search(r"exception|failed|not found",xml,re.I)),flush=True)
+                if i>=0 and j>=i:
+                    import xml.etree.ElementTree as ET
+                    doc=ET.fromstring(xml[i:j+len("</hierarchy>")])
+                    nodes=list(doc.iter("node"))
+                    labels=[" ".join((n.get("text",""),n.get("content-desc",""))) for n in nodes]
+                    print("MELON_PROMPT","ACCOUNT",any(re.search(r"로그인이 필요|로그인해 주세요|로그인하세요",s) for s in labels),"NETWORK",any(re.search(r"네트워크|연결할 수 없",s) for s in labels),"PLAY_CONFIRM",any(re.search(r"재생하시겠|곡을 재생",s) for s in labels),flush=True)
+                    # Confirm a track only if the actual track-replay modal is present.
+                    if any(re.search(r"재생하시겠|곡을 재생",s) for s in labels):
+                        controls=set()
+                        for n in nodes:
+                            if n.get("package")!=mel or n.get("clickable")!="true":continue
+                            if (n.get("text") or n.get("content-desc") or "").strip() not in {"확인","재생","예"}:continue
+                            bounds=re.findall(r"\d+",n.get("bounds",""))
+                            if len(bounds)==4:
+                                a,b,c,d=map(int,bounds);controls.add(((a+c)//2,(b+d)//2))
+                        if len(controls)==1:
+                            x,y=controls.pop();adb(f"input tap {x} {y}; sleep 4")
+                measure("AFTER_UI")
+            finally:
+                if "com.bo.fotoo" in before:adb(probe+"frame_open; sleep 4")
+        measure("FINAL")
+        adb(probe+"frame_status; sleep 1")
+        print("SLIDESHOW_FINAL",state(),flush=True)
     finally:
-        if term: term.close()
+        if term:term.close()
         sock.close()
 if __name__=="__main__":
-    try: main()
-    except Exception as exc:
-        print("FAILED",type(exc).__name__, "line", __import__("traceback").extract_tb(exc.__traceback__)[-1].lineno,flush=True)
+    try:main()
+    except Exception as e:
+        print("FAILED",type(e).__name__,"line",__import__("traceback").extract_tb(e.__traceback__)[-1].lineno,flush=True)
         sys.exit(1)
