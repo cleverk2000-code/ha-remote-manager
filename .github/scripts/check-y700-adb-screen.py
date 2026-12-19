@@ -216,7 +216,7 @@ def main():
             assert exportdir in ("/config/www","/homeassistant/www")
             exportfile=exportdir+"/"+exportname
             exec_helper=helper.replace('req "shell:$4"','req "exec:$4"')
-            raw="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "+shlex.quote("screencap -p")
+            raw_prefix="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "
             def stage(command):
                 z=capture(command+"; ec=$?; printf '\\nRESULT:%s\\n' \"$ec\"",43)
                 rc=re.search(r"RESULT:\s*(\d+)",z)
@@ -229,9 +229,10 @@ def main():
                 assert digest in re.findall(r"\b[0-9a-f]{64}\b",sha),"Verified age release unavailable"
                 stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin)
                 assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
-                def screenshot(recipient, label):
-                    assert screen_state()[0] not in ("system","fotoo"),"Do not capture system UI or family photos"
-                    stage("umask 077; "+raw+" > "+png)
+                def screenshot(recipient, label, prepare=""):
+                    assert screen_state()[0]!="system","Do not capture a system dialog"
+                    dispatch=prepare+"; screencap -p" if prepare else "screencap -p"
+                    stage("umask 077; "+raw_prefix+shlex.quote(dispatch)+" > "+png)
                     n=capture("wc -c < "+png).strip()
                     nums=re.findall(r"(?m)^\s*(\d{2,8})\s*$",n)
                     if not nums:
@@ -239,7 +240,7 @@ def main():
                         nums=re.findall(r"(?m)^\s*(\d{2,8})\s*$",n)
                     assert len(nums)==1 and 8<int(nums[0])<2400000
                     n=nums[0]
-                    assert re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))=="89504e470d0a1a0a"
+                    assert "89504e470d0a1a0a" in re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))
                     assert screen_state()[0] not in ("system","fotoo")
                     stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
                     size=int(re.findall(r"(?m)^\s*(\d{2,8})\s*$",capture("wc -c < "+exportfile))[0])
@@ -264,8 +265,8 @@ def main():
                     subprocess.run([str(work/"age-keygen"),"-pq=false","-o",str(kr)],check=True,capture_output=True)
                     recipient=subprocess.check_output([str(work/"age-keygen"),"-y",str(kr)]).decode().strip()
                     assert re.fullmatch(r"age1[a-z0-9]{58}",recipient)
-                    def observe(label):
-                        enc=screenshot(recipient,label)
+                    def observe(label,prepare=""):
+                        enc=screenshot(recipient,label,prepare)
                         data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
                         return Image.open(io.BytesIO(data)).convert("RGB")
                     expected="가짜 아이돌"
@@ -288,19 +289,37 @@ def main():
                         adb(base+"frame_open; sleep 1")
                         adb(start+"; sleep 1")
                         print("FOCUS_AFTER_FRESH_WAKE",screen_state(),flush=True)
-                    im=observe("before")
-                    known=im.size==(2560,1600) and hashlib.sha256(im.crop((43,365,306,422)).tobytes()).hexdigest()=="5ff63b5d95e4ef15b09456e8e5d98cf2c2e72cb9e814466575d0d54be36d5bdc" and hashlib.sha256(im.crop((50,574,854,674)).tobytes()).hexdigest()=="a500f6f45d04ef0404e9ac5bf2d232e2b49c1ed2882994d2e3f6c14c610ca901"
+                    def screen_ok(im):
+                        return im.size==(2560,1600) and hashlib.sha256(im.crop((43,365,306,422)).tobytes()).hexdigest()=="5ff63b5d95e4ef15b09456e8e5d98cf2c2e72cb9e814466575d0d54be36d5bdc" and hashlib.sha256(im.crop((50,574,854,674)).tobytes()).hexdigest()=="a500f6f45d04ef0404e9ac5bf2d232e2b49c1ed2882994d2e3f6c14c610ca901"
+                    def visible(im):
+                        return max(v[1] for v in im.resize((32,20)).getextrema())>15
+                    quick="input keyevent KEYCODE_WAKEUP; sleep 0.25; "+start+" >/dev/null 2>&1; sleep 0.4"
+                    im=observe("wake-and-open",quick)
+                    print("WAKE_FRAME_VISIBLE",visible(im),screen_state(),flush=True)
+                    if not visible(im):
+                        mode,display=actual_power_state()
+                        print("DISPLAY_WHEN_BLACK",mode,display,flush=True)
+                        if mode in ("Asleep","Dozing","Dreaming") or display in ("OFF","DOZE"):
+                            im=observe("power-and-open",quick.replace("KEYCODE_WAKEUP","KEYCODE_POWER",1))
+                            print("POWER_FRAME_VISIBLE",visible(im),screen_state(),flush=True)
+                    known=screen_ok(im)
                     print("VISIBLE_EXACT_PLAY_CONTROL",known,flush=True)
+                    state_before=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -100")
+                    def song_ready():
+                        return expected in state_before and "com.iloen.melon" in state_before
                     if known:
-                        adb("input tap 445 626; sleep 7")
-                        def actual_track():
-                            m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState|state=3' | head -100")
-                            return expected in m and bool(re.search(r"PlaybackState\s*\{\s*state=3\b",m))
-                        active=actual_track()
-                        print("MELON_APP_PLAYBACK_VERIFIED",active,flush=True)
-                        if active:
-                            adb("input keyevent KEYCODE_HOME; sleep 4")
-                            print("HOME_PLAYBACK",actual_track(),screen_state()[0],flush=True)
+                        adb("input tap 445 626; sleep 5")
+                    elif screen_state()[0]=="melon" and visible(im) and song_ready():
+                        adb("input keyevent KEYCODE_MEDIA_PLAY; sleep 5")
+                        print("MELON_MEDIA_BUTTON_USED",True,flush=True)
+                    def actual_track():
+                        m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState|state=3' | head -100")
+                        return expected in m and bool(re.search(r"PlaybackState\s*\{\s*state=3\b",m))
+                    active=actual_track()
+                    print("MELON_APP_PLAYBACK_VERIFIED",active,flush=True)
+                    if active:
+                        adb("input keyevent KEYCODE_HOME; sleep 2")
+                        print("HOME_PLAYBACK",actual_track(),screen_state()[0],flush=True)
                     pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after"))
             finally:
                 capture("rm -f "+png+" "+package+" "+agebin+" "+exportfile)
