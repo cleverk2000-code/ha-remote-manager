@@ -1,0 +1,20 @@
+name: Compare native Melon lyric windows on Fotoo and Launcher
+on:
+  push:
+    branches: [y700-melon-window-compare-20261219]
+    paths: ['.github/workflows/compare-melon-native-windows.yml']
+permissions:
+  contents: read
+jobs:
+  verify-window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -m pip install websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/compare-melon-native-windows.py
