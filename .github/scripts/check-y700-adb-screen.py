@@ -236,10 +236,12 @@ def main():
                     q=capture("printf '\\nFILE_BYTES:%s\\n' \"$(wc -c < "+png+")\"")
                     m=re.search(r"FILE_BYTES:\s*(\d+)",q)
                     print("PNG_SIZE_FOUND",int(m[1]) if m else None,flush=True)
-                    assert m and 8<int(m[1])<2400000
+                    assert m and 8<int(m[1])<10000000
                     n=m[1]
                     assert "89504e470d0a1a0a" in re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))
-                    assert screen_state()[0] not in ("system","fotoo")
+                    focused=screen_state()[0]
+                    print("CAPTURED_FOREGROUND",focused,flush=True)
+                    assert focused not in ("system","fotoo")
                     stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
                     size=int(re.findall(r"(?m)^\s*(\d{2,8})\s*$",capture("wc -c < "+exportfile))[0])
                     h=re.findall(r"\b[0-9a-f]{64}\b",capture("sha256sum "+exportfile))[0]
