@@ -1,0 +1,44 @@
+name: Deploy exact tested PhotoFrame weekend schedule 0.1.24
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/deploy-photoframe-weekend24-exact.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 420da761bd8575d788db3fdf88e8216807e15b30
+          path: base-photoframe
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 30d80fe20cde0c174d6eec1be22f5f6f8bc8f5f5
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install websocket-client==1.8.0 Pillow
+          python -m py_compile verified-photoframe/photoframe_app/src/control.py verified-photoframe/photoframe_app/src/main.py .github/scripts/deploy-photoframe-weekend24-exact.py
+          node verified-photoframe/tests/test_schedule_ui.js
+      - name: Upgrade existing PhotoFrame app and verify schedule without forcing a sync
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python -u .github/scripts/deploy-photoframe-weekend24-exact.py
