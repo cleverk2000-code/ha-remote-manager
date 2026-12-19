@@ -1,0 +1,43 @@
+name: Install signed Slideshow 2.7.16 and test Fotoo lyrics
+on:
+  push:
+    branches: [verify-y700-2716-20261219]
+    paths: ['.github/workflows/verify-y700-2716.yml']
+permissions:
+  contents: read
+concurrency:
+  group: y700-slideshow-install
+  cancel-in-progress: false
+jobs:
+  deploy-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact published release and APK digest
+        run: |
+          python - <<'PY'
+          import json, os, re, urllib.request
+          url="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk/releases/tags/google-v2.7.16"
+          request=urllib.request.Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":"Y700-exact-release-check"})
+          with urllib.request.urlopen(request,timeout=15) as f: d=json.load(f)
+          assert d["target_commitish"]=="d4e85183f61825f5817236c32d1b239f4bdf4118" and not d["draft"] and not d["prerelease"]
+          a,=[a for a in d["assets"] if a["name"]=="Y700-GoogleVoice-2.7.16.apk" and a["state"]=="uploaded"]
+          digest=a["digest"]
+          assert re.fullmatch(r"sha256:[a-f0-9]{64}",digest)
+          with open(os.environ["GITHUB_ENV"],"a") as f: print("EXPECTED_APK_DIGEST="+digest,file=f)
+          print("EXACT_SIGNED_RELEASE_READY")
+          PY
+      - name: Install and read back the Y700 version
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/install-slideshow-2716.py
+      - run: python -m pip install websocket-client
+      - name: Test both synced tracks and the native fallback on Fotoo
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/verify-y700-2716.py
