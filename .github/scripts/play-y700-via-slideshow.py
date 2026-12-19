@@ -144,13 +144,29 @@ def main():
 
 
 
+        focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp='")
+        print("BASELINE_FOTOO","com.bo.fotoo" in focus,flush=True)
+        if "com.bo.fotoo" not in focus:
+            raise RuntimeError("Correct Fotoo foreground is not active; no playback command was sent")
         frame=adb("dumpsys activity services local.y700.googlevoice | grep -m 2 FrameService")
-        focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp=|mShowingLockscreen='")
-        media=adb("dumpsys media_session",35)
-        matched=re.search(r"(?im)^\s+.*com\.iloen\.melon.*$",media)
-        nearby=media[matched.start():matched.start()+3500] if matched else ""
-        states=re.findall(r"state\s*=\s*PlaybackState\s*\{\s*state\s*=\s*(\d+)",nearby)
-        print("DEVICE",bool("FrameService" in frame),"FOTOO","com.bo.fotoo" in focus,"MELON_SESSION",bool(matched),"PLAYING",bool(states and states[0]=="3"),flush=True)
+        assert "FrameService" in frame,"Slideshow service is not active; no playback command was sent"
+        stamp=adb("date '+%m-%d %H:%M:%S.000'").strip()
+        assert re.fullmatch(r"\d\d-\d\d \d\d:\d\d:\d\d\.000",stamp)
+        phrase="아이유 밤편지 틀어 줘"
+        cmd="am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method command --es phrase "+shlex.quote(phrase)
+        out=adb(cmd)
+        print("SLIDESHOW_COMMAND_SENT","Broadcast completed" in out,"ERROR",bool(re.search(r"Exception|Error|denied",out,re.I)),flush=True)
+        for delay in (7,12,8):
+            time.sleep(delay)
+            focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp='")
+            media=adb("dumpsys media_session",35)
+            title_ok="밤편지" in media
+            states=re.findall(r"state\s*=\s*PlaybackState\s*\{\s*state\s*=\s*(\d+)",media)
+            evidence=adb("logcat -d -T "+shlex.quote(stamp)+" | grep -E 'Y700Lyrics|PROBE command ok=|TRACK_VERIFIED' | tail -40")
+            lyric_vis=bool(re.search(r"overlay visible: lyric slots=5",evidence))
+            print("TEST","FOTOO","com.bo.fotoo" in focus,"TITLE_MATCH",title_ok,"MEDIA_PLAYING_STATE",("3" in states),"LRC_MATCHED",bool(re.search(r"lookup matched lines=\d+",evidence)),"LRC_OVERLAY_LOG",lyric_vis,"SLIDESHOW_COMMAND_OK","PROBE command ok=true" in evidence,flush=True)
+            if title_ok and (lyric_vis or "3" in states):
+                break
         win=adb("dumpsys window windows",45)
         blocks=re.split(r"(?=^\s*Window #\d+ Window\{)",win,flags=re.M)
         def visible(b):
@@ -158,8 +174,6 @@ def main():
         lrc=sum("Slideshow Lyrics" in b and visible(b) for b in blocks if b.startswith((" ","Window")))
         mel=sum("com.iloen.melon" in b and "APPLICATION_OVERLAY" in b and visible(b) for b in blocks if b.startswith((" ","Window")))
         print("SURFACES",len(blocks)-1,"LRC",lrc,"MELON_OVERLAY",mel,flush=True)
-        logs=adb("logcat -d -v brief -s Y700Lyrics:I '*:S' -t 50")
-        print("LRC_LAST_MATCH",bool(re.search(r"lookup matched lines=\d+",logs)),"LRC_LAST_MISS","lookup no matching synced lyrics" in logs,flush=True)
     finally:
         if term: term.close()
         sock.close()

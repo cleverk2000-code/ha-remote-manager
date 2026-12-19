@@ -1,8 +1,8 @@
-name: Read Y700 Fotoo foreground and lyric surfaces
+name: Start one test song through Slideshow for live verification
 on:
   push:
     branches: [read-y700-lyrics-20261219-dot]
-    paths: ['.github/workflows/read-y700-lyrics-now.yml']
+    paths: ['.github/workflows/play-y700-via-slideshow.yml']
 permissions:
   contents: read
 jobs:
@@ -14,8 +14,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python -m pip install websocket-client
-      - name: Observe live playback and windows without changing the tablet
+      - name: Request test playback and observe overlay window order
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/read-y700-lyrics-now.py
+        run: python .github/scripts/play-y700-via-slideshow.py
