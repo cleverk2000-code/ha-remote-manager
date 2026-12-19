@@ -1,4 +1,4 @@
-name: Advance Melon once through Slideshow
+name: Play IU Good Day on Y700 through Slideshow
 on:
   push:
     branches: [y700-next-song-20261219-dot]

@@ -168,12 +168,12 @@ def main():
             return
         mark=adb("date '+%m-%d %H:%M:%S.000'").strip()
         assert re.fullmatch(r"\d\d-\d\d \d\d:\d\d:\d\d\.000",mark)
-        r=adb(prob+"next; sleep 3")
+        r=adb(prob+"command --es phrase "+shlex.quote("아이유의 좋은 날 틀어 줘")+"; sleep 8")
         print("SLIDESHOW_NEXT_SENT","Broadcast completed" in r,flush=True)
-        adb("sleep 3")
+        adb("sleep 6")
         t1,active=title()
         logs=adb("logcat -d -T "+shlex.quote(mark)+" -s Y700Melon:I '*:S' | tail -35")
-        print("SONG_CHANGED",bool(t0 and t1 and t0!=t1),"APP_VERIFIED",bool(re.search(r"(?:THEME_PROBE method=next ok=true|background method=next verified)",logs)),"STILL_MELON",active,flush=True)
+        print("IU_GOOD_DAY_MATCH",("좋은 날" in t1 and "아이유" in t1),"SONG_CHANGED",bool(t0 and t1 and t0!=t1),"APP_VERIFIED",bool(re.search(r"(?:PROBE command ok=true|TRACK_VERIFIED)",logs)),"STILL_MELON",active,flush=True)
     finally:
         if term: term.close()
         sock.close()
