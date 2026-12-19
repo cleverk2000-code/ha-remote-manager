@@ -106,7 +106,7 @@ jobs:
                           if raw[:1]==b"0": buf+=raw[1:]
                           if len(buf)>1500000: raise RuntimeError("Terminal response exceeded limit")
                           if end.encode() in buf:
-                              data=buf.split(start.encode(),1)[1].split(end.encode(),1)[0]
+                              data=buf.rsplit(start.encode(),1)[1].split(end.encode(),1)[0]
                               data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
                               return data.decode(errors="replace").replace("\r","").strip()
                       raise RuntimeError("Terminal capture timed out")
@@ -122,9 +122,9 @@ jobs:
                   candidates=list(dict.fromkeys(x for x in candidates if isinstance(x,str) and re.fullmatch(r"[A-Za-z0-9_.-]+",x)))
                   helper='exec 8<>/dev/tcp/"$1"/"$2" || exit 12; req(){ printf "%04x%s" "${#1}" "$1" >&8; IFS= read -r -N 4 ack <&8; [[ "$ack" = OKAY ]] || { echo "ADB_HANDSHAKE_FAILED"; exit 13; }; }; req "host:transport:$3"; req "shell:$4"; cat <&8'
                   def adb(cmd,timeout=45):
-                      return capture("adbshell "+shlex.quote(cmd),timeout)
+                      return capture("adbshell "+shlex.quote(cmd)+" | awk '{print; if(NR%5==0){fflush();system(\"sleep 0.08\")}}'",timeout)
                   found=False
-                  for index,server in enumerate(candidates):
+                  for index,server in enumerate(candidates*2):
                       shellfn="adbshell(){ LC_ALL=C timeout 35 bash -c "+shlex.quote(helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+' "$1"; }'
                       send(shellfn+"; printf '\\nY7%s\\n' ADB_READY");wait("Y7ADB_READY")
                       ident=adb("getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model")
@@ -153,17 +153,17 @@ jobs:
 
 
                   cmds={
-                    "clock": "date '+%F %T %z'; cat /proc/uptime; dumpsys package local.y700.googlevoice | grep -m 2 -E 'versionName=|lastUpdateTime='; pm list packages -U | grep -E '(com[.]bo[.]fotoo|local[.]y700[.]googlevoice|com[.]iloen[.]melon|ScreenWakeActivity|LockScreenPlayerActivity) '",
-                    "power": "dumpsys power | grep -iE 'mWakefulness=|mLast(Wake|Sleep|GlobalWake|GlobalSleep|UserActivity)|mScreenOffTimeoutSetting=|mStayOn=|mIsPowered=|mWakeUpWhenPlugged|screen on reason|wake up reason|last wake|last sleep|Display Power: state|mLastInteractivePowerHintTime|mLastPowerKey' | head -45",
-                    "motion": "logcat -d -v threadtime -s Y700Motion:I | tail -55; dumpsys activity services local.y700.googlevoice | grep -E 'ServiceRecord|createTime=|lastActivity=' | head -24",
-                    "batt": "dumpsys batterystats --history | grep -E 'TIME:|RESET:|START|SHUTDOWN|[ +-]screen( |$)|screenwake=|screen_wake|[ +-]top=.*(com[.]bo[.]fotoo|local[.]y700[.]googlevoice|com[.]iloen[.]melon|ScreenWakeActivity|LockScreenPlayerActivity)|[ +-]plugged( |$)|[ +-]charging( |$)|Slideshow:motion-display|Y700GoogleVoice:command-screen' | tail -180",
-                    "usage": "dumpsys usagestats | grep -Ei 'time=.*(SCREEN_INTERACTIVE|SCREEN_NON_INTERACTIVE|KEYGUARD_SHOWN|KEYGUARD_HIDDEN|DEVICE_(SHUTDOWN|STARTUP)|(ACTIVITY_RESUMED|ACTIVITY_PAUSED|MOVE_TO_FOREGROUND|MOVE_TO_BACKGROUND).*(com[.]bo[.]fotoo|local[.]y700[.]googlevoice|com[.]iloen[.]melon|ScreenWakeActivity|LockScreenPlayerActivity))' | tail -125 | cut -c1-240",
-                    "powerlog": "logcat -d -b system -b main -v threadtime -s PowerManagerService:V DisplayPowerController:V PhoneWindowManager:V WindowManager:V ActivityTaskManager:V KeyguardViewMediator:V | grep -E '^(12-19 (21:5|22:|23:)|12-20 00:)' | grep -iE 'waking up|going to sleep|wake.?up|goToSleep|turn.?screen.?on|screen (off|on)|screen turning|screen turned|interactive=|key.?power|power.?key|lockNow|(com[.]bo[.]fotoo|local[.]y700[.]googlevoice|com[.]iloen[.]melon|ScreenWakeActivity|LockScreenPlayerActivity)' | tail -110 | cut -c1-360",
-                    "events": "logcat -d -b events -v threadtime | grep -E '^(12-19 (21:5|22:|23:)|12-20 00:)' | grep -iE 'screen_toggled|power_screen_state|power_sleep|power_wake|screen_state|wakefulness|keyguard_(shown|hidden)|wm_set_keyguard|wm_(create_activity|new_intent|set_resumed_activity|on_top_resumed|resume_activity|on_resume_called|pause_activity|task_to_front|task_moved|activity_launch_time|on_paused_called|finish_activity).*(com[.]bo[.]fotoo|local[.]y700[.]googlevoice|com[.]iloen[.]melon|ScreenWakeActivity|LockScreenPlayerActivity)' | tail -150 | cut -c1-260",
-                    "coverage": "for b in system events main; do echo \"$b\"; logcat -b \"$b\" -d -v threadtime | grep -m 1 -E '^[0-9]{2}-[0-9]{2} ' | cut -c1-18; done",
-                    "lock": "dumpsys window windows | grep -A9 -E '^  Window #[0-9]+ Window\\{[^}]*(FTHomeActivity|LockScreenPlayerActivity|ScreenWakeActivity)' | head -30; dumpsys activity -a activities | grep -iE 'FTHomeActivity|LockScreenPlayerActivity|ScreenWakeActivity|mTurnScreenOn|mShowWhenLocked|canTurnScreenOn|mLaunchCanTurnScreenOn|launchedFromUid|mSleeping=' | head -38",
-                    "alarm": "dumpsys alarm | grep -iE 'com[.]bo[.]fotoo|local[.]y700[.]googlevoice|com[.]iloen[.]melon.*(lockscreen|wake)' | head -50 | cut -c1-240",
-                    "endpower": "dumpsys power | grep -iE 'mWakefulness=|mLast(Wake|Sleep|GlobalWake|GlobalSleep|UserActivity)|mScreenOffTimeoutSetting=|mStayOn=|mIsPowered=|mWakeUpWhenPlugged|screen on reason|wake up reason|last wake|last sleep|Display Power: state|mLastInteractivePowerHintTime|mLastPowerKey' | head -45",
+                    "reasons": "logcat -b system -d -v threadtime | grep -E '^12-20 00:4' | grep -iE 'handleTurnScreenOn|canTurnScreenOn|turn.?screen.?on|wake.?up from|waking up from|going to sleep due to|mWakeUpActivity|WAKE_REASON_APPLICATION' | grep -iv 'TaskLaunchParams' | tail -28 | cut -c1-245",
+                    "poweredge": "logcat -b system -d -v threadtime | grep -E '^12-20 00:48:(07[.]([4-6])|37[.]([5-7])|46[.]([8-9])|53[.]([6-8]))' | grep -Ei 'fotoo|melon|y700|turn_on|resume|sleep|wake|keyguard|turnscreenon|interactive' | grep -viE 'NO_SURFACE|config|InputMethod|InsetsSource|brightness' | cut -c1-260 | head -78",
+                    "resumed": "logcat -b events -d -v threadtime | grep -E '^12-20 00:48:(07|37|46|47|53)' | grep -E 'wm_|focus|power_|screen_|keyguard|[Tt]urn[Ss]creen' | cut -c1-220 | tail -68",
+                    "times": "dumpsys usagestats | grep -E 'time=\"2026-12-19 (19:(2[5-9]|3[0-9])|21:5[789]|22:0[012]):' | grep -Ei 'SCREEN_(NON_)?INTERACTIVE|KEYGUARD|DEVICE_(SHUTDOWN|STARTUP)|FOREGROUND_SERVICE_.*(local.y700.googlevoice|com.bo.fotoo)|ACTIVITY_(RESUMED|PAUSED).*([.]fotoo|[.]melon|[.]y700)' | cut -c1-153 | tail -70",
+                    "svc": "dumpsys usagestats | grep -E 'time=\"2026-12-(19|20).*([Ss]ervice|SERVICE|ACTIVITY_RESUMED|ACTIVITY_PAUSED|ACTIVITY_STOPPED|ACTIVITY_DESTROYED).*local[.]y700[.]googlevoice' | cut -c1-176 | tail -30",
+                    "count": "dumpsys usagestats | grep -E 'time=\"2026-12-(19 (19|2.)|20 00):' | grep -Ei 'SCREEN_(NON_)?INTERACTIVE|KEYGUARD_SHOWN|KEYGUARD_HIDDEN|ACTIVITY_RESUMED.*(com[.]bo[.]fotoo|com[.]iloen[.]melon|local[.]y700[.]googlevoice)' | cut -c1-95 | sed -E 's/.*time=\".{8}(.{2} [0-9]{2}:[0-9])[0-9]:[0-9]{2}\" type=([^ ]*) package=([^ ]*).*/\\1 \\2 \\3/' | sort | uniq -c | tail -95",
+                    "camera": "dumpsys media.camera | grep -iE 'local[.]y700[.]googlevoice|MotionService' | head -14 | cut -c1-180; dumpsys appops local.y700.googlevoice | grep -iE 'CAMERA|WAKE_LOCK|RECORD_AUDIO' | head -16 | cut -c1-185; cmd appops get local.y700.googlevoice CAMERA",
+                    "services": "dumpsys activity services local.y700.googlevoice | grep -E 'ServiceRecord|createTime=|lastActivity=|startRequested=|isForeground=' | cut -c1-180 | head -35; dumpsys activity services local.y700.googlevoice/local.y700.sensevoice.MotionService | head -6; dumpsys alarm | grep -iB 2 'MotionScheduleReceiver' | head -18",
+                    "battime": "dumpsys batterystats --history | grep -E 'TIME:|RESET:|START|SHUTDOWN|OVERFLOW|Slideshow:motion-display|Y700GoogleVoice:command-screen|[+-]camera' | tail -32 | cut -c1-180",
+                    "batsum": "dumpsys batterystats --history | grep -E 'screenwake=|[ +-]screen( |$)' | awk '{if (n==0) print \"First \" substr($0,1,160);n++; a[substr($0,index($0,\"screenwake=\"),100)]++;last=$0}END{print \"Last \" substr(last,1,160),n;for(x in a)if(x ~ /^screenwake=/)print substr(x,1,98),a[x]}' | head -30",
+                    "applied": "dumpsys package local.y700.googlevoice | grep -iE 'versionName=|lastUpdateTime=|firstInstallTime=|android.permission.CAMERA:' | head -10; date '+%F %T %z'; getprop ro.build.version.sdk; getprop ro.build.version.release; dumpsys package com.bo.fotoo | grep -m 2 'versionName='; dumpsys power | grep -E 'mLast(Wake|Sleep)|mWakefulness=' | head -7",
                   }
                   out={k:adb(v)[:50000] for k,v in cmds.items()}
                   from cryptography.hazmat.primitives.asymmetric import padding
