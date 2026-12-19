@@ -154,14 +154,10 @@ jobs:
 
                   package="local.y700.googlevoice"
                   cmds={
-                    "event":"logcat -b events -d -v threadtime | grep -E '^12-20 00:(4[1-9]|50):' | grep -Ei 'wm_.*(activity|resume|focus|task|pause)|am_.*(activity|resume|focus|task|pause)|screen|keyguard' | tail -40",
-                    "event22":"logcat -b events -d -v threadtime | grep -E '^12-19 22:0[01]:' | grep -Ei 'screen|focus|resume|sleep|keyguard' | head -24",
-                    "activity":"dumpsys activity activities | grep -Ei 'topResumedActivity|mLastPausedActivity|mResumedActivity|mFocusedApp|mLastFocused|mTurnScreenOn|ActivityRecord\\{' | head -40",
-                    "windows":"dumpsys window windows | grep -Ei 'Window #[[:digit:]]+|TURN_SCREEN_ON|mCurrentFocus|mFocusedApp' | head -38",
-                    "history22":"dumpsys batterystats --history | grep -E 'RESET:TIME:|TIME:|\\+3d19h(49|50|51|52)m.*([ +-]screen( |$)|screenwake=)' | tail -35",
-                    "around22":"logcat -d -v threadtime -s PowerManagerService:I Y700Motion:I | grep -E '^12-19 22:0[01]:' | head -30",
-                    "service":"dumpsys activity services local.y700.googlevoice | grep -E 'ServiceRecord|lastActivity=' | head -25",
-                    "last":"dumpsys power | grep -E 'mWakefulness=|mLastSleep|mLastWake' | head -10"
+                    "transitions":"logcat -b events -d -v threadtime | grep -E '^12-20 00:48:(37|46|47|53|54)\\.' | grep -E 'wm_(set_resumed_activity|pause_activity|resume_activity|on_resume_called|set_keyguard_shown|on_top_resumed|task_moved|create_activity)|screen_toggled' | head -55",
+                    "activity_flags":"dumpsys activity -a activities | grep -iE 'FTHomeActivity|LockScreenPlayerActivity|mTurnScreenOn|mShowWhenLocked|canTurnScreenOn|mLaunchCanTurnScreenOn|mSleeping=' | head -32",
+                    "window_flags":"dumpsys window windows | grep -A7 -E '^  Window #[0-9]+ Window\\{[^}]*(FTHomeActivity|LockScreenPlayerActivity)' | head -18",
+                    "settings":"date '+%F %T %z'; dumpsys power | grep -E 'mWakefulness=|mLastSleepReason='"
                   }
                   out={k:adb(v)[:12500] for k,v in cmds.items()}
                   from cryptography.hazmat.primitives.asymmetric import padding
