@@ -326,7 +326,7 @@ def main():
                         def media_active():
                             ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
                             adb(base+"frame_status; sleep 1")
-                            q=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I '*:S' | tail -12")
+                            q=adb("logcat -d -T "+shlex.quote(ts.splitlines()[0])+" -s Y700LyricProbe:I '*:S' | tail -12")
                             m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
                             ses="session=true playback=3" in q
                             match=expected in m
@@ -350,7 +350,7 @@ def main():
                             subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-"+label+".age"],input=buf.getvalue(),check=True,capture_output=True)
                         def observation(ts):
                             adb(base+"frame_status; sleep 1")
-                            l=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
+                            l=adb("logcat -d -T "+shlex.quote(re.search(r"\d\d-\d\d \d\d:\d\d:\d\d\.\d\d\d",ts)[0])+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
                             q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
                             return l,q
                         def inspect_lyric_gear():
@@ -508,38 +508,27 @@ def main():
                                     buf=io.BytesIO()
                                     im.crop((0,328,920,760)).save(buf,format="PNG")
                                     subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-native-detail-controls.age"],input=buf.getvalue(),check=True,capture_output=True)
-                        ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        log,media=observation(ts)
-                        warm="session=true" in log
-                        print("ORIGINAL_ROUTE_SESSION_READY",warm,flush=True)
-                        if warm and (is_test or idle):
-                            adb(base+"frame_open; "+pulse+"; sleep 2")
-                            if screen_state()[0]=="fotoo":
-                                st=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                                adb(base+"command --es phrase "+shlex.quote("아이유 밤편지 틀어 줘")+"; "+pulse+"; sleep 5")
-                                st=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                                adb(base+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; "+pulse+"; sleep 7")
-                                l,m=observation(st)
-                                print("WARM_NO_LRC_SWITCH","퇴사할게" in m,"playing","session=true playback=3" in l,
-                                    "cold","COLD_START" in l,"confirmation","playback_prompt_confirmed" in l,
-                                    "no_lrc","lookup no matching synced lyrics" in l,flush=True)
-                                if overlays("WARM_FOTOO_FINAL") and "퇴사할게" in m:
-                                    try:
-                                        inspect_lyric_gear()
-                                    except Exception as e:
-                                        print("LYRIC_ADJUST_UNVERIFIED",type(e).__name__,str(e)[:90],flush=True)
-                                    finally:
-                                        adb(base+"frame_open; "+pulse+"; sleep 1")
-                                        overlays("FOTOO_AFTER_LAYOUT")
-                                if "퇴사할게" in m and "session=true playback=3" in l:
-                                    adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 2")
-                                    pt=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                                    hist,mm=observation(pt)
-                                    print("WARM_SESSION_LEFT_PAUSED","session=true playback=2" in hist,"퇴사할게" in mm,flush=True)
-                            else:print("FOTOO_FRONT_UNVERIFIED",True,flush=True)
-                        elif screen_state()[0]=="melon":
-                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"melons-current-player"))
-                        adb(base+"frame_open; "+pulse+"; sleep 1")
+                        current=adb("dumpsys media_session | grep -E 'description=|state=PlaybackState' | head -100")
+                        playing=bool(re.search(r"state=PlaybackState\s*\{state=3",current))
+                        target="퇴사할게여" in current
+                        print("NATIVE_DIRECT_TEST_PLAYING",playing,target,flush=True)
+                        try:
+                            if (is_test or idle) and playing and target:
+                                adb(base+"frame_open; "+pulse+"; sleep 1")
+                                if overlays("WARM_FOTOO_FINAL") and screen_state()[0]=="fotoo":
+                                    inspect_lyric_gear()
+                                else:
+                                    print("NATIVE_OVERLAY_NOT_READY",screen_state(),flush=True)
+                        except Exception as e:
+                            print("LYRIC_ADJUST_UNVERIFIED",type(e).__name__,str(e)[:90],flush=True)
+                        finally:
+                            adb(base+"frame_open; "+pulse+"; sleep 1")
+                            overlays("FOTOO_AFTER_LAYOUT")
+                            q=adb("dumpsys media_session | grep -E 'description=|state=PlaybackState' | head -100")
+                            if (is_test or idle) and "퇴사할게여" in q and re.search(r"state=PlaybackState\s*\{state=3",q):
+                                adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 1")
+                                q=adb("dumpsys media_session | grep -E 'description=|state=PlaybackState' | head -100")
+                                print("LAYOUT_TEST_LEFT_PAUSED", "퇴사할게여" in q and bool(re.search(r"state=PlaybackState\s*\{state=2",q)),flush=True)
                     finally:
                         adb("rm -f "+token)
             finally:
