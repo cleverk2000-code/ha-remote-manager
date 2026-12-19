@@ -94,27 +94,7 @@ def main():
         send("stty -echo; printf '\\nY7%s\\n' ECHO_OFF")
         wait("Y7ECHO_OFF")
         print("TERMINAL_READY",flush=True)
-        view=capture("awk '/^y700adb:/{f=1;print;next} f&&/^[^[:space:]#]/{exit} f&&/^[[:space:]]+(adb_host|adb_port):/{print}' /config/configuration.yaml")
-        m=re.search(r"^y700adb:\s*!include\s+([A-Za-z0-9_./-]+)",view,re.M)
-        if m:
-            inc=m.group(1)
-            assert not inc.startswith("/") and ".." not in inc.split("/"),"Unsafe configuration include"
-            view=capture("awk '/^[[:space:]]*(adb_host|adb_port):/{print}' /config/"+shlex.quote(inc))
-        elif not re.search(r"^y700adb:",view,re.M):
-            raise RuntimeError("ADB integration YAML location not found")
-        def val(key,default):
-            m=re.search(r"^\s*"+key+r":\s*(.+?)\s*$",view,re.M)
-            if not m:return default
-            v=m.group(1).strip().split(" #",1)[0].strip("'\"")
-            if v.startswith("!secret "):
-                sk=v.split(None,1)[1]
-                assert re.fullmatch(r"[A-Za-z0-9_]+",sk)
-                x=capture("awk '$1==\""+sk+":\" {sub(/^[^:]+:[[:space:]]*/,\"\"); print; exit}' /config/secrets.yaml")
-                v=x.strip().strip("'\"")
-            return v
-        host=val("adb_host","127.0.0.1"); port=val("adb_port","5037")
-        assert re.fullmatch(r"[A-Za-z0-9_.-]+",host) and port.isdigit() and 1<=int(port)<=65535,"Unexpected ADB server configuration"
-        print("ADB_CONFIG_PARSED","custom_host",host!="127.0.0.1","custom_port",port!="5037",flush=True)
+        host="127.0.0.1"; port="5037"
         atlas=supervisor("/addons/e22a62a5_adb_server/info")
         assert atlas.get("state")=="started","Atlas ADB addon not running"
         atlas_ip=atlas.get("ip_address") or atlas.get("hostname")
@@ -134,6 +114,14 @@ def main():
             serial_match=hardware.casefold() in identities
             model_match=model.casefold() in identities
             print("ADB_CANDIDATE",index+1,"serial_match",serial_match,"model_match",model_match,"error",next((k for k in ("Connection refused","No route to host","not found","No such file","Permission denied","timed out","Name or service not known","syntax error","ADB_HANDSHAKE_FAILED") if k.lower() in ident.lower()),"none"),flush=True)
+            if serial_match and not model_match:
+                more=adb("getprop ro.product.model; getprop ro.product.vendor.model; getprop ro.product.device; getprop ro.product.name; getprop ro.product.brand; pm path local.y700.googlevoice; getprop ro.serialno")
+                rows=[x.strip().casefold() for x in more.splitlines()]
+                family=any(re.fullmatch(r"(?:tb-?)?320f[cx].*|.*y700.*|.*legion.*",x) for x in rows)
+                same=hardware.casefold() in rows
+                slideshow=any(x.startswith("package:") and ("local.y700.googlevoice" in x) for x in rows)
+                print("ADB_RECHECK","same_serial",same,"y700_family",family,"slideshow",slideshow,flush=True)
+                model_match=same and family and slideshow
             if serial_match and model_match:
                 found=True;break
         assert found,"No verified tablet ADB server from HA terminal"
@@ -144,37 +132,77 @@ def main():
 
 
 
-        # FrameService already running: invoke its normal screen-on route instead of opening Fotoo directly.
-        pre=adb("dumpsys activity services local.y700.googlevoice | grep 'FrameService' | head -8; echo Y7DONE")
-        print("FRAME_SERVICE_PRESENT","FrameService" in pre,flush=True)
-        if "FrameService" in pre:
-            adb("input keyevent KEYCODE_SLEEP; sleep 1; input keyevent KEYCODE_WAKEUP; sleep 4; echo Y7DONE")
-            print("NORMAL_SCREEN_ON_ROUTE_TRIGGERED",True,flush=True)
-        focus=adb("dumpsys window | grep -m 5 -E 'mCurrentFocus=|mFocusedApp=|mShowingLockscreen=|isStatusBarKeyguard='; echo Y7DONE")
-        print("FOTOO_FOREGROUND","com.bo.fotoo" in focus,"FOTOO_SLIDESHOW_ACTIVITY",bool(re.search(r"slideshow|slide.?show|playback|viewer|photo.?view",focus,re.I)),flush=True)
-        logs=adb("logcat -d -t 1800 | grep -E 'Y700Lyrics|TRACK_VERIFIED' | tail -70; echo Y7DONE")
-        for pattern,label in [(r"TRACK_VERIFIED","TRACK_VERIFIED"),(r"lookup matched lines=\d+","LRC_MATCHED"),(r"overlay visible: lyric slots=\d+ populated=\d+","LRC_VISIBLE"),(r"enabled=true show=true mode=external","EXTERNAL_ENABLED")]:
-            print(label,bool(re.search(pattern,logs)),flush=True)
-        win=adb("dumpsys window | grep -E 'Window #|Window\\{|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mLayer=|mBaseLayer=|mSurfaceLayer=|ty=|type=|package=|frame=' | head -1600; echo Y7DONE",45)
-        print("WINDOW_DATA_LENGTH",len(win),"WINDOW_OBJECTS",len(re.findall(r"Window\{",win)),"NUMBERED_HEADERS",len(re.findall(r"Window #\d+",win)),"MELON_PRESENT","com.iloen.melon" in win,"LRC_PRESENT","Slideshow Lyrics" in win,"OVERLAY_TYPES",len(re.findall(r"APPLICATION_OVERLAY",win)),flush=True)
-        # WMS versions can print "Window #N Window{...}" or "Window{...}:".
-        blocks=re.split(r"(?=^\s*(?:Window #\d+ )?Window\{)",win,flags=re.M)
-        for order,block in enumerate(blocks[1:],1):
-            if "com.iloen.melon" not in block and "Slideshow Lyrics" not in block:continue
-            typ=re.search(r"ty=([A-Z_0-9]+)",block)
-            visible=not re.search(r"mAppOpVisibility=false|mHasSurface=false|isVisible=false|isOnScreen=false|mViewVisibility=0x[48]",block) and bool(re.search(r"isVisible=true|isOnScreen=true|mHasSurface=true|mViewVisibility=0x0",block))
-            frames=re.findall(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",block)
-            print("WINDOW","LRC" if "Slideshow Lyrics" in block else "MELON",order,"type",typ.group(1) if typ else "unknown","visible",visible,"frame",frames[:2],flush=True)
-        sf=adb("dumpsys SurfaceFlinger --list | grep -E 'com.iloen.melon|Slideshow Lyrics|FloatingLyrics|FloatLyric' | head -40; echo Y7DONE")
-        print("SURFACE_NATIVE_CANDIDATES",sum("com.iloen.melon" in l or "FloatingLyrics" in l or "FloatLyric" in l for l in sf.splitlines()),"SURFACE_EXPLICIT_FLOAT",sum(bool(re.search(r"float|lyric",l,re.I)) and "Slideshow Lyrics" not in l for l in sf.splitlines()),"SURFACE_LRC_CANDIDATES",sum("Slideshow Lyrics" in l for l in sf.splitlines()),flush=True)
-        perm=adb("cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7DONE")
-        m=re.search(r"SYSTEM_ALERT_WINDOW:\s*(allow|ignore|deny|default|foreground)",perm)
-        print("MELON_PERMISSION",m.group(1) if m else "unknown","PERMISSION_UNCHANGED",True,flush=True)
+
+
+        p="local.y700.googlevoice"; mel="com.iloen.melon"
+        base="am broadcast -n "+p+"/local.y700.sensevoice.MelonProbeReceiver -a "+p+".MELON_MEDIA_PROBE --es method "
+        assert "versionName=2.7.14" in adb("dumpsys package "+p+" | grep -m1 versionName="),"No verified 2.7.14; no playback sent"
+        print("DEVICE_2_7_14",True,flush=True)
+        def focus():
+            return adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='")
+        def return_frame():
+            if "com.bo.fotoo" in focus():return True
+            adb(base+"frame_open; sleep 3")
+            if "com.bo.fotoo" in focus():return True
+            adb("am start -W -n "+p+"/local.y700.sensevoice.DirectVoiceActivity; sleep 2")
+            if p not in focus():return False
+            import xml.etree.ElementTree as ET
+            for i in range(3):
+                q=adb("uiautomator dump --compressed /dev/tty 2>&1")
+                a=q.find("<hierarchy");b=q.rfind("</hierarchy>")
+                points=set()
+                if a>=0 and b>=a:
+                    t=ET.fromstring(q[a:b+len("</hierarchy>")])
+                    for n in t.iter("node"):
+                        if n.get("package")!=p or n.get("enabled")!="true" or n.get("clickable")!="true":continue
+                        if (n.get("text") or n.get("content-desc") or "").strip()!="Fotoo 바로 실행":continue
+                        box=re.findall(r"\d+",n.get("bounds",""))
+                        if len(box)==4:
+                            l,t,r,b=map(int,box);points.add(((l+r)//2,(t+b)//2))
+                if len(points)==1:
+                    x,y=points.pop();adb(f"input tap {x} {y}; sleep 4")
+                    return "com.bo.fotoo" in focus()
+                if i<2 and p in focus():
+                    xy=re.findall(r"(\d+)x(\d+)",adb("wm size"))
+                    if xy:
+                        w,h=map(int,xy[-1]);adb(f"input swipe {w//2} {h*3//4} {w//2} {h//3} 400; sleep 1")
+            return False
+        def stamp():
+            a=adb("date '+%m-%d %H:%M:%S.000'").strip()
+            assert re.fullmatch(r"\d\d-\d\d \d\d:\d\d:\d\d\.000",a)
+            return a
+        def read_logs(start):
+            return adb("logcat -d -T "+shlex.quote(start)+" -s Y700LyricProbe:I Y700LyricsGate:I Y700LyricHybrid:I Y700Lyrics:I Y700Melon:I '*:S' | tail -160")
+        def status(start):
+            adb(base+"frame_status; sleep 1")
+            q=read_logs(start)
+            lines=re.findall(r"frame_running=(?:true|false) frame_enabled=(?:true|false) voice_active=(?:true|false) mode=\w+ show=(?:true|false) accessibility=(?:true|false) session=(?:true|false) playback=-?\d+",q)
+            return lines[-1] if lines else ""
+        def screen_evidence():
+            w=adb("dumpsys window windows")
+            blocks=re.split(r"(?=^\s*Window #\d+ Window\{)",w,flags=re.M)[1:]
+            def visible(x):return "mHasSurface=true" in x and not re.search(r"isVisible=false|mAppOpVisibility=false|mViewVisibility=0x(?:4|8)\b",x)
+            native=sum(mel in x and bool(re.search(r"ty=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE)\b",x)) and visible(x) for x in blocks)
+            lrc=sum("Slideshow Lyrics" in x and visible(x) for x in blocks)
+            return native,lrc
+        assert return_frame(),"Could not verify Fotoo via Slideshow; no playback sent"
+        for label,phrase,expected in [("LRC","아이유 밤편지 틀어 줘","밤편지"),("NATIVE","멜론에서 소연의 퇴사할게요 틀어 줘","퇴사할게")]:
+            start=stamp()
+            v=status(start)
+            print(label,"BEFORE",v,flush=True)
+            adb(base+"command --es phrase "+shlex.quote(phrase)+"; sleep 8")
+            adb("sleep 6")
+            ok=return_frame()
+            adb("sleep 9")
+            v=status(start);logs=read_logs(start)
+            s=adb("dumpsys media_session")
+            native,lrc=screen_evidence()
+            print(label,"actual_playing","session=true playback=3" in v,"expected_track",expected in s,"fotoo",ok,"cold_proof","COLD_START playback_verified" in logs,"cold_unverified","COLD_START not_verified" in logs,"frequency_ready","Fotoo via focused window" in logs or "Fotoo via usage event" in logs,"lrc_count",lrc,"native_count",native,"fresh_match",bool(re.search(r"lookup matched lines=\d+",logs)),"no_sync","lookup no matching synced lyrics" in logs,"lookup_error","lookup error" in logs,"five_slots","lyric slots=5" in logs,"cover","native_window=true covers=true" in logs,flush=True)
     finally:
-        if term: term.close()
+        if term:term.close()
         sock.close()
 if __name__=="__main__":
-    try: main()
-    except Exception as exc:
-        print("FAILED",type(exc).__name__, "line", __import__("traceback").extract_tb(exc.__traceback__)[-1].lineno,flush=True)
+    try:main()
+    except Exception as e:
+        print("FAILED",type(e).__name__,"line",__import__("traceback").extract_tb(e.__traceback__)[-1].lineno,flush=True)
         sys.exit(1)
