@@ -178,6 +178,109 @@ def main():
             known=target or any(x in m for x in ("가짜 아이돌","밤편지"))
             playing=bool(re.search(r"state=PlaybackState\s*\{state=(?:PLAYING\()?3\b",m))
             return (known,target,playing)
+
+        def primary():
+            q=adb("dumpsys window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=' | head -30")
+            lines=q.splitlines()
+            main_id=None
+            for ln in lines:
+                m=re.search(r"mDisplayId=(\d+)",ln)
+                if m:main_id=int(m[1]);continue
+                if main_id in (0,None) and "mCurrentFocus=" in ln:
+                    if "com.bo.fotoo" in ln:return "fotoo"
+                    if "com.iloen.melon" in ln:return "melon"
+                    if re.search(r"keyguard|statusbar|systemui",ln,re.I):return "system"
+                    if "Window{" in ln:return "other"
+            return "other"
+        def launch_primary_fotoo():
+            c=adb("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.bo.fotoo")
+            if not re.search(r"(?m)^com\.bo\.fotoo/(?:com\.bo\.fotoo\.ui\.splash\.FTSplashActivity|\.ui\.splash\.FTSplashActivity)$",c):return False
+            adb("am start -W --display 0 -f 0x10200000 -n com.bo.fotoo/com.bo.fotoo.ui.splash.FTSplashActivity --ez EXTRA_ALARM_START true --ei EXTRA_SRC 5; sleep 2")
+            return primary()=="fotoo"
+        def save_live_samples(bounds,virtual):
+            def screen_state():return (primary(),None)
+            import hashlib, io, pathlib, subprocess, tarfile, tempfile
+            from PIL import Image
+            agekey="age19gungq3x630w7h8fwcgwzd53kmw3ujpus3l6rf6w9xnr2780g4asq0txnv"
+            uri="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"
+            digest="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+            tmp="/tmp/dot-melon-"+uuid.uuid4().hex
+            package=tmp+".tar.gz"; agebin=tmp+".age-tool"
+            png=tmp+".png"
+            exportname=tmp.rsplit("/",1)[1]+".age"
+            exportdir=capture("for d in /config/www /homeassistant/www; do if test -d \"$d\" && test -w \"$d\"; then printf '%s\\n' \"$d\"; break; fi; done").strip()
+            assert exportdir in ("/config/www","/homeassistant/www")
+            exportfile=exportdir+"/"+exportname
+            exec_helper=helper.replace('req "shell:$4"','req "exec:$4"')
+            raw_prefix="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "
+            def stage(command):
+                z=capture(command+"; ec=$?; printf '\\nRESULT:%s\\n' \"$ec\"",43)
+                rc=re.search(r"RESULT:\s*(\d+)",z)
+                print("SHELL_STAGE",command.split(";")[0].split(" ")[0],rc[1] if rc else "unreadable",flush=True)
+                if rc:assert rc[1]=="0"
+                return z.split("RESULT:",1)[0].strip()
+            try:
+                assert "x86_64" in capture("uname -m").split()
+                sha=capture("umask 077; (curl -fsSL --max-time 25 -o "+package+" "+uri+" || wget -q -T 25 -O "+package+" "+uri+") && sha256sum "+package,40)
+                assert digest in re.findall(r"\b[0-9a-f]{64}\b",sha),"Verified age release unavailable"
+                stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin)
+                assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
+                def screenshot(recipient, label, prepare="", allow_fotoo=False):
+                    assert screen_state()[0]!="system","Do not capture a system dialog"
+                    if prepare: adb(prepare)
+                    stage("umask 077; "+raw_prefix+shlex.quote("screencap -p")+" > "+png)
+                    q=capture("printf '\\nFILE_BYTES:%s\\n' \"$(wc -c < "+png+")\"")
+                    m=re.search(r"FILE_BYTES:\s*(\d+)",q)
+                    print("PNG_SIZE_FOUND",int(m[1]) if m else None,flush=True)
+                    assert m and 8<int(m[1])<10000000
+                    n=m[1]
+                    assert "89504e470d0a1a0a" in re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))
+                    focused=screen_state()[0]
+                    print("CAPTURED_FOREGROUND",focused,flush=True)
+                    assert focused!="system" and (focused!="fotoo" or allow_fotoo)
+                    stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
+                    size=int(re.findall(r"(?m)^\s*(\d{2,8})\s*$",capture("wc -c < "+exportfile))[0])
+                    h=re.findall(r"\b[0-9a-f]{64}\b",capture("sha256sum "+exportfile))[0]
+                    req=urllib.request.Request(origin+"/local/"+exportname+"?snapshot="+uuid.uuid4().hex,headers={"Cache-Control":"no-cache"})
+                    with op.open(req,timeout=15) as response: enc=response.read(size+1)
+                    assert len(enc)==size and hashlib.sha256(enc).hexdigest()==h
+                    print("SCREEN_ENCRYPTED",label,n,flush=True)
+                    return enc
+                with tempfile.TemporaryDirectory() as td:
+                    work=pathlib.Path(td)
+                    with urllib.request.urlopen(uri,timeout=18) as reponse:
+                        asset=reponse.read(25000000)
+                    assert hashlib.sha256(asset).hexdigest()==digest
+                    with tarfile.open(fileobj=io.BytesIO(asset),mode="r:gz") as tf:
+                        for name in ("age","age-keygen"):
+                            data=tf.extractfile("age/"+name).read()
+                            f=work/name
+                            f.write_bytes(data)
+                            f.chmod(0o700)
+                    kr=work/"key"
+                    subprocess.run([str(work/"age-keygen"),"-pq=false","-o",str(kr)],check=True,capture_output=True)
+                    recipient=subprocess.check_output([str(work/"age-keygen"),"-y",str(kr)]).decode().strip()
+                    assert re.fullmatch(r"age1[a-z0-9]{58}",recipient)
+                    x1,y1,x2,y2=bounds
+                    if min(x2-x1,y2-y1)<24 or x2-x1>650 or y2-y1>350:return
+                    crops=[]
+                    for j in range(2):
+                        if primary()!="fotoo":
+                            print("LIVE_CAPTURE_UNVERIFIED_FOTOO",primary(),flush=True)
+                            return
+                        enc=screenshot(recipient,"virtual-scaled-native-"+str(j),allow_fotoo=True)
+                        data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
+                        f=Image.open(io.BytesIO(data)).convert("RGB")
+                        if f.size!=(2560,1600):return
+                        clipped=f.crop((max(0,x1-3),max(0,y1-3),min(2560,x2+3),min(1600,y2+3)))
+                        buf=io.BytesIO()
+                        clipped.save(buf,format="PNG")
+                        crops.append(buf.getvalue())
+                        subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-virtual-lyric-"+str(j)+".age"],input=crops[-1],check=True,capture_output=True)
+                        time.sleep(5)
+                    print("LIVE_CROPS_CAPTURED",len(crops),"PIXELS_CHANGED",crops[0]!=crops[1],flush=True)
+            finally:
+                capture("rm -f "+png+" "+package+" "+agebin+" "+exportfile)
         prev_setting=adb("settings get global overlay_display_devices").strip()
         assert prev_setting in ("","null"),"Existing secondary displays are configured; leave them intact"
         guard=adb("dumpsys window policy | grep -i -E 'isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen' | head -10")
@@ -229,13 +332,25 @@ def main():
             print("VIRTUAL_BACKGROUND_TRIGGER", "Status: ok" in w,
                 "SETTINGS_ON_VIRTUAL","settings" in areas.get(virtual,[]),
                 "FOTOO_ON_PRIMARY","fotoo" in areas.get(0,[]),flush=True)
-            for step in range(3):
+            was_fotoo="fotoo" in baseline.get(0,[])
+            preview=launch_primary_fotoo() if was_fotoo else False
+            print("PRIMARY_FOTOO_WITH_VIRTUAL",preview,primary(),task_displays(),flush=True)
+            found=None
+            for step in range(4):
                 ds=focus()
                 layers=overlays()
                 print("LIVE_NATIVE_LAYER",step,"virtual",any(x["display"]==virtual and x["visible"] for x in layers),
                       "primary",any(x["display"]==0 and x["visible"] for x in layers),layers,
                       "FOTOO_PRIMARY_FOCUS",any("com.bo.fotoo" in x for x in ds.get(0,[])),flush=True)
-                time.sleep(2)
+                if preview and primary()=="fotoo":
+                    for w in layers:
+                        if w["display"]==0 and w["visible"] and w["bounds"]:
+                            found=w["bounds"]
+                time.sleep(1)
+                if found:break
+            if found:
+                try:save_live_samples(found,virtual)
+                except Exception as e:print("VIRTUAL_CAPTURE_UNVERIFIED",type(e).__name__,str(e)[:70],flush=True)
         finally:
             if created:
                 if prev_setting=="null":adb("settings delete global overlay_display_devices; sleep 2")
@@ -248,8 +363,8 @@ def main():
                 adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 1")
                 print("ONLY_TEST_TRACK_PAUSED",not media()[2],flush=True)
             if "fotoo" in baseline.get(0,[]) or not baseline.get(0):
-                adb(probe+"frame_open; sleep 2")
-                print("FOTOO_BACK_ON_PRIMARY", "fotoo" in task_displays().get(0,[]),flush=True)
+                if not launch_primary_fotoo():adb(probe+"frame_open; sleep 2")
+                print("FOTOO_BACK_ON_PRIMARY", primary()=="fotoo","tasks",task_displays(),flush=True)
     finally:
         if term:term.close()
         sock.close()
