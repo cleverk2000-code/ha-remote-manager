@@ -154,14 +154,14 @@ jobs:
 
                   package="local.y700.googlevoice"
                   cmds={
-                    "clock":"date '+%F %T %z'; uptime",
-                    "version":"dumpsys package "+package+" | grep -m 3 -E 'versionName=|lastUpdateTime='",
-                    "power":"dumpsys power | grep -E 'mWakefulness=|mLastSleep|mLastWake|Display Power: state' | head -25",
-                    "prefs":"run-as "+package+" sh -c 'grep -h -E \"motion_(enabled|night|start|end|last_status|last_fault)\" shared_prefs/*.xml' 2>&1 | head -30",
-                    "motion":"logcat -d -v threadtime -s Y700Motion:I | tail -65",
-                    "power_log":"logcat -d -v threadtime -s PowerManagerService:I | grep -Ei 'Waking up|Going to sleep|wakeUp|goToSleep|screen (off|on)' | tail -65",
-                    "screen_history":"dumpsys batterystats --history | grep -E 'TIME:|RESET:|START|[ +-]screen( |$)|screenwake=' | tail -100",
-                    "health":"dumpsys activity services "+package+" | grep -E 'MotionService|createTime=|lastActivity=' | head -26"
+                    "event":"logcat -b events -d -v threadtime | grep -E '^12-20 00:(4[1-9]|50):' | grep -Ei 'wm_.*(activity|resume|focus|task|pause)|am_.*(activity|resume|focus|task|pause)|screen|keyguard' | tail -40",
+                    "event22":"logcat -b events -d -v threadtime | grep -E '^12-19 22:0[01]:' | grep -Ei 'screen|focus|resume|sleep|keyguard' | head -24",
+                    "activity":"dumpsys activity activities | grep -Ei 'topResumedActivity|mLastPausedActivity|mResumedActivity|mFocusedApp|mLastFocused|mTurnScreenOn|ActivityRecord\\{' | head -40",
+                    "windows":"dumpsys window windows | grep -Ei 'Window #[[:digit:]]+|TURN_SCREEN_ON|mCurrentFocus|mFocusedApp' | head -38",
+                    "history22":"dumpsys batterystats --history | grep -E 'RESET:TIME:|TIME:|\\+3d19h(49|50|51|52)m.*([ +-]screen( |$)|screenwake=)' | tail -35",
+                    "around22":"logcat -d -v threadtime -s PowerManagerService:I Y700Motion:I | grep -E '^12-19 22:0[01]:' | head -30",
+                    "service":"dumpsys activity services local.y700.googlevoice | grep -E 'ServiceRecord|lastActivity=' | head -25",
+                    "last":"dumpsys power | grep -E 'mWakefulness=|mLastSleep|mLastWake' | head -10"
                   }
                   out={k:adb(v)[:12500] for k,v in cmds.items()}
                   from cryptography.hazmat.primitives.asymmetric import padding
