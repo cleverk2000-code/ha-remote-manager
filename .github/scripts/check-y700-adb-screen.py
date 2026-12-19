@@ -195,21 +195,33 @@ def main():
             ok_focus=lambda:screen_state()[0] in ("melon","home","other","none")
             assert ok_focus(),"System or gallery foreground, no capture"
             print("CAPTURE_FOCUS",screen_state()[0],flush=True)
-            png="/data/local/tmp/dot-melon-"+uuid.uuid4().hex+".png"
+            png="/tmp/dot-melon-"+uuid.uuid4().hex+".png"
+            exec_helper=helper.replace('req "shell:$4"','req "exec:$4"')
+            raw="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "+shlex.quote("screencap -p")
             try:
-                size=adb("screencap -p "+png+" && wc -c < "+png).strip()
-                assert size.isdigit() and 0<int(size)<1800000,"Invalid PNG size"
-                chunks=[]
-                for i in range((int(size)+24575)//24576):
-                    payload=adb("dd if="+png+" bs=24576 skip="+str(i)+" count=1 2>/dev/null | base64").splitlines()
-                    b64="".join(t.strip() for t in payload if re.fullmatch(r"[a-zA-Z0-9+/=]+",t.strip()))
-                    part=base64.b64decode(b64,validate=True)
-                    assert len(part)==min(24576,int(size)-i*24576),"Incorrect PNG slice size"
-                    chunks.append(part)
-                image=b"".join(chunks)
+                size=capture("umask 077; "+raw+" > "+png+"; wc -c < "+png,45).strip()
+                assert size.isdigit() and 8<int(size)<2400000,"Invalid PNG size"
+                length=int(size)
+                print("PNG_BYTES",length,flush=True)
+                def read_part(offset,count):
+                    q=capture("printf 'B64='; dd if="+png+" iflag=skip_bytes,count_bytes skip="+str(offset)+" count="+str(count)+" status=none | base64 -w0; printf '\\n'",25)
+                    p=re.search(r"(?m)^B64=([A-Za-z0-9+/=]+)",q)
+                    if not p:return b""
+                    return base64.b64decode(p.group(1),validate=True)
+                parts=[]
+                for offset in range(0,length,12288):
+                    count=min(12288,length-offset)
+                    part=read_part(offset,count)
+                    if len(part)!=count:
+                        part=b"".join(read_part(offset+k,min(3072,count-k)) for k in range(0,count,3072))
+                    if len(part)!=count:
+                        print("PNG_SLICE",offset,count,len(part),flush=True)
+                        raise RuntimeError("The screen transfer did not include all bytes")
+                    parts.append(part)
+                image=b"".join(parts)
             finally:
-                adb("rm -f "+png)
-            assert len(image)<1800000 and image.startswith(b"\x89PNG\r\n\x1a\n")
+                capture("rm -f "+png)
+            assert len(image)<2400000 and image.startswith(b"\x89PNG\r\n\x1a\n")
             assert ok_focus()
             import subprocess
             from pathlib import Path
