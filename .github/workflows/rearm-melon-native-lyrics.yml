@@ -1,0 +1,20 @@
+name: Test whether Melon foreground playback rearms native lyrics
+on:
+  push:
+    branches: [y700-melon-rearm-native-20261219]
+    paths: ['.github/workflows/rearm-melon-native-lyrics.yml']
+permissions:
+  contents: read
+jobs:
+  verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -m pip install websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/rearm-melon-native-lyrics.py
