@@ -1,0 +1,48 @@
+name: Install and verify signed Y700 2.7.17 cold playback
+on:
+  push:
+    branches: [verify-y700-cold-2717-20261219]
+    paths: ['.github/workflows/verify-y700-cold-2717.yml']
+permissions:
+  contents: read
+jobs:
+  install-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check exact signed release
+        run: |
+          python - <<'PY'
+          import json, os, re, urllib.request
+          url="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk/releases/tags/google-v2.7.17"
+          request=urllib.request.Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":"Y700-cold-exact-release"})
+          with urllib.request.urlopen(request,timeout=15) as f: d=json.load(f)
+          assert d["target_commitish"]=="b56a29080341c871f20d4417c800f85b22186e2a" and not d["draft"] and not d["prerelease"]
+          a,=[a for a in d["assets"] if a["name"]=="Y700-GoogleVoice-2.7.17.apk" and a["state"]=="uploaded"]
+          digest=a["digest"]
+          assert re.fullmatch(r"sha256:[a-f0-9]{64}",digest)
+          with open(os.environ["GITHUB_ENV"],"a") as f: print("EXPECTED_APK_DIGEST="+digest,file=f)
+          PY
+      - name: Install and check the device version
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/install-slideshow-2717.py
+      - run: python -m pip install websocket-client pillow
+      - name: Check actual first voice request and native fallback
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/verify-y700-cold-2717.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: y700-cold-playback-encrypted
+          path: |
+            melon-screen.age
+            melon-before-*.age
+          retention-days: 1
+          if-no-files-found: warn
