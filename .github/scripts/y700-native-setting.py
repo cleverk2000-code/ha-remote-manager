@@ -141,10 +141,13 @@ def main():
             q=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='")
             return mel if mel in q else "com.bo.fotoo" if "com.bo.fotoo" in q else p if p in q else ""
         def nodes(pkg):
-            q=adb("uiautomator dump --compressed /dev/tty 2>&1")
+            path="/data/local/tmp/dot-melon-probe-"+uuid.uuid4().hex+".xml"
+            q=adb("uiautomator dump --compressed "+path+" 2>&1 && cat "+path+"; rm -f "+path)
+            print("UI_DUMP", "xml" if "<hierarchy" in q else "idle_timeout" if "idle state" in q else "no_xml",flush=True)
             i=q.find("<hierarchy");j=q.rfind("</hierarchy>")
             if i<0 or j<i:return []
             tree=ET.fromstring(q[i:j+len("</hierarchy>")])
+            print("UI_HAS_MELON",any(n.get("package")==pkg for n in tree.iter("node")),flush=True)
             return [n for n in tree.iter("node") if n.get("package")==pkg]
         def label(n):return (n.get("text") or n.get("content-desc") or "").strip()
         def xy(n):
@@ -167,14 +170,16 @@ def main():
                 assert m
                 adb("am start -W -n "+shlex.quote(m[0])+"; sleep 2")
             assert top()==mel
+            appops=adb("cmd appops get "+mel+" SYSTEM_ALERT_WINDOW")
+            print("ANDROID_OVERLAY_PERMISSION",next((x for x in ("allow","deny","ignore","default") if re.search(r"SYSTEM_ALERT_WINDOW:\s*"+x+r"\b",appops)),"unknown"),flush=True)
             def hints():
                 nn=nodes(mel)
-                names=["설정","환경설정","메뉴","전체메뉴","전체 메뉴","더보기","더 보기","고급","고급 설정","플로팅 가사","플로팅 가사 설정"]
+                names=["설정","환경설정","메뉴","전체메뉴","전체 메뉴","더보기","더 보기","더보기 메뉴","전체메뉴 열기","고급","고급 설정","플로팅 가사","플로팅 가사 설정"]
                 print("VERIFIED_MENU_LABELS",[z for z in names if any(label(n)==z for n in nn)],"nodes",len(nn),flush=True)
             hints()
             setting=choose(mel,{"설정","환경설정"},True)
             if not setting:
-                opened=choose(mel,{"전체메뉴","전체 메뉴","메뉴","더보기","더 보기"},True)
+                opened=choose(mel,{"전체메뉴","전체 메뉴","메뉴","더보기","더 보기","더보기 메뉴","전체메뉴 열기"},True)
                 print("MENU_OPENED",opened,flush=True)
                 hints()
                 if opened:setting=choose(mel,{"설정","환경설정"})
