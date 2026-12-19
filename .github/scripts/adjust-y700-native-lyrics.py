@@ -160,6 +160,81 @@ def main():
             return primary()=="fotoo"
 
 
+
+        def sample(label,for_artifact=False):
+            def screen_state():return (primary(),None)
+            import hashlib, io, pathlib, subprocess, tarfile, tempfile
+            from PIL import Image
+            agekey="age19gungq3x630w7h8fwcgwzd53kmw3ujpus3l6rf6w9xnr2780g4asq0txnv"
+            uri="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"
+            digest="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+            tmp="/tmp/dot-melon-"+uuid.uuid4().hex
+            package=tmp+".tar.gz"; agebin=tmp+".age-tool"
+            png=tmp+".png"
+            exportname=tmp.rsplit("/",1)[1]+".age"
+            exportdir=capture("for d in /config/www /homeassistant/www; do if test -d \"$d\" && test -w \"$d\"; then printf '%s\\n' \"$d\"; break; fi; done").strip()
+            assert exportdir in ("/config/www","/homeassistant/www")
+            exportfile=exportdir+"/"+exportname
+            exec_helper=helper.replace('req "shell:$4"','req "exec:$4"')
+            raw_prefix="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "
+            def stage(command):
+                z=capture(command+"; ec=$?; printf '\\nRESULT:%s\\n' \"$ec\"",43)
+                rc=re.search(r"RESULT:\s*(\d+)",z)
+                print("SHELL_STAGE",command.split(";")[0].split(" ")[0],rc[1] if rc else "unreadable",flush=True)
+                if rc:assert rc[1]=="0"
+                return z.split("RESULT:",1)[0].strip()
+            try:
+                assert "x86_64" in capture("uname -m").split()
+                sha=capture("umask 077; (curl -fsSL --max-time 25 -o "+package+" "+uri+" || wget -q -T 25 -O "+package+" "+uri+") && sha256sum "+package,40)
+                assert digest in re.findall(r"\b[0-9a-f]{64}\b",sha),"Verified age release unavailable"
+                stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin)
+                assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
+                def screenshot(recipient, label, prepare="", allow_fotoo=False):
+                    assert screen_state()[0]!="system","Do not capture a system dialog"
+                    if prepare: adb(prepare)
+                    stage("umask 077; "+raw_prefix+shlex.quote("screencap -p")+" > "+png)
+                    q=capture("printf '\\nFILE_BYTES:%s\\n' \"$(wc -c < "+png+")\"")
+                    m=re.search(r"FILE_BYTES:\s*(\d+)",q)
+                    print("PNG_SIZE_FOUND",int(m[1]) if m else None,flush=True)
+                    assert m and 8<int(m[1])<10000000
+                    n=m[1]
+                    assert "89504e470d0a1a0a" in re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))
+                    focused=screen_state()[0]
+                    print("CAPTURED_FOREGROUND",focused,flush=True)
+                    assert focused!="system" and (focused!="fotoo" or allow_fotoo)
+                    stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
+                    size=int(re.findall(r"(?m)^\s*(\d{2,8})\s*$",capture("wc -c < "+exportfile))[0])
+                    h=re.findall(r"\b[0-9a-f]{64}\b",capture("sha256sum "+exportfile))[0]
+                    req=urllib.request.Request(origin+"/local/"+exportname+"?snapshot="+uuid.uuid4().hex,headers={"Cache-Control":"no-cache"})
+                    with op.open(req,timeout=15) as response: enc=response.read(size+1)
+                    assert len(enc)==size and hashlib.sha256(enc).hexdigest()==h
+                    print("SCREEN_ENCRYPTED",label,n,flush=True)
+                    return enc
+                with tempfile.TemporaryDirectory() as td:
+                    work=pathlib.Path(td)
+                    with urllib.request.urlopen(uri,timeout=18) as reponse:
+                        asset=reponse.read(25000000)
+                    assert hashlib.sha256(asset).hexdigest()==digest
+                    with tarfile.open(fileobj=io.BytesIO(asset),mode="r:gz") as tf:
+                        for name in ("age","age-keygen"):
+                            data=tf.extractfile("age/"+name).read()
+                            f=work/name
+                            f.write_bytes(data)
+                            f.chmod(0o700)
+                    kr=work/"key"
+                    subprocess.run([str(work/"age-keygen"),"-pq=false","-o",str(kr)],check=True,capture_output=True)
+                    recipient=subprocess.check_output([str(work/"age-keygen"),"-y",str(kr)]).decode().strip()
+                    assert re.fullmatch(r"age1[a-z0-9]{58}",recipient)
+                    enc=screenshot(recipient,label,allow_fotoo=True)
+                    data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
+                    im=Image.open(io.BytesIO(data)).convert("RGB")
+                    if for_artifact and primary()=="melon":
+                        out=io.BytesIO()
+                        im.resize((1280,800)).save(out,format="PNG")
+                        subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-native-layout-proof.age"],input=out.getvalue(),check=True,capture_output=True)
+                    return im
+            finally:
+                capture("rm -f "+png+" "+package+" "+agebin+" "+exportfile)
         def note():
             adb(probe+"frame_status; sleep 1")
             z=adb("logcat -d -s Y700LyricProbe:I '*:S' | tail -12")
@@ -216,28 +291,73 @@ def main():
         def center_native(box):
             if not box:return None
             print("NATIVE_POSITION_BEFORE",box,flush=True)
-            for n in range(2):
+            for n in range(4):
                 x1,y1,x2,y2=box
                 delta=800-(y1+y2)//2
                 if abs(delta)<=28:break
-                x=x1+(175 if n==0 else 280)
-                y=y1+(48 if n==0 else 87)
+                x=([x1+175,(x1+x2)//2,(x1+x2)//2,x1+75])[n]
+                y=y1+([48,60,(y2-y1)//2,75])[n]
                 dst=max(38,min(1560,y+delta))
                 adb(f"input swipe {x} {y} {x} {dst} 460; sleep 1")
                 now=native()
                 if now:box=now
             print("NATIVE_POSITION_RESULT",box,"center_verified",abs((box[1]+box[3])//2-800)<=28,flush=True)
             return box
+        def gear_visual(box,tag):
+            if not box:return None
+            im=sample(tag)
+            if im.size!=(2560,1600):return None
+            shape=(".................","........#........","......#...#......","...###....###....","..#..........#...",
+                "..#...........#..",".#.....###....#..","..#...#...#...#..","..#...#...#......","..#...#..#....#..",
+                ".......##.....#..","..#...........#..","...##......#.#...",".....##...#......","......#####......",
+                ".................",".................")
+            pos=[(3*(i-8),3*(j-8)) for j,row in enumerate(shape) for i,ch in enumerate(row) if ch=="#"]
+            neg=[(3*(i-8),3*(j-8)) for j,row in enumerate(shape) for i,ch in enumerate(row) if ch=="." and all((abs(3*(i-8)-xx)+abs(3*(j-8)-yy))>=6 for xx,yy in pos)]
+            pix=im.load()
+            def stroke(x,y,b):
+                r,g,z=pix[x,y]
+                return min(r,g,z)>max(91,b+24) and max(r,g,z)-min(r,g,z)<65
+            def score(x,y):
+                b=min(pix[x-24,y])
+                return sum(stroke(x+i,y+j,b) for i,j in pos)/len(pos)-sum(stroke(x+i,y+j,b) for i,j in neg)/len(neg)
+            def xmark(x,y):
+                b=min(pix[x-20,y])
+                yes=[(d,d) for d in range(-14,15,4)]+[(d,-d) for d in range(-14,15,4)]
+                no=[(d,0) for d in (-13,-10,10,13)]+[(0,d) for d in (-13,-10,10,13)]
+                return sum(stroke(x+i,y+j,b) for i,j in yes)/len(yes)-sum(stroke(x+i,y+j,b) for i,j in no)/len(no)
+            _,y1,x2,y2=box
+            xs=range(max(25,x2-165),min(2440,x2-113),2)
+            ys=set(y for y in range(max(27,y1-105),min(1554,y1+95),2))
+            picks=sorted(((score(x,y),x,y) for x in xs for y in ys),reverse=True)[:15]
+            both=[(v+.2*k,v,k,x,y) for v,x,y in picks if v>=.54 for f in (87,90,92,95) if x+f<2535 for k in (xmark(x+f,y),)]
+            _,v,k,x,y=max(both,default=(0,0,0,0,0))
+            print("NATIVE_GEAR_VISUAL",round(v,3),round(k,3),x,y,flush=True)
+            if v>=.54 and k>=.43:return x,y
+            return None
         def open_gear(box):
-            if not box:return [],[]
-            x1,y1,x2,y2=box
-            # The gear was visually verified 137 px left of the component's right edge
-            # in both the 1,219- and 2,500-pixel layouts, 46 px below its top edge.
-            if x2-x1 not in range(1150,2530) or y2-y1 not in range(200,285):return [],[]
-            x=x2-138
-            y=y1+47
-            adb(f"input tap {x} {y}; sleep 1")
-            return setting_state()
+            try:xy=gear_visual(box,"melon-overlay-gear")
+            except Exception as e:
+                print("GEAR_IMAGE_UNVERIFIED",type(e).__name__,flush=True)
+                xy=None
+            if xy:
+                x,y=xy
+                adb(f"input tap {x} {y}; sleep 1")
+                ns,values=setting_state()
+                if ns:return ns,values
+            existing=setting_state()
+            if existing[0]:return existing
+            if primary() not in ("fotoo","melon"):return [],[]
+            if primary()=="fotoo":
+                adb("input keyevent KEYCODE_HOME; sleep 2")
+                other=native()
+                if other:
+                    try:xy=gear_visual(other,"melon-overlay-on-home")
+                    except Exception:xy=None
+                    if xy:
+                        adb(f"input tap {xy[0]} {xy[1]}; sleep 1")
+                        read=setting_state()
+                        if read[0]:return read
+            return [],[]
         def apply(box,goal):
             ns,values=open_gear(box)
             print("NATIVE_OPACITY_SETTING_OPEN",bool(ns),"before",values,"target",goal,flush=True)

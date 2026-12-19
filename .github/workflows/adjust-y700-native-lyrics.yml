@@ -2,7 +2,7 @@ name: Set native Melon lyrics to calendar transparency and vertical center
 on:
   push:
     branches: [verify-y700-no-dialog-2719-20261219]
-    paths: ['.github/workflows/adjust-y700-native-lyrics.yml']
+    paths: ['.github/workflows/adjust-y700-native-lyrics.yml', '.github/scripts/adjust-y700-native-lyrics.py']
 permissions:
   contents: read
 concurrency:
@@ -11,12 +11,12 @@ concurrency:
 jobs:
   adjust-device:
     runs-on: ubuntu-latest
-    timeout-minutes: 9
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: python -m pip install websocket-client
+      - run: python -m pip install websocket-client pillow
       - name: Adjust only Melon's real lyric widget and verify readback
         env:
           HA_URL: ${{ secrets.HA_URL }}
