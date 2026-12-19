@@ -217,8 +217,16 @@ def main():
                 sig=capture("od -An -N8 -tx1 "+png)
                 assert re.sub(r"\s","",sig)=="89504e470d0a1a0a","Screen bytes are not a PNG"
                 assert ok_focus()
+                assert capture("command -v openssl >/dev/null && echo OPENSSL_OK").strip()=="OPENSSL_OK","HA Terminal does not have OpenSSL"
                 cert64=base64.b64encode(cert.encode()).decode()
-                q=capture("umask 077; printf %s "+shlex.quote(cert64)+" | base64 -d > "+certfile+"; openssl cms -encrypt -binary -aes-256-gcm -outform DER -in "+png+" -out "+exportfile+" "+certfile+" && wc -c < "+exportfile,35).strip()
+                for k in range(0,len(cert64),300):
+                    capture("umask 077; printf %s "+shlex.quote(cert64[k:k+300])+(" > " if k==0 else " >> ")+certfile+".b64")
+                cert_result=capture("umask 077; base64 -d < "+certfile+".b64 > "+certfile+" && openssl x509 -noout -in "+certfile+" && echo CERT_OK")
+                assert cert_result.strip()=="CERT_OK","HA could not validate the transfer certificate"
+                q=capture("umask 077; openssl cms -encrypt -binary -aes-256-gcm -outform DER -in "+png+" -out "+exportfile+" "+certfile+" && chmod 0644 "+exportfile+" && wc -c < "+exportfile,35).strip()
+                if not q.isdigit():
+                    print("ENCRYPT_ERROR",next((x for x in ("not supported","permission denied","not found","unknown","unable to","error","can't") if x in q.lower()),"unclassified"),flush=True)
+                    q=capture("umask 077; openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "+png+" -out "+exportfile+" "+certfile+" && chmod 0644 "+exportfile+" && wc -c < "+exportfile,35).strip()
                 assert q.isdigit() and int(q)>int(size),"HA encryption step did not emit valid ciphertext"
                 assert int(q)<2700000
                 dh=capture("sha256sum "+exportfile).split()[0]
@@ -232,7 +240,7 @@ def main():
                 Path("melon-screen.cms").write_bytes(ciphertext)
                 print("MELON_SCREEN_ENCRYPTED",True,flush=True)
             finally:
-                capture("rm -f "+png+" "+certfile+" "+exportfile)
+                capture("rm -f "+png+" "+certfile+" "+certfile+".b64 "+exportfile)
 
         finally:
             if orig=="com.bo.fotoo":
