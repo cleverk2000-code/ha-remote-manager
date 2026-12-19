@@ -314,6 +314,14 @@ def main():
                             if mode in ("Asleep","Dozing","Dreaming") or display in ("OFF","DOZE"):
                                 im=observe("power-and-open",quick.replace("KEYCODE_WAKEUP","KEYCODE_POWER",1))
                                 print("POWER_FRAME_VISIBLE",visible(im),screen_state(),flush=True)
+                        def unlocked_swipe_prompt(frame):
+                            return frame.size==(2560,1600) and hashlib.sha256(frame.crop((1243,212,1337,295)).tobytes()).hexdigest()=="665841d6138e0c3cee4ba6d64a077afb5c5b3ff7853aabc2cba43fbd4a1b0f29"
+                        is_swipe=unlocked_swipe_prompt(im)
+                        print("OPEN_LOCK_GESTURE_VISIBLE",is_swipe,flush=True)
+                        if is_swipe:
+                            normal="input keyevent KEYCODE_WAKEUP; input swipe 1280 1450 1280 620 330; sleep 0.7; "+start+" >/dev/null 2>&1; "+pulse+"; sleep 0.5"
+                            im=observe("after-open-lock-gesture",normal)
+                            print("AFTER_NORMAL_LOCK_GESTURE",screen_state(),visible(im),flush=True)
                         known=screen_ok(im)
                         print("VISIBLE_EXACT_PLAY_CONTROL",known,flush=True)
                         state_before=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -100")
