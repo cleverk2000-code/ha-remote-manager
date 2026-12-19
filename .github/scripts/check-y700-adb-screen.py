@@ -229,7 +229,7 @@ def main():
                 assert digest in re.findall(r"\b[0-9a-f]{64}\b",sha),"Verified age release unavailable"
                 stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin)
                 assert "AGE_TOOL_PRESENT" in capture("test -s "+agebin+" && echo AGE_TOOL_PRESENT")
-                def screenshot(recipient, label, prepare=""):
+                def screenshot(recipient, label, prepare="", allow_fotoo=False):
                     assert screen_state()[0]!="system","Do not capture a system dialog"
                     if prepare: adb(prepare)
                     stage("umask 077; "+raw_prefix+shlex.quote("screencap -p")+" > "+png)
@@ -241,7 +241,7 @@ def main():
                     assert "89504e470d0a1a0a" in re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))
                     focused=screen_state()[0]
                     print("CAPTURED_FOREGROUND",focused,flush=True)
-                    assert focused not in ("system","fotoo")
+                    assert focused!="system" and (focused!="fotoo" or allow_fotoo)
                     stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
                     size=int(re.findall(r"(?m)^\s*(\d{2,8})\s*$",capture("wc -c < "+exportfile))[0])
                     h=re.findall(r"\b[0-9a-f]{64}\b",capture("sha256sum "+exportfile))[0]
@@ -342,17 +342,42 @@ def main():
                             native_ui=ui_playing(im)
                         active=media_active() or native_ui
                         print("MELON_NATIVE_PLAYBACK_VERIFIED",active,"pause_icon",native_ui,flush=True)
-                        if active:
-                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 2")
-                            print("HOME_PLAYBACK",media_active(),screen_state()[0],flush=True)
-                            q=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible='")
+                        def overlays(label):
+                            q=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible=|mViewVisibility=|mAppOpVisibility=|Frames:|parentFrame='")
                             w=[z for z in re.split(r"(?=^\s*Window #\d+ Window\{)",q,flags=re.M) if "com.iloen.melon" in z and z.strip().startswith("Window #")]
                             o=[z for z in w if re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",z)]
-                            print("HOME_NATIVE_WINDOW",len(o),sum("mHasSurface=true" in z for z in o),flush=True)
-                        pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after"))
+                            vis=[z for z in o if "mHasSurface=true" in z and "mAppOpVisibility=false" not in z and not re.search(r"mViewVisibility=0x(?:4|8)\b",z)]
+                            print(label,"MELON_WINDOW",len(o),"VISIBLE_SURFACE",len(vis),"FOTOO",screen_state()[0]=="fotoo",flush=True)
+                            return bool(vis)
+                        def save_cropped_fotoo(label):
+                            if screen_state()[0]!="fotoo":return
+                            enc=screenshot(recipient,label,allow_fotoo=True)
+                            data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
+                            f=Image.open(io.BytesIO(data)).convert("RGB")
+                            if f.size!=(2560,1600):return
+                            buf=io.BytesIO()
+                            f.crop((20,815,2540,1075)).save(buf,format="PNG")
+                            subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-"+label+".age"],input=buf.getvalue(),check=True,capture_output=True)
                         if active:
-                            adb(base+"frame_open; sleep 2")
-                            print("FOTOO_AFTER_NATIVE_TEST",screen_state()[0]=="fotoo",flush=True)
+                            adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
+                            home_native=overlays("HOME_CONTROL")
+                            adb(base+"frame_open; "+pulse+"; sleep 2")
+                            control_native=overlays("FOTOO_CONTROL")
+                            if control_native:save_cropped_fotoo("fotoo-control")
+                            if screen_state()[0]=="fotoo":
+                                t0=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                                adb(base+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; "+pulse+"; sleep 7")
+                                adb(base+"frame_open; "+pulse+"; sleep 1")
+                                target_native=overlays("FOTOO_NO_LRC_FIRST")
+                                m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
+                                adb(base+"frame_status; sleep 1")
+                                q=adb("logcat -d -T "+shlex.quote(t0)+" -s Y700LyricProbe:I Y700Lyrics:I Y700LyricHybrid:I '*:S' | tail -80")
+                                print("FOTOO_TARGET","퇴사할게" in m,"PLAYING","session=true playback=3" in q,
+                                    "NO_SYNC","lookup no matching synced lyrics" in q,"LRC_FOUND","lookup matched lines=" in q,flush=True)
+                                target_native=overlays("FOTOO_NO_LRC_FINAL")
+                                if target_native and "퇴사할게" in m:save_cropped_fotoo("fotoo-no-lrc")
+                        if screen_state()[0] not in ("fotoo","system"):
+                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after"))
                     finally:
                         adb("rm -f "+token)
             finally:
