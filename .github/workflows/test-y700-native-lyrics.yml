@@ -1,0 +1,22 @@
+name: Test Y700 native lyric fallback
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/test-y700-native-lyrics.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -m pip install websocket-client
+      - name: Verify native floating lyric visibility and restore permission
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/test-y700-native-lyrics.py
