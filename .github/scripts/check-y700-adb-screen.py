@@ -176,6 +176,10 @@ def main():
             locked=bool(re.search(r"(?:isKeyguardShowing|keyguardShowing|showingAndNotOccluded)[=:]\s*true",guard,re.I))
             print("KEYGUARD",locked,flush=True)
             assert not locked,"Device is locked"
+            pw=adb("dumpsys power | grep -E 'mWakefulness=|Display Power: state=' | head -4")
+            if re.search(r"(?:mWakefulness=Asleep|Display Power: state=OFF)",pw):
+                adb("input keyevent KEYCODE_WAKEUP; sleep 2")
+                print("DISPLAY_WAKE_SENT",True,flush=True)
             print("SCREEN_BEFORE",screen_state(),flush=True)
             def launch(req):
                 q=adb(req+"; sleep 2")
@@ -183,7 +187,9 @@ def main():
                 sc=screen_state()
                 print("SCREEN_AFTER",sc,flush=True)
                 return sc
-            start="am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "+mel
+            res=adb("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "+mel)
+            main_activity=re.search(r"(?m)^com\.iloen\.melon/[A-Za-z0-9_.$]+$",res)
+            start="am start -W -n "+shlex.quote(main_activity[0]) if main_activity else "monkey -p "+mel+" -c android.intent.category.LAUNCHER 1"
             state=launch(start)
             if state[0]!="melon":
                 state=launch("monkey -p "+mel+" -c android.intent.category.LAUNCHER 1")
@@ -196,40 +202,38 @@ def main():
             assert ok_focus(),"System or gallery foreground, no capture"
             print("CAPTURE_FOCUS",screen_state()[0],flush=True)
             png="/tmp/dot-melon-"+uuid.uuid4().hex+".png"
+            certfile=png+".pem"
+            exportname="dot-secure-screen-"+uuid.uuid4().hex+".cms"
+            exportdir=capture("for d in /config/www /homeassistant/www; do if test -d \"$d\" && test -w \"$d\"; then printf '%s\\n' \"$d\"; break; fi; done").strip()
+            assert exportdir in ("/config/www","/homeassistant/www"),"Existing HA static directory unavailable"
+            exportfile=exportdir+"/"+exportname
             exec_helper=helper.replace('req "shell:$4"','req "exec:$4"')
             raw="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "+shlex.quote("screencap -p")
+            cert="-----BEGIN CERTIFICATE-----\nMIIEITCCAomgAwIBAgIUb1K+aJLv039fegNN3u/1ywleNBMwDQYJKoZIhvcNAQEL\nBQAwIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwtc2NyZWVuMB4XDTI2MTIxOTA0\nMTk1NVoXDTI2MTIyMDA0MTk1NVowIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwt\nc2NyZWVuMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAlNqFp6T7H0O0\nqDqJnhkVYQLp9c7/gqm3hPv9t/zm6INRkN8Bo0a7CREh9ecQDoRhy2ljGhuVv7xK\nS8n1qKhday4USUAYculydui01gJEcPD8++MC4TsDJxwceHWJgxyo9iah4wDhToXY\nlJw7N9yx0l1K9i9GzHsCbkCFOz1wZqOmQsgL7ENFmMKc8nhh0vXdFWcfnjsJtW+f\nbjjwKeKieKTa4nb1ZbvwBqEqE2lRmOo87fh1TymNHXDxBSeQJbTIIztTVt7TN1X3\nT7LiC89iGCyV3DB8PdVWvGQL0codRMcIs197682qgS6nrX+fdS2dvBGUuXfv+7Ot\n6SiK3i4NeOPPi+fprsiQ5Hhmr2URJmFkV/GIAy8MCbA9Nfgguc+jpCiAmxPZ/JUE\n2tubeH3Jf8jH1V+eX5b0ffFMMtGN4BPZdvl0COWDwD3zej8+Z3nllLobPtWS+Hva\no6wyd2lFHpPJFh4llJHsZgPCzfQj7jqKIXsDt9LwRyNXCeEgYWGnAgMBAAGjUzBR\nMB0GA1UdDgQWBBQkwO2M6IseapUw31nljVrpVcOvhDAfBgNVHSMEGDAWgBQkwO2M\n6IseapUw31nljVrpVcOvhDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA\nA4IBgQBDP2+UkbXGxx7HBbLbvZkq4KENkZlKLlBFDMbFSB7+aBFzqZZ0cZnr4FtE\nPuDVCVkjmoNqsLp0A4UdNnf5eIk3cY0Xss3sr6cdwsRVaX+xl7eMpwcavRyBZfTv\n528oZ2P+yPVyCwN+2AMgDYR/WQ0jCY8CVB2ROY1fjc9AAWnsPlpnEwNh521UxEww\nU+xVX3b2LiFEQx/1Eyu81PdBFLrqlrLSuwJfou7kR2p+3ojrg/xnqmvjuvIEG/Ox\nyM0X2CjXGjg3KQC9rqPg+CaWRAh1X5SCSPF8IvMYS6V4kIg4ap9gbZsqfGPtwGDx\n3UrnbLejQsGM3wVa2k4Kk5aRxBAVmeLfgzHR7yavea5WkbTevhWjIgf/P1ikhp/L\nqgl04rLHUgo64p6mfzIZ9685gY7CaOKOmA57eA1WBiyZiFD3JKGybqJ5GOvDD6Bo\nOvduc2yHmawhVAZUs+F+YLBngjIE+FCv/4T42xN8bDDM8Lg7LB1GPiBLDGgD1S+P\nGDwsG94=\n-----END CERTIFICATE-----\n"
             try:
                 size=capture("umask 077; "+raw+" > "+png+"; wc -c < "+png,45).strip()
                 assert size.isdigit() and 8<int(size)<2400000,"Invalid PNG size"
-                length=int(size)
-                print("PNG_BYTES",length,flush=True)
-                def read_part(offset,count):
-                    q=capture("printf '\\nHEXBEGIN\\n'; tail -c +"+str(offset+1)+" "+png+" | head -c "+str(count)+" | od -An -v -t x1; printf 'HEXEND\\n'",30)
-                    if "HEXBEGIN" not in q or "HEXEND" not in q:return b""
-                    q=q.split("HEXBEGIN",1)[1].split("HEXEND",1)[0]
-                    rows=[row.strip() for row in q.splitlines() if re.fullmatch(r"\s*(?:[a-fA-F0-9]{2}\s*)+",row)]
-                    return bytes.fromhex(" ".join(rows))
-                parts=[]
-                for offset in range(0,length,16384):
-                    count=min(16384,length-offset)
-                    part=read_part(offset,count)
-                    if len(part)!=count:
-                        part=b"".join(read_part(offset+k,min(4096,count-k)) for k in range(0,count,4096))
-                    if len(part)!=count:
-                        print("PNG_SLICE",offset,count,len(part),flush=True)
-                        raise RuntimeError("The screen transfer did not include all bytes")
-                    parts.append(part)
-                image=b"".join(parts)
+                print("PNG_BYTES",size,flush=True)
+                sig=capture("od -An -N8 -tx1 "+png)
+                assert re.sub(r"\s","",sig)=="89504e470d0a1a0a","Screen bytes are not a PNG"
+                assert ok_focus()
+                cert64=base64.b64encode(cert.encode()).decode()
+                q=capture("umask 077; printf %s "+shlex.quote(cert64)+" | base64 -d > "+certfile+"; openssl cms -encrypt -binary -aes-256-gcm -outform DER -in "+png+" -out "+exportfile+" "+certfile+" && wc -c < "+exportfile,35).strip()
+                assert q.isdigit() and int(q)>int(size),"HA encryption step did not emit valid ciphertext"
+                assert int(q)<2700000
+                dh=capture("sha256sum "+exportfile).split()[0]
+                assert re.fullmatch(r"[a-f0-9]{64}",dh)
+                req=urllib.request.Request(origin+"/local/"+exportname,headers={"Accept":"application/octet-stream"})
+                with op.open(req,timeout=15) as response:
+                    ciphertext=response.read(int(q)+1)
+                import hashlib
+                assert len(ciphertext)==int(q) and hashlib.sha256(ciphertext).hexdigest()==dh,"Encrypted screenshot transfer did not verify"
+                from pathlib import Path
+                Path("melon-screen.cms").write_bytes(ciphertext)
+                print("MELON_SCREEN_ENCRYPTED",True,flush=True)
             finally:
-                capture("rm -f "+png)
-            assert len(image)<2400000 and image.startswith(b"\x89PNG\r\n\x1a\n")
-            assert ok_focus()
-            import subprocess
-            from pathlib import Path
-            cert="-----BEGIN CERTIFICATE-----\nMIIEITCCAomgAwIBAgIUb1K+aJLv039fegNN3u/1ywleNBMwDQYJKoZIhvcNAQEL\nBQAwIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwtc2NyZWVuMB4XDTI2MTIxOTA0\nMTk1NVoXDTI2MTIyMDA0MTk1NVowIDEeMBwGA1UEAwwVWTcwMC1lcGhlbWVyYWwt\nc2NyZWVuMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAlNqFp6T7H0O0\nqDqJnhkVYQLp9c7/gqm3hPv9t/zm6INRkN8Bo0a7CREh9ecQDoRhy2ljGhuVv7xK\nS8n1qKhday4USUAYculydui01gJEcPD8++MC4TsDJxwceHWJgxyo9iah4wDhToXY\nlJw7N9yx0l1K9i9GzHsCbkCFOz1wZqOmQsgL7ENFmMKc8nhh0vXdFWcfnjsJtW+f\nbjjwKeKieKTa4nb1ZbvwBqEqE2lRmOo87fh1TymNHXDxBSeQJbTIIztTVt7TN1X3\nT7LiC89iGCyV3DB8PdVWvGQL0codRMcIs197682qgS6nrX+fdS2dvBGUuXfv+7Ot\n6SiK3i4NeOPPi+fprsiQ5Hhmr2URJmFkV/GIAy8MCbA9Nfgguc+jpCiAmxPZ/JUE\n2tubeH3Jf8jH1V+eX5b0ffFMMtGN4BPZdvl0COWDwD3zej8+Z3nllLobPtWS+Hva\no6wyd2lFHpPJFh4llJHsZgPCzfQj7jqKIXsDt9LwRyNXCeEgYWGnAgMBAAGjUzBR\nMB0GA1UdDgQWBBQkwO2M6IseapUw31nljVrpVcOvhDAfBgNVHSMEGDAWgBQkwO2M\n6IseapUw31nljVrpVcOvhDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA\nA4IBgQBDP2+UkbXGxx7HBbLbvZkq4KENkZlKLlBFDMbFSB7+aBFzqZZ0cZnr4FtE\nPuDVCVkjmoNqsLp0A4UdNnf5eIk3cY0Xss3sr6cdwsRVaX+xl7eMpwcavRyBZfTv\n528oZ2P+yPVyCwN+2AMgDYR/WQ0jCY8CVB2ROY1fjc9AAWnsPlpnEwNh521UxEww\nU+xVX3b2LiFEQx/1Eyu81PdBFLrqlrLSuwJfou7kR2p+3ojrg/xnqmvjuvIEG/Ox\nyM0X2CjXGjg3KQC9rqPg+CaWRAh1X5SCSPF8IvMYS6V4kIg4ap9gbZsqfGPtwGDx\n3UrnbLejQsGM3wVa2k4Kk5aRxBAVmeLfgzHR7yavea5WkbTevhWjIgf/P1ikhp/L\nqgl04rLHUgo64p6mfzIZ9685gY7CaOKOmA57eA1WBiyZiFD3JKGybqJ5GOvDD6Bo\nOvduc2yHmawhVAZUs+F+YLBngjIE+FCv/4T42xN8bDDM8Lg7LB1GPiBLDGgD1S+P\nGDwsG94=\n-----END CERTIFICATE-----\\n".replace("\\n","\n")
-            Path("/tmp/y700-screen-public.pem").write_text(cert)
-            subprocess.run(["openssl","cms","-encrypt","-binary","-aes-256-gcm","-outform","DER","-out","melon-screen.cms","/tmp/y700-screen-public.pem"],input=image,check=True,capture_output=True)
-            print("MELON_SCREEN_ENCRYPTED",True,flush=True)
+                capture("rm -f "+png+" "+certfile+" "+exportfile)
+
         finally:
             if orig=="com.bo.fotoo":
                 adb(base+"frame_open; sleep 3")
