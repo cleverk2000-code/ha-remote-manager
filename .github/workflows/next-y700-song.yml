@@ -1,0 +1,19 @@
+name: Advance Melon once through Slideshow
+on:
+  push:
+    branches: [y700-next-song-20261219-dot]
+permissions:
+  contents: read
+jobs:
+  next-track:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -m pip install websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/next-y700-song.py
