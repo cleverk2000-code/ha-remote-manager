@@ -1,21 +1,20 @@
-name: Verify installed Y700 2.7.13 on actual playback
+name: Verify Melon activation and Slideshow restore
 on:
   push:
     branches: [verify-y700-2713-slideshow-20261219]
-    paths: ['.github/workflows/verify-y700-2713.yml']
+    paths: ['.github/workflows/verify-y700-restore.yml']
 permissions:
   contents: read
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: python -m pip install websocket-client
-      - name: Check playback and overlay without reinstalling
-        env:
+      - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/verify-y700-2713.py
+        run: python .github/scripts/verify-y700-restore.py
