@@ -170,7 +170,20 @@ def main():
                 q=adb("dumpsys window | grep -m1 'mCurrentFocus='")
                 return bool(re.search(r"\bcom\.iloen\.melon/",q))
             assert exact_melon_focus()
-            image=base64.b64decode(re.sub(r"\s","",adb("screencap -p | base64 -w 72",50)),validate=True)
+            png="/data/local/tmp/dot-melon-"+uuid.uuid4().hex+".png"
+            try:
+                size=adb("screencap -p "+png+" && wc -c < "+png).strip()
+                assert size.isdigit() and 0<int(size)<900000,"Invalid PNG size"
+                chunks=[]
+                for i in range((int(size)+24575)//24576):
+                    payload=adb("dd if="+png+" bs=24576 skip="+str(i)+" count=1 2>/dev/null | base64").splitlines()
+                    b64="".join(t.strip() for t in payload if re.fullmatch(r"[a-zA-Z0-9+/=]+",t.strip()))
+                    part=base64.b64decode(b64,validate=True)
+                    assert len(part)==min(24576,int(size)-i*24576),"Incorrect PNG slice size"
+                    chunks.append(part)
+                image=b"".join(chunks)
+            finally:
+                adb("rm -f "+png)
             assert len(image)<1000000 and image.startswith(b"\x89PNG\r\n\x1a\n")
             assert exact_melon_focus()
             import subprocess
