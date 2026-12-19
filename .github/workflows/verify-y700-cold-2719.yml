@@ -1,8 +1,8 @@
-name: Install and verify signed Y700 2.7.18 cold playback
+name: Install and verify signed Y700 2.7.19 cold playback
 on:
   push:
-    branches: [verify-y700-cold-2718-20261219]
-    paths: ['.github/workflows/verify-y700-cold-2718.yml', '.github/scripts/verify-y700-cold-2718.py']
+    branches: [verify-y700-no-dialog-2719-20261219]
+    paths: ['.github/workflows/verify-y700-cold-2719.yml', '.github/scripts/verify-y700-cold-2719.py']
 permissions:
   contents: read
 jobs:
@@ -17,11 +17,11 @@ jobs:
         run: |
           python - <<'PY'
           import json, os, re, urllib.request
-          url="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk/releases/tags/google-v2.7.18"
+          url="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk/releases/tags/google-v2.7.19"
           request=urllib.request.Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":"Y700-cold-exact-release"})
           with urllib.request.urlopen(request,timeout=15) as f: d=json.load(f)
-          assert d["target_commitish"]=="31cadc93ae4b61f6b6a7e0a34d8d4daab21b0cd2" and not d["draft"] and not d["prerelease"]
-          a,=[a for a in d["assets"] if a["name"]=="Y700-GoogleVoice-2.7.18.apk" and a["state"]=="uploaded"]
+          assert d["target_commitish"]=="d84b4b95b20607901f5c181af0e42ae8cb0110c1" and not d["draft"] and not d["prerelease"]
+          a,=[a for a in d["assets"] if a["name"]=="Y700-GoogleVoice-2.7.19.apk" and a["state"]=="uploaded"]
           digest=a["digest"]
           assert re.fullmatch(r"sha256:[a-f0-9]{64}",digest)
           with open(os.environ["GITHUB_ENV"],"a") as f: print("EXPECTED_APK_DIGEST="+digest,file=f)
@@ -30,13 +30,13 @@ jobs:
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/install-slideshow-2718.py
+        run: python .github/scripts/install-slideshow-2719.py
       - run: python -m pip install websocket-client pillow
       - name: Check actual first voice request and native fallback
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/verify-y700-cold-2718.py
+        run: python .github/scripts/verify-y700-cold-2719.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

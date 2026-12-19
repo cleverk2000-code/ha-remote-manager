@@ -373,8 +373,8 @@ def main():
                         log,media=observation(start_ts)
                         active="퇴사할게" in media and "session=true playback=3" in log
                         print("COLD_VOICE_TEST","퇴사할게" in media,"playing","session=true playback=3" in log,
-                            "auto_confirmed","COLD_START playback_prompt_confirmed" in log,
-                            "cold_verified","COLD_START playback_verified" in log,"cold_unverified","COLD_START not_verified" in log,
+                            "browser_verified","BROWSER_SEARCH verified=true" in log,
+                            "browser_unverified","BROWSER_SEARCH verified=false" in log,"browser_unsupported","BROWSER_SEARCH not_available" in log,
                             "foreground",screen_state(),flush=True)
                         if not active and screen_state()[0]=="melon":
                             pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after-cold-native-intent"))

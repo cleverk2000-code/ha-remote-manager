@@ -17,10 +17,10 @@ def version(status):
 x=call("status")
 v=version(x)
 print("Y700_BEFORE",v,flush=True)
-assert v in ("2.7.17","2.7.18"),"Unexpected installed version; no write"
-if v=="2.7.17":
-    y=call("install_apk",{"version":"2.7.18","confirm":True})
-    assert y.get("installed") is True and y.get("version_requested")=="2.7.18"
+assert v in ("2.7.18","2.7.19"),"Unexpected installed version; no write"
+if v=="2.7.18":
+    y=call("install_apk",{"version":"2.7.19","confirm":True})
+    assert y.get("installed") is True and y.get("version_requested")=="2.7.19"
     assert y.get("sha256")==os.environ["EXPECTED_APK_DIGEST"],"Release digest mismatch"
     print("APK_INSTALL_RESULT",True,"DIGEST_VERIFIED",True,flush=True)
 else:
@@ -28,7 +28,7 @@ else:
 for _ in range(4):
     z=call("status")
     current=version(z)
-    if current=="2.7.18" and z.get("hardware_serial")==x.get("hardware_serial"):
-        print("Y700_VERIFIED","2.7.18",flush=True);break
+    if current=="2.7.19" and z.get("hardware_serial")==x.get("hardware_serial"):
+        print("Y700_VERIFIED","2.7.19",flush=True);break
     time.sleep(2)
 else:raise RuntimeError("Y700 version read-back did not verify")
