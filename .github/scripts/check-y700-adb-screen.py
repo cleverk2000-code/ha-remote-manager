@@ -201,6 +201,52 @@ def main():
             ok_focus=lambda:screen_state()[0] in ("melon","home","other","none")
             assert ok_focus(),"System or gallery foreground, no capture"
             print("CAPTURE_FOCUS",screen_state()[0],flush=True)
+            assert screen_state()[0]=="melon","Melon not visibly in the foreground"
+            expected="가짜 아이돌"
+            def view_melon():
+                tmp="/data/local/tmp/dot-melon-ui-"+uuid.uuid4().hex+".xml"
+                q=adb("uiautomator dump --compressed "+tmp+" 2>&1 && cat "+tmp+"; rm -f "+tmp,40)
+                a=q.find("<hierarchy"); b=q.rfind("</hierarchy>")
+                if a<0 or b<a:return []
+                root=ET.fromstring(q[a:b+len("</hierarchy>")])
+                return [n for n in root.iter("node") if n.get("package")==mel]
+            nn=view_melon()
+            if not nn:nn=view_melon()
+            label=lambda n:(n.get("text") or n.get("content-desc") or "").strip()
+            title_ok=any(label(n)==expected for n in nn)
+            buttons=set()
+            for n in nn:
+                if label(n)!="재생" or n.get("enabled")=="false":continue
+                a=re.findall(r"\d+",n.get("bounds",""))
+                if len(a)==4:
+                    l,t,r,b=map(int,a)
+                    if 40<l<850 and 550<t<680 and r<890 and b<720:buttons.add(((l+r)//2,(t+b)//2))
+            if title_ok and len(buttons)!=1:
+                for n in nn:
+                    if label(n)!="재생" or n.get("enabled")=="false":continue
+                    a=re.findall(r"\d+",n.get("bounds",""))
+                    if len(a)==4:
+                        l,t,r,b=map(int,a)
+                        if 30<(l+r)//2<850 and 550<(t+b)//2<690:buttons.add(((l+r)//2,(t+b)//2))
+            print("IN_APP_CONTROL_IDENTIFIED",title_ok,len(buttons),len(nn),flush=True)
+            assert title_ok and len(buttons)==1,"Could not match the screenshot song and play button in the current UI"
+            assert screen_state()[0]=="melon"
+            x,y=buttons.pop()
+            adb(f"input tap {x} {y}; sleep 7")
+            def track_playing():
+                m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState|state=3' | head -100")
+                return expected in m and bool(re.search(r"PlaybackState\s*\{\s*state=3\b",m))
+            assert track_playing(),"The in-app play button did not start the expected song"
+            print("MELON_APP_PLAYBACK_VERIFIED",True,flush=True)
+            adb("input keyevent KEYCODE_HOME; sleep 4")
+            assert screen_state()[0] in ("home","other","none"),"Home not reached after direct playback"
+            assert track_playing(),"Playback did not continue on Home"
+            overlays=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible='")
+            melon_blocks=[z for z in re.split(r"(?=^\s*Window #\d+ Window\{)",overlays,flags=re.M) if "com.iloen.melon" in z and z.strip().startswith("Window #")]
+            shapes=[z for z in melon_blocks if re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",z)]
+            print("HOME_NATIVE_WINDOW",len(shapes),sum("mHasSurface=true" in z for z in shapes),flush=True)
+            print("HOME_SNAPSHOT",screen_state()[0],flush=True)
+
             png="/tmp/dot-melon-"+uuid.uuid4().hex+".png"
             certfile=png+".pem"
             exportname="dot-secure-screen-"+uuid.uuid4().hex+".age"
