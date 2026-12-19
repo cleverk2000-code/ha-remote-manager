@@ -157,63 +157,46 @@ def main():
             p=s[m.start():m.start()+3600] if m else ""
             states=re.findall(r"PlaybackState\s*\{\s*state\s*=\s*(\d+)",p)
             return s, bool(m), states[0] if states else "-"
-        start=adb("date '+%m-%d %H:%M:%S.000'").strip()
-        print("ENTRY_FOCUS",focus_state(),flush=True)
-        raw,track,state=sample()
-        print("ENTRY",track,state,"ACTIVE_LIST",mel in adb("cmd media_session list-sessions"),flush=True)
-        restore=False
+
         try:
-            if state!="3":
-                adb(probe+"play_current; sleep 3")
-                raw,track,state=sample()
-                log=adb("logcat -d -T "+shlex.quote(start)+" -s Y700LyricProbe:I '*:S' | tail -12")
-                print("PLAY_CURRENT",track,state,"HAS_SESSION","play_current_session=true" in log,flush=True)
-            if state!="3":
-                restore=True
-                c=adb("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "+mel)
-                m=re.search(r"(?m)^com\.iloen\.melon/[A-Za-z0-9_.$]+$",c)
-                print("EXPLICIT_LAUNCHER_FOUND",bool(m),flush=True)
-                if m:
-                    out=adb("am start -W -n "+shlex.quote(m[0])+"; sleep 3")
-                    kind=next((v for v in ("Permission Denial","SecurityException","not exist","Error","Status: ok","Warning") if v.lower() in out.lower()),"unclassified")
-                    print("EXPLICIT_LAUNCH",kind,"FOCUS",focus_state(),flush=True)
-                    if focus_state()=="MELON":
-                        if mel in adb("cmd media_session list-sessions"):
-                            adb("cmd media_session dispatch play; sleep 3")
-                        if sample()[2]!="3":
-                            xml=adb("f=/data/local/tmp/dot-y700-play.xml; uiautomator dump \"$f\" >/dev/null 2>&1; cat \"$f\"; rm -f \"$f\"")
-                            if "<?xml" in xml and "</hierarchy>" in xml:
-                                import xml.etree.ElementTree as ET
-                                candidates=set()
-                                for n in ET.fromstring(xml[xml.index("<?xml"):xml.index("</hierarchy>")+len("</hierarchy>")]).iter("node"):
-                                    if n.get("package")!=mel or n.get("clickable")!="true" or n.get("enabled")!="true":continue
-                                    if (n.get("content-desc") or n.get("text") or "").strip() not in {"재생","음악 재생","재생 버튼","Play"}:continue
-                                    a=re.findall(r"\d+",n.get("bounds",""))
-                                    if len(a)==4:
-                                        l,t,r,b=map(int,a);candidates.add(((l+r)//2,(t+b)//2))
-                                print("VISIBLE_PLAY_MATCHES",len(candidates),flush=True)
-                                if len(candidates)==1:
-                                    x,y=candidates.pop();adb(f"input tap {x} {y}; sleep 4")
+            activity=adb("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "+mel)
+            m=re.search(r"(?m)^com\.iloen\.melon/[A-Za-z0-9_.$]+$",activity)
+            assert m
+            out=adb("am start -W -n "+shlex.quote(m[0])+"; sleep 2")
+            assert focus_state()=="MELON"
+            f="/sdcard/dot-y700-verify-ui.xml"
+            result=adb("uiautomator dump --compressed "+f+" 2>&1; wc -c "+f+"; cat "+f+"; rm -f "+f,45)
+            i=result.find("<hierarchy");j=result.rfind("</hierarchy>")
+            print("UI_DIAGNOSTIC","idle_error","idle state" in result.lower(),"xml_complete",i>=0 and j>=i,"size",len(result),flush=True)
+            if i>=0 and j>=i:
+                import xml.etree.ElementTree as ET
+                root=ET.fromstring(result[i:j+len("</hierarchy>")])
+                hints={"signin":r"로그인|sign.in","permissions":r"권한|permission","network":r"네트워크|연결할 수 없|인터넷|network","consent":r"동의|약관|시작하기","play":r"재생|play","search":r"검색|search","update":r"업데이트|update","close_overlay":r"닫기|close"}
+                nodes=list(root.iter("node"))
+                txt=[" ".join((n.get("text",""),n.get("content-desc",""),n.get("resource-id",""))) for n in nodes]
+                print("UI_HINTS",{key:sum(bool(re.search(p,s,re.I)) for s in txt) for key,p in hints.items()},flush=True)
+                matches=set()
+                for n in nodes:
+                    if n.get("package")!=mel or n.get("clickable")!="true" or n.get("enabled")!="true": continue
+                    label=(n.get("content-desc") or n.get("text") or "").strip()
+                    if label not in {"재생","음악 재생","재생 버튼","Play"}: continue
+                    v=re.findall(r"\d+",n.get("bounds",""))
+                    if len(v)==4:
+                        a,b,c,d=map(int,v);matches.add(((a+c)//2,(b+d)//2))
+                print("UNIQUE_SAFE_PLAY",len(matches)==1,flush=True)
+                if len(matches)==1:
+                    x,y=matches.pop()
+                    adb(f"input tap {x} {y}; sleep 4")
             raw,track,state=sample()
-            print("PLAY_BEFORE_RESTORE",track,state,flush=True)
+            print("SESSION_BEFORE_RESTORE",track,state,flush=True)
         finally:
-            if restore:adb(probe+"frame_open; sleep 4")
-        raw,track,state=sample(); f=focus_state()
-        print("AFTER_RESTORE",f,track,state,flush=True)
-        if state=="3" and f=="FOTOO":
-            for marker,phrase,title in [("IU","아이유 밤편지 틀어 줘","밤편지"),("SOYEON","멜론에서 소연의 퇴사할게요 틀어 줘","퇴사할게")]:
-                since=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                adb(probe+"command --es phrase "+shlex.quote(phrase)+"; sleep 9")
-                adb("sleep 8")
-                raw,mel_session,st=sample()
-                l=adb("logcat -d -T "+shlex.quote(since)+" -s Y700LyricHybrid:I Y700Lyrics:I Y700Melon:I '*:S' | tail -90")
-                w=adb("dumpsys SurfaceFlinger --list | grep -Ei 'Slideshow Lyrics|FloatingLyric|FloatLyric'")
-                print(marker,"TITLE",title in raw,"PLAYING",st=="3","FOTOO",focus_state()=="FOTOO","FIVE", "lyric slots=5" in l,"MISSING","lookup no matching synced lyrics" in l,"MASK","native_window=true covers=true" in l,"LRC_WIN","Slideshow Lyrics" in w,"NATIVE_WIN",bool(re.search(r"FloatingLyric|FloatLyric",w,re.I)),flush=True)
+            adb(probe+"frame_open; sleep 4")
+        raw,track,state=sample();print("SESSION_AFTER_RESTORE",focus_state(),track,state,flush=True)
     finally:
-        if term: term.close()
+        if term:term.close()
         sock.close()
 if __name__=="__main__":
-    try:main()
+    try: main()
     except Exception as e:
         print("FAILED",type(e).__name__,"line",__import__("traceback").extract_tb(e.__traceback__)[-1].lineno,flush=True)
         sys.exit(1)

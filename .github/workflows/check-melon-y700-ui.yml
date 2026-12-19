@@ -1,14 +1,14 @@
-name: Verify Melon activation and Slideshow restore
+name: Identify Y700 Melon UI playback blocker
 on:
   push:
     branches: [verify-y700-2713-slideshow-20261219]
-    paths: ['.github/workflows/verify-y700-restore.yml']
+    paths: ['.github/workflows/check-melon-y700-ui.yml']
 permissions:
   contents: read
 jobs:
-  verify:
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,4 +17,4 @@ jobs:
       - env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
-        run: python .github/scripts/verify-y700-restore.py
+        run: python .github/scripts/check-melon-y700-ui.py
