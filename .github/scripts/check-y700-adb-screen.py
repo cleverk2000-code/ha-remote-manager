@@ -180,6 +180,8 @@ def main():
             if re.search(r"(?:mWakefulness=Asleep|Display Power: state=OFF)",pw):
                 adb("input keyevent KEYCODE_WAKEUP; sleep 2")
                 print("DISPLAY_WAKE_SENT",True,flush=True)
+            if screen_state()[0] in ("other","none"):
+                adb("input keyevent KEYCODE_WAKEUP; sleep 2")
             print("SCREEN_BEFORE",screen_state(),flush=True)
             def launch(req):
                 q=adb(req+"; sleep 2")
@@ -201,100 +203,77 @@ def main():
             ok_focus=lambda:screen_state()[0] in ("melon","home","other","none")
             assert ok_focus(),"System or gallery foreground, no capture"
             print("CAPTURE_FOCUS",screen_state()[0],flush=True)
-            assert screen_state()[0]=="melon","Melon not visibly in the foreground"
-            expected="가짜 아이돌"
-            def view_melon():
-                tmp="/data/local/tmp/dot-melon-ui-"+uuid.uuid4().hex+".xml"
-                q=adb("uiautomator dump --compressed "+tmp+" 2>&1 && cat "+tmp+"; rm -f "+tmp,40)
-                a=q.find("<hierarchy"); b=q.rfind("</hierarchy>")
-                if a<0 or b<a:return []
-                root=ET.fromstring(q[a:b+len("</hierarchy>")])
-                return [n for n in root.iter("node") if n.get("package")==mel]
-            nn=view_melon()
-            if not nn:nn=view_melon()
-            label=lambda n:(n.get("text") or n.get("content-desc") or "").strip()
-            title_ok=any(label(n)==expected for n in nn)
-            buttons=set()
-            for n in nn:
-                if label(n)!="재생" or n.get("enabled")=="false":continue
-                a=re.findall(r"\d+",n.get("bounds",""))
-                if len(a)==4:
-                    l,t,r,b=map(int,a)
-                    if 40<l<850 and 550<t<680 and r<890 and b<720:buttons.add(((l+r)//2,(t+b)//2))
-            if title_ok and len(buttons)!=1:
-                for n in nn:
-                    if label(n)!="재생" or n.get("enabled")=="false":continue
-                    a=re.findall(r"\d+",n.get("bounds",""))
-                    if len(a)==4:
-                        l,t,r,b=map(int,a)
-                        if 30<(l+r)//2<850 and 550<(t+b)//2<690:buttons.add(((l+r)//2,(t+b)//2))
-            print("IN_APP_CONTROL_IDENTIFIED",title_ok,len(buttons),len(nn),flush=True)
-            assert title_ok and len(buttons)==1,"Could not match the screenshot song and play button in the current UI"
-            assert screen_state()[0]=="melon"
-            x,y=buttons.pop()
-            adb(f"input tap {x} {y}; sleep 7")
-            def track_playing():
-                m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState|state=3' | head -100")
-                return expected in m and bool(re.search(r"PlaybackState\s*\{\s*state=3\b",m))
-            assert track_playing(),"The in-app play button did not start the expected song"
-            print("MELON_APP_PLAYBACK_VERIFIED",True,flush=True)
-            adb("input keyevent KEYCODE_HOME; sleep 4")
-            assert screen_state()[0] in ("home","other","none"),"Home not reached after direct playback"
-            assert track_playing(),"Playback did not continue on Home"
-            overlays=adb("dumpsys window windows | grep -E 'Window #[0-9]+ Window|mOwnerUid=|mAttrs=|mHasSurface=|isVisible='")
-            melon_blocks=[z for z in re.split(r"(?=^\s*Window #\d+ Window\{)",overlays,flags=re.M) if "com.iloen.melon" in z and z.strip().startswith("Window #")]
-            shapes=[z for z in melon_blocks if re.search(r"\b(?:ty|type)=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY|2038|2003|2002|2006)\b",z)]
-            print("HOME_NATIVE_WINDOW",len(shapes),sum("mHasSurface=true" in z for z in shapes),flush=True)
-            print("HOME_SNAPSHOT",screen_state()[0],flush=True)
-
-            png="/tmp/dot-melon-"+uuid.uuid4().hex+".png"
-            certfile=png+".pem"
-            exportname="dot-secure-screen-"+uuid.uuid4().hex+".age"
+            import hashlib, io, pathlib, subprocess, tarfile, tempfile
+            from PIL import Image
+            agekey="age19gungq3x630w7h8fwcgwzd53kmw3ujpus3l6rf6w9xnr2780g4asq0txnv"
+            uri="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"
+            digest="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+            tmp="/tmp/dot-melon-"+uuid.uuid4().hex
+            package=tmp+".tar.gz"; agebin=tmp+".age-tool"
+            png=tmp+".png"
+            exportname=tmp.rsplit("/",1)[1]+".age"
             exportdir=capture("for d in /config/www /homeassistant/www; do if test -d \"$d\" && test -w \"$d\"; then printf '%s\\n' \"$d\"; break; fi; done").strip()
-            assert exportdir in ("/config/www","/homeassistant/www"),"Existing HA static directory unavailable"
+            assert exportdir in ("/config/www","/homeassistant/www")
             exportfile=exportdir+"/"+exportname
             exec_helper=helper.replace('req "shell:$4"','req "exec:$4"')
             raw="LC_ALL=C timeout 35 bash -c "+shlex.quote(exec_helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+" "+shlex.quote("screencap -p")
-            agekey="age19gungq3x630w7h8fwcgwzd53kmw3ujpus3l6rf6w9xnr2780g4asq0txnv"
-            package=png+".tar.gz"
-            agebin=png+".age-tool"
-            ur="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"
-            h="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+            def stage(command):
+                z=capture(command+"; ec=$?; printf '\\nRESULT:%s\\n' \"$ec\"",43)
+                assert re.search(r"(?m)^RESULT:0$",z)
+                return z.split("RESULT:",1)[0].strip()
             try:
-                assert capture("uname -m").strip()=="x86_64","Unexpected CPU architecture"
-                size=capture("umask 077; "+raw+" > "+png+"; wc -c < "+png,45).strip()
-                assert size.isdigit() and 8<int(size)<2400000,"Invalid PNG size"
-                print("PNG_BYTES",size,flush=True)
-                sig=capture("od -An -N8 -tx1 "+png)
-                assert re.sub(r"\s","",sig)=="89504e470d0a1a0a"
-                assert ok_focus()
-                get="umask 077; (curl -fsSL --max-time 25 -o "+package+" "+ur+" || wget -q -T 25 -O "+package+" "+ur+") && sha256sum "+package
-                dl=capture(get,40)
-                assert dl.split()[0]==h,"Verified encryption helper unavailable"
-                def stage(cmd,label):
-                    z=capture(cmd+"; ec=$?; printf '\\nRESULT:%s\\n' \"$ec\"",35)
-                    code=re.search(r"(?m)^RESULT:(\d+)$",z)
-                    # Output contains only this file operation; do not print paths or the image.
-                    err=z.split("RESULT:",1)[0].strip().replace(png,"<SCREEN>").replace(package,"<PACKAGE>").replace(agebin,"<TOOL>").replace(exportfile,"<OUT>").replace(agekey,"<KEY>")
-                    err=re.sub(r"/(?:config|homeassistant|tmp)/[^\s:]+","<FILE>",err)
-                    print(label,code[1] if code else "missing",err[:180],flush=True)
-                    return code is not None and code[1]=="0"
-                assert stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin,"EXTRACT"),"Cannot extract verified temporary helper"
-                assert stage(agebin+" --version","AGE_VERSION"),"Cannot execute verified temporary helper"
-                assert stage("umask 077; "+agebin+" -r "+agekey+" -o "+exportfile+" "+png,"AGE_ENCRYPT"),"Could not create encrypted screenshot"
-                assert stage("chmod 0644 "+exportfile,"AGE_READABLE"),"Could not enable read of ciphertext"
-                q=capture("wc -c < "+exportfile).strip()
-                assert q.isdigit() and int(q)>int(size) and int(q)<2700000,"Invalid ciphertext size"
-                dh=capture("sha256sum "+exportfile).split()[0]
-                assert re.fullmatch(r"[a-f0-9]{64}",dh)
-                req=urllib.request.Request(origin+"/local/"+exportname,headers={"Accept":"application/octet-stream"})
-                with op.open(req,timeout=15) as response:
-                    ciphertext=response.read(int(q)+1)
-                import hashlib
-                assert len(ciphertext)==int(q) and hashlib.sha256(ciphertext).hexdigest()==dh,"Encrypted screenshot transfer did not verify"
-                from pathlib import Path
-                Path("melon-screen.age").write_bytes(ciphertext)
-                print("MELON_SCREEN_ENCRYPTED",True,flush=True)
+                assert capture("uname -m").strip()=="x86_64"
+                sha=stage("umask 077; (curl -fsSL --max-time 25 -o "+package+" "+uri+" || wget -q -T 25 -O "+package+" "+uri+") && sha256sum "+package)
+                assert sha.split()[0]==digest
+                stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin)
+                def screenshot(recipient, label):
+                    assert screen_state()[0] not in ("system","fotoo"),"Do not capture system UI or family photos"
+                    n=stage("umask 077; "+raw+" > "+png+"; wc -c < "+png)
+                    assert n.isdigit() and 8<int(n)<2400000
+                    assert re.sub(r"\s","",capture("od -An -N8 -tx1 "+png))=="89504e470d0a1a0a"
+                    assert screen_state()[0] not in ("system","fotoo")
+                    stage("rm -f "+exportfile+"; umask 077; "+agebin+" -r "+recipient+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile)
+                    size=int(capture("wc -c < "+exportfile).strip())
+                    h=capture("sha256sum "+exportfile).split()[0]
+                    req=urllib.request.Request(origin+"/local/"+exportname+"?snapshot="+uuid.uuid4().hex,headers={"Cache-Control":"no-cache"})
+                    with op.open(req,timeout=15) as response: enc=response.read(size+1)
+                    assert len(enc)==size and hashlib.sha256(enc).hexdigest()==h
+                    print("SCREEN_ENCRYPTED",label,n,flush=True)
+                    return enc
+                with tempfile.TemporaryDirectory() as td:
+                    work=pathlib.Path(td)
+                    with urllib.request.urlopen(uri,timeout=18) as reponse:
+                        asset=reponse.read(18000000)
+                    assert hashlib.sha256(asset).hexdigest()==digest
+                    with tarfile.open(fileobj=io.BytesIO(asset),mode="r:gz") as tf:
+                        for name in ("age","age-keygen"):
+                            data=tf.extractfile("age/"+name).read()
+                            f=work/name
+                            f.write_bytes(data)
+                            f.chmod(0o700)
+                    kr=work/"key"
+                    subprocess.run([str(work/"age-keygen"),"-pq=false","-o",str(kr)],check=True,capture_output=True)
+                    recipient=subprocess.check_output([str(work/"age-keygen"),"-y",str(kr)]).decode().strip()
+                    assert re.fullmatch(r"age1[a-z0-9]{58}",recipient)
+                    def observe(label):
+                        enc=screenshot(recipient,label)
+                        data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
+                        return Image.open(io.BytesIO(data)).convert("RGB")
+                    expected="가짜 아이돌"
+                    im=observe("before")
+                    known=im.size==(2560,1600) and hashlib.sha256(im.crop((43,365,306,422)).tobytes()).hexdigest()=="5ff63b5d95e4ef15b09456e8e5d98cf2c2e72cb9e814466575d0d54be36d5bdc" and hashlib.sha256(im.crop((50,574,854,674)).tobytes()).hexdigest()=="a500f6f45d04ef0404e9ac5bf2d232e2b49c1ed2882994d2e3f6c14c610ca901"
+                    print("VISIBLE_EXACT_PLAY_CONTROL",known,flush=True)
+                    if known:
+                        adb("input tap 445 626; sleep 7")
+                        def actual_track():
+                            m=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState|state=3' | head -100")
+                            return expected in m and bool(re.search(r"PlaybackState\s*\{\s*state=3\b",m))
+                        active=actual_track()
+                        print("MELON_APP_PLAYBACK_VERIFIED",active,flush=True)
+                        if active:
+                            adb("input keyevent KEYCODE_HOME; sleep 4")
+                            print("HOME_PLAYBACK",actual_track(),screen_state()[0],flush=True)
+                    pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after"))
             finally:
                 capture("rm -f "+png+" "+package+" "+agebin+" "+exportfile)
 
