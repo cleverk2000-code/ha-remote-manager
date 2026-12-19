@@ -143,53 +143,36 @@ def main():
                 found=True;break
         assert found,"No verified tablet ADB server from HA terminal"
         print("ADB_TARGET_VERIFIED",flush=True)
-        def mode():
-            s=adb("cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW")
-            m=re.search(r"SYSTEM_ALERT_WINDOW:\s*(allow|ignore|deny|default|foreground)",s)
-            return m.group(1) if m else "unknown"
-        def media():
-            s=adb("dumpsys media_session | grep -A 28 -B 2 'package=com.iloen.melon'")
-            m=re.search(r"PlaybackState\s*\{\s*state=(-?\d+)",s)
-            return int(m.group(1)) if m else -1
-        windows_cmd="dumpsys window windows | grep -E 'Window #[0-9]+|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen='"
-        def windows(s=None):
-            if s is None:s=adb(windows_cmd)
-            blocks=re.split(r"(?=Window #\d+)",s)
-            candidate=[b for b in blocks if "com.iloen.melon" in b and re.search(r"ty=(?:APPLICATION_OVERLAY|SYSTEM_ALERT|PHONE|SYSTEM_OVERLAY)|type=2038",b)]
-            def visible(b):
-                return ("mAppOpVisibility=false" not in b and "mHasSurface=false" not in b and "isVisible=false" not in b and "mViewVisibility=0x8" not in b and "mViewVisibility=0x4" not in b and ("isVisible=true" in b or "mHasSurface=true" in b or "mViewVisibility=0x0" in b))
-            return len(candidate),sum(visible(b) for b in candidate),any("Slideshow Lyrics" in b for b in blocks)
-        def stat(label):
-            w=windows(); print(label,"mode",mode(),"melon_overlay_windows",w[0],"visible",w[1],"lrc_window",w[2],"media_state",media(),flush=True)
-            return w
 
-
-        def pause(seconds):
-            end=time.monotonic()+seconds
-            while time.monotonic()<end:
-                term.ping()
-                time.sleep(min(2,max(0,end-time.monotonic())))
-
-        for attempt in range(12):
-            original=mode();state=media();before=windows()
-            print("SNAPSHOT",attempt+1,"permission",original,"media",state,"native_windows",before[0],"native_visible",before[1],"LRC",before[2],flush=True)
-            if original=="allow" and before[1]>0:
-                restore="cmd appops set --user current com.iloen.melon SYSTEM_ALERT_WINDOW allow"
-                block="cmd appops set --user current com.iloen.melon SYSTEM_ALERT_WINDOW ignore"
-                cmd="trap '"+restore+"' 0 1 2 15; "+block+" && sleep 2; echo Y7BLOCKED; "+windows_cmd+"; "+restore+"; sleep 3; echo Y7RESTORED; "+windows_cmd+"; trap - 0 1 2 15"
-                try:
-                    result=adb(cmd,50)
-                    hid,ret=result.split("Y7BLOCKED",1)[1].split("Y7RESTORED",1)
-                    hidden=windows(hid);after=windows(ret)
-                    print("BLOCKED",hidden,"RESTORED",after,"MEDIA_END",media(),flush=True)
-                    print("TOGGLE_WORKED",before[1]>0 and hidden[1]==0 and after[1]>0,"PERMISSION_RESTORED",mode()==original,flush=True)
-                finally:
-                    if mode()!=original:adb(restore)
-                break
-            # Send actual terminal traffic, not only websocket pings.
-            time.sleep(2);capture("true")
-        else:
-            print("NO_VISIBLE_MELON_NATIVE_OVERLAY",flush=True)
+        # Read-only surface diagnostic; never write appops or Melon settings.
+        # Keep the output in memory; publish only window type, visibility, bounds and relative ordering.
+        raw=adb("echo Y7PERM; cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7MEDIA; dumpsys media_session | grep -A 28 -B 2 'package=com.iloen.melon'; echo Y7WINS; dumpsys window windows | grep -E 'Window #[0-9]+|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mFrame\\b|mLayer=|mBaseLayer=|mSurfaceLayer='; echo Y7DISPLAY; wm size",45)
+        perm,rest=raw.split("Y7PERM",1)[1].split("Y7MEDIA",1)
+        med,rest=rest.split("Y7WINS",1)
+        wins,disp=rest.split("Y7DISPLAY",1)
+        m=re.search(r"SYSTEM_ALERT_WINDOW:\s*(allow|ignore|deny|default|foreground)",perm)
+        state=re.search(r"PlaybackState\s*\{\s*state=(-?\d+)",med)
+        dims=re.findall(r"(\d+)x(\d+)",disp)
+        print("MELON_PERMISSION",m.group(1) if m else "unknown","MEDIA_STATE",state.group(1) if state else "not_detected","DISPLAY",dims[-1] if dims else "unknown",flush=True)
+        blocks=re.split(r"(?=Window #\d+)",wins)
+        print("WINDOW_BLOCKS",len(blocks)-1,flush=True)
+        def details(block,kind,order):
+            typ=re.search(r"ty=([A-Z_0-9]+)",block)
+            visible=not re.search(r"mAppOpVisibility=false|mHasSurface=false|isVisible=false|isOnScreen=false|mViewVisibility=0x[48]",block) and bool(re.search(r"isVisible=true|isOnScreen=true|mHasSurface=true|mViewVisibility=0x0",block))
+            frames=re.findall(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",block)
+            print("WINDOW",kind,"order",order,"type",typ.group(1) if typ else "unknown","visible",visible,"frame",frames[:2],flush=True)
+            return visible
+        native=[];lrc=[]
+        for order,block in enumerate(blocks[1:],1):
+            if "com.iloen.melon" in block:
+                typ=re.search(r"ty=([A-Z_0-9]+)",block)
+                if typ and typ.group(1) in ("APPLICATION_OVERLAY","SYSTEM_ALERT","PHONE","SYSTEM_OVERLAY","2038"):
+                    native.append(order); details(block,"MELON_NATIVE",order)
+                else: details(block,"MELON_OTHER",order)
+            if "Slideshow Lyrics" in block:
+                lrc.append(order);details(block,"LRC",order)
+        print("NATIVE_WINDOW_COUNT",len(native),"LRC_WINDOW_COUNT",len(lrc),"LRC_ABOVE_NATIVE",bool(native and lrc and min(lrc)<min(native)),flush=True)
+        print("PERMISSION_UNCHANGED",True,flush=True)
     finally:
         if term: term.close()
         sock.close()
