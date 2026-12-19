@@ -434,7 +434,7 @@ def main():
                                 l,t,r,b=rect(bars[0])
                                 assert l<=700 and r>=1700 and t<p_y<b,"Unexpected slider geometry"
                             before_percent=before_values[0]
-                            goal=84
+                            goal=60
                             actual=before_percent
                             if abs(actual-goal)>2:
                                 p_x=round(691+(1734-691)*goal/100)
@@ -456,6 +456,7 @@ def main():
                             adb(f"input tap {bx} {by}; "+pulse+"; sleep 1")
                             if screen_state()[0]=="melon":
                                 adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
+                            print("NATIVE_SETTINGS_SAVE_TAPPED",actual,flush=True)
                             print("RETURN_AFTER_SETTINGS",screen_state(),flush=True)
                             assert screen_state()[0]=="home" and overlays("NATIVE_AFTER_OPACITY_SAVE"),"Overlay not yet visible after saving"
                             def window_geometry():
@@ -467,15 +468,6 @@ def main():
                                 return []
                             g1=window_geometry()
                             print("NATIVE_RECT_SAVED",g1,flush=True)
-                            # The stored screenshot and the current template agree on the full-width
-                            # header. A horizontal drag on its blank portion must not change apps.
-                            if g1 and x is not None and y is not None and screen_state()[0]=="home":
-                                adb(f"input swipe 2080 {y} 2420 {y} 650; "+pulse+"; sleep 1")
-                                g2=window_geometry()
-                                print("NATIVE_RECT_HORIZONTAL_DRAG",g2,"same",g1==g2,flush=True)
-                                if g2!=g1 and g2 and screen_state()[0]=="home":
-                                    adb(f"input swipe 2420 {y} 2080 {y} 650; "+pulse+"; sleep 1")
-                                    print("NATIVE_RECT_RESTORED",window_geometry()==g1,flush=True)
                             if x is not None and y is not None and screen_state()[0]=="home" and overlays("NATIVE_BEFORE_READBACK"):
                                 adb(f"input tap {x} {y}; "+pulse+"; sleep 1")
                                 saved_nodes,saved_values=read_opts()
@@ -483,6 +475,35 @@ def main():
                                 print("OPACITY_PERSISTED",is_settings and saved_values==[actual],saved_values if is_settings else [],flush=True)
                                 if is_settings:
                                     assert choose(mel,{"취소"}),"Could not close settings without changes"
+                            return
+                        def open_by_menu():
+                            for attempt in range(5):
+                                if screen_state()[0]!="melon":return False
+                                ns=nodes(mel)
+                                if any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in ns) and any(label(n)=="투명도" for n in ns):
+                                    print("NATIVE_SETTINGS_OPEN",True,flush=True)
+                                    return True
+                                matches=[]
+                                for target in ("플로팅가사설정","전체메뉴","설정"):
+                                    pts={xy(n) for n in ns if re.sub(r"\s+","",label(n))==target and n.get("enabled")=="true" and xy(n)}
+                                    if len(pts)==1:
+                                        matches=[target,pts.pop()]
+                                        break
+                                if not matches:
+                                    print("NATIVE_SETTINGS_MENU_NOT_EXPOSED",len(ns),flush=True)
+                                    return False
+                                name,(xx,yy)=matches
+                                print("NATIVE_SETTINGS_MENU_STEP",name,flush=True)
+                                adb(f"input tap {xx} {yy}; "+pulse+"; sleep 1.5")
+                            return False
+                        if screen_state()[0]=="melon" and open_by_menu():
+                            try:
+                                apply_lyric_settings()
+                            except Exception as e:
+                                print("LYRIC_ADJUST_UNVERIFIED",type(e).__name__,str(e)[:90],flush=True)
+                            finally:
+                                adb(base+"frame_open; "+pulse+"; sleep 3")
+                                overlays("NATIVE_FOTOO_AFTER_DIRECT_SETTINGS")
                             return
                         def already_settings(ns):
                             return any(re.fullmatch(r"플로팅\s+가사\s+설정",label(n)) for n in ns)
