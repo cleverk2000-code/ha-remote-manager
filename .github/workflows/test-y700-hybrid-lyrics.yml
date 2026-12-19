@@ -1,0 +1,42 @@
+name: Install signed Y700 2.7.13 and check hybrid lyrics in Slideshow
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/test-y700-hybrid-lyrics.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  install-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Wait for the exact signed versioned release
+        env:
+          EXPECTED_COMMIT: 03cdb9f5236b6b92f45107adb1afca476684862d
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request, urllib.error, os, re
+          url="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk/releases/tags/google-v2.7.13"
+          for i in range(36):
+              try:
+                  r=urllib.request.Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":"Y700-signed-release-check"})
+                  with urllib.request.urlopen(r,timeout=8) as f: d=json.load(f)
+                  assert d["target_commitish"]==os.environ["EXPECTED_COMMIT"],"Unexpected release commit"
+                  assert not d["draft"] and not d["prerelease"]
+                  if any(a["name"]=="Y700-GoogleVoice-2.7.13.apk" and re.fullmatch(r"sha256:[a-f0-9]{64}",a.get("digest") or "") and a["state"]=="uploaded" for a in d["assets"]):
+                      print("EXACT_SIGNED_RELEASE_READY",flush=True);break
+              except urllib.error.HTTPError as e:
+                  if e.code!=404: raise
+              time.sleep(10)
+          else: raise RuntimeError("Exact signed release not available")
+          PY
+      - run: python -m pip install websocket-client
+      - name: Install and verify actual LRC and Melon fallback
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python .github/scripts/test-y700-hybrid-lyrics.py
