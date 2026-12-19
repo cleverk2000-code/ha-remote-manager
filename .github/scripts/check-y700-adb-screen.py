@@ -525,17 +525,26 @@ def main():
                         try:
                             if (is_test or idle) and target and (direct_requested or playing=="3"):
                                 adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 2")
-                                if overlays("LAYOUT_NATIVE_HOME") and screen_state()[0]=="home":
-                                    inspect_lyric_gear()
-                                elif playing!="3" and direct_requested and screen_state()[0]=="home":
-                                    adb("input keyevent KEYCODE_MEDIA_PLAY; "+pulse+"; sleep 2")
-                                    if overlays("LAYOUT_RESUMED_NATIVE_HOME") and screen_state()[0]=="home":
+                                for attempt in range(5):
+                                    sc=screen_state()
+                                    print("LAYOUT_HOME_FOCUS",sc,flush=True)
+                                    if sc[0]=="home" and overlays("LAYOUT_NATIVE_HOME"):
                                         inspect_lyric_gear()
+                                        break
+                                    if sc[0] in ("melon","fotoo"):
+                                        adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 1")
+                                    else:
+                                        time.sleep(1.5)
+                                    if attempt==1 and playing!="3" and direct_requested and screen_state()[0]=="home":
+                                        adb("input keyevent KEYCODE_MEDIA_PLAY; "+pulse+"; sleep 2")
                         except Exception as e:
                             print("LYRIC_ADJUST_UNVERIFIED",type(e).__name__,str(e)[:90],flush=True)
                         finally:
-                            adb(base+"frame_open; "+pulse+"; sleep 1")
+                            adb(base+"frame_open; "+pulse+"; sleep 3")
+                            if screen_state()[0]!="fotoo":
+                                adb(base+"frame_open; "+pulse+"; sleep 3")
                             overlays("FOTOO_AFTER_LAYOUT")
+                            print("FOTOO_END_FOCUS",screen_state(),flush=True)
                             belongs,state=playing_probe()
                             if (is_test or idle) and belongs and state=="3":
                                 adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 1")
