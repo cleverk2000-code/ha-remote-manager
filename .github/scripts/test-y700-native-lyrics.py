@@ -58,7 +58,7 @@ def main():
         term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
         term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
         def send(line):
-            assert len(line)<=900 and "\r" not in line and "\n" not in line
+            assert len(line)<=2500 and "\r" not in line and "\n" not in line
             term.send_binary(b"0"+line.encode("ascii")+b"\r")
         def wait(mark,timeout=35):
             deadline=time.monotonic()+timeout; buf=b""
@@ -86,10 +86,17 @@ def main():
                 if len(buf)>1500000: raise RuntimeError("Terminal response exceeded limit")
                 if end.encode() in buf:
                     data=buf.split(start.encode(),1)[1].split(end.encode(),1)[0]
-                    return base64.b64decode(re.sub(rb"\s+",b"",data),validate=True).decode(errors="replace")
+                    data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
+                    data=re.sub(rb"\x1b\][^\x07]*(?:\x07|\x1b\\)",b"",data)
+                    data=re.sub(rb"[\x00-\x20\x7f]",b"",data)
+                    try: return base64.b64decode(data,validate=True).decode(errors="replace")
+                    except Exception:
+                        print("CAPTURE_DECODE_ERROR_LENGTH",len(data),"NON_BASE64_BYTES",sum(v not in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=" for v in data),flush=True)
+                        raise
             raise RuntimeError("Terminal capture timed out")
         send("stty -echo; printf '\\nY7%s\\n' ECHO_OFF")
         wait("Y7ECHO_OFF")
+        print("TERMINAL_READY",flush=True)
         view=capture("awk '/^y700adb:/{f=1;print;next} f&&/^[^[:space:]#]/{exit} f&&/^[[:space:]]+(adb_host|adb_port):/{print}' /config/configuration.yaml")
         m=re.search(r"^y700adb:\s*!include\s+([A-Za-z0-9_./-]+)",view,re.M)
         if m:
@@ -181,5 +188,5 @@ def main():
 if __name__=="__main__":
     try: main()
     except Exception as exc:
-        print("FAILED",type(exc).__name__,flush=True)
+        print("FAILED",type(exc).__name__, "line", __import__("traceback").extract_tb(exc.__traceback__)[-1].lineno,flush=True)
         sys.exit(1)
