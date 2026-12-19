@@ -191,11 +191,11 @@ def main():
             return
         probe("frame_open")
         adb("sleep 3; echo Y7DONE")
-        def observe(label):
+        def observe(label,start):
             focus=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='; echo Y7DONE")
             fotoo="com.bo.fotoo" in focus
             print(label,"FOTOO_FOCUS",fotoo,flush=True)
-            raw=adb("logcat -d -t 1800 | grep -E 'Y700Lyrics|Y700LyricHybrid|Y700LyricProbe|TRACK_VERIFIED|PROBE command' | tail -100; echo Y7DONE")
+            raw=adb("logcat -d -T "+shlex.quote(start)+" | grep -E 'Y700Lyrics|Y700LyricHybrid|Y700LyricProbe|TRACK_VERIFIED|PROBE command' | tail -100; echo Y7DONE")
             for ln in raw.splitlines():
                 m=re.search(r"(?:lookup matched lines=\d+|lookup no matching synced lyrics|lookup error=\w+|overlay visible: lyric slots=\d+ populated=\d+|overlay attach failed=\w+|LRC priority trusted=(?:true|false) native_window=(?:true|false) covers=(?:true|false)|native fallback active|PROBE command ok=(?:true|false) destination=\w+)",ln)
                 if m: print(label,"LOG",m.group(0),flush=True)
@@ -214,7 +214,9 @@ def main():
             sf=adb("dumpsys SurfaceFlinger --list | grep -E 'com.iloen.melon|Slideshow Lyrics|FloatingLyrics|FloatLyric' | head -40; echo Y7DONE")
             print(label,"SURFACE_NATIVE_CANDIDATES",sum("com.iloen.melon" in l or "FloatingLyrics" in l or "FloatLyric" in l for l in sf.splitlines()),"SURFACE_EXPLICIT_FLOAT",sum(bool(re.search(r"float|lyric",l,re.I)) and "Slideshow Lyrics" not in l for l in sf.splitlines()),"SURFACE_LRC",sum("Slideshow Lyrics" in l for l in sf.splitlines()),flush=True)
         def test(label,phrase):
-            # Avoid clearing logs; separate observation via the fixed test command and current status.
+            # Capture only logs after this test began, without clearing the device log.
+            start=adb("date '+%m-%d %H:%M:%S.000'").splitlines()[0].strip()
+            assert re.fullmatch(r"\d\d-\d\d \d\d:\d\d:\d\d\.000",start),"Unexpected device timestamp"
             probe("command",phrase)
             for _ in range(5):
                 adb("sleep 5; echo Y7DONE")
@@ -223,7 +225,10 @@ def main():
             for _ in range(4):
                 adb("sleep 5; echo Y7DONE")
             status_check()
-            observe(label)
+            observe(label,start)
+            media=adb("dumpsys media_session | grep -E 'description=|metadata:|state=PlaybackState' | head -100; echo Y7DONE")
+            wanted=("좋은 날","아이유") if label=="LRC" else ("퇴사할게","소연")
+            print(label,"EXPECTED_TITLE_IN_SESSION",wanted[0] in media,"EXPECTED_ARTIST_IN_SESSION",wanted[1] in media,flush=True)
         test("LRC","아이유의 좋은 날 틀어 줘")
         test("NATIVE","멜론에서 소연의 퇴사할게요 틀어 줘")
         perm=adb("cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7DONE")
