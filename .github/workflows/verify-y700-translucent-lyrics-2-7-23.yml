@@ -1,0 +1,52 @@
+name: Verify complete translucent lyrics rendering on Y700 after provider lookup
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-y700-translucent-lyrics-2-7-23.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact signed public release
+        env:
+          EXPECTED_COMMIT: 14aa8fb00950ea43fdef0027a299587258e30efb
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, urllib.request, urllib.error
+          url="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk/releases/tags/google-v2.7.23"
+          for attempt in range(90):
+              try:
+                  req=urllib.request.Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":"Y700-release-check"})
+                  with urllib.request.urlopen(req,timeout=10) as res: d=json.load(res)
+                  assert d["target_commitish"]==os.environ["EXPECTED_COMMIT"] and not d["draft"] and not d["prerelease"]
+                  if any(a["name"]=="Y700-GoogleVoice-2.7.23.apk" and a["state"]=="uploaded" and re.fullmatch(r"sha256:[a-f0-9]{64}",a.get("digest") or "") for a in d["assets"]):
+                      print("EXACT_SIGNED_RELEASE_READY",flush=True);break
+              except urllib.error.HTTPError as e:
+                  if e.code!=404:raise
+              time.sleep(10)
+          else:raise RuntimeError("Signed release not available")
+          PY
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Install, play requested track, verify and encrypt screenshot
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+        run: python3 .github/scripts/verify-y700-translucent-lyrics-2-7-23.py
+      - name: Upload exclusively encrypted screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: y700-translucent-lyrics-final-encrypted
+          path: ${{ runner.temp }}/y700-lyric-shots/*.der
+          retention-days: 1
+          if-no-files-found: error
