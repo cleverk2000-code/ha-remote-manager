@@ -354,43 +354,32 @@ def main():
                             l=adb("logcat -d -T "+shlex.quote(ts)+" -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I '*:S' | tail -110")
                             q=adb("dumpsys media_session | grep -E 'package=|description=|state=PlaybackState' | head -120")
                             return l,q
-                        initial_ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        init,current=observation(initial_ts)
-                        valid=any(x in current for x in ("퇴사할게","가짜 아이돌","밤편지"))
-                        no_session="session=false" in init
-                        idle=bool(re.search(r"session=true playback=(?:0|1|2)(?!\d)",init))
-                        print("COLD_VISUAL_INITIAL",valid,no_session,idle,flush=True)
-                        assert valid or no_session or idle,"Do not interrupt a different active playback session"
-                        adb(base+"frame_open; "+pulse+"; sleep 1")
-                        assert screen_state()[0]=="fotoo"
-                        if not no_session:adb("am force-stop "+mel+"; "+pulse+"; sleep 1")
                         ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        before,q=observation(ts)
-                        absent="session=false" in before and "package=com.iloen.melon" not in q
-                        assert absent
-                        start_ts=adb("date '+%m-%d %H:%M:%S.000'").strip()
-                        adb(base+"command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")+"; "+pulse+"; sleep 8")
-                        log,media=observation(start_ts)
-                        active="퇴사할게" in media and "session=true playback=3" in log
-                        print("COLD_VOICE_TEST","퇴사할게" in media,"playing","session=true playback=3" in log,
-                            "browser_verified","BROWSER_SEARCH verified=true" in log,
-                            "browser_unverified","BROWSER_SEARCH verified=false" in log,"browser_unsupported","BROWSER_SEARCH not_available" in log,
-                            "foreground",screen_state(),flush=True)
-                        if not active and screen_state()[0]=="melon":
-                            pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"after-cold-native-intent"))
-                        adb(base+"frame_open; "+pulse+"; sleep 4")
-                        win=overlays("COLD_FOTOO_FIRST")
-                        again,media=observation(start_ts)
-                        print("COLD_FOTOO_LRC","no_sync","lookup no matching synced lyrics" in again,"matched","lookup matched lines=" in again,flush=True)
-                        win=overlays("COLD_FOTOO_FINAL")
-                        if win and "퇴사할게" in media:
-                            save_cropped_fotoo("cold-fotoo-no-lrc")
-                        elif active:
+                        log,media=observation(ts)
+                        active="session=true playback=3" in log and "퇴사할게" in media
+                        print("ARM_TEST_TRACK_ACTIVE",active,"MELON_FRONT",screen_state()[0]=="melon",flush=True)
+                        if active and screen_state()[0]=="melon":
                             adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 2")
-                            home=overlays("COLD_HOME_CONTROL")
-                            adb(base+"frame_open; "+pulse+"; sleep 3")
-                            back=overlays("COLD_FOTOO_AFTER_HOME")
-                            if back:save_cropped_fotoo("cold-fotoo-after-home")
+                            first=overlays("NATIVE_AFTER_OPEN_ONLY")
+                            if not first:
+                                adb(start+"; "+pulse+"; sleep 2")
+                                if screen_state()[0]=="melon":
+                                    adb("input keyevent KEYCODE_MEDIA_PAUSE; sleep 0.8; input keyevent KEYCODE_MEDIA_PLAY; "+pulse+"; sleep 3")
+                                    tl=adb("date '+%m-%d %H:%M:%S.000'").strip()
+                                    r,m=observation(tl)
+                                    resumed="session=true playback=3" in r and "퇴사할게" in m
+                                    print("NATIVE_FOREGROUND_TRANSPORT_RESUME",resumed,flush=True)
+                                    if resumed:
+                                        adb("input keyevent KEYCODE_HOME; "+pulse+"; sleep 2")
+                                        first=overlays("NATIVE_AFTER_TRANSPORT_RESUME")
+                            if first and screen_state()[0]=="home":
+                                pathlib.Path("melon-screen.age").write_bytes(screenshot(agekey,"native-after-public-service"))
+                            adb(base+"frame_open; "+pulse+"; sleep 2")
+                            result=overlays("NATIVE_FOTOO_AFTER_VISIBLE_MELON")
+                            if result:save_cropped_fotoo("fotoo-after-visible-melon")
+                        else:
+                            print("NO_PLAYER_ACTION_OUTSIDE_TEST_TRACK",True,flush=True)
+                        adb(base+"frame_open; "+pulse+"; sleep 1")
                     finally:
                         adb("rm -f "+token)
             finally:
