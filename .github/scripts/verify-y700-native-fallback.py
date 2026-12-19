@@ -397,7 +397,7 @@ def main():
                                 proof=Image.open(io.BytesIO(data)).convert("RGB")
                                 if proof.size==(2560,1600):
                                     out=io.BytesIO()
-                                    proof.crop((640,190,1920,1370)).resize((640,590)).save(out,format="PNG")
+                                    proof.resize((1280,800)).save(out,format="PNG")
                                     subprocess.run([str(work/"age"),"-r",agekey,"-o","melon-before-native-lyrics-proof.age"],input=out.getvalue(),check=True,capture_output=True)
                             assert found,"No verified Melon fallback window"
                         finally:

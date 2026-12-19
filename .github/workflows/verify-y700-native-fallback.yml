@@ -2,7 +2,7 @@ name: Install signed Y700 and verify native Melon lyric fallback
 on:
   push:
     branches: [verify-y700-no-dialog-2719-20261219]
-    paths: ['.github/workflows/verify-y700-native-fallback.yml']
+    paths: ['.github/workflows/verify-y700-native-fallback.yml', '.github/scripts/verify-y700-native-fallback.py']
 permissions:
   contents: read
 concurrency:
