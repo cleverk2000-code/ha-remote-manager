@@ -1,4 +1,4 @@
-name: Verify Y700 lyric surfaces with direct read-only terminal capture
+name: Verify active test track and lyric surfaces without permission changes
 on:
   push:
     branches: [main]
