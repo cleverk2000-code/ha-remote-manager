@@ -118,17 +118,28 @@ def main():
         host=val("adb_host","127.0.0.1"); port=val("adb_port","5037")
         assert re.fullmatch(r"[A-Za-z0-9_.-]+",host) and port.isdigit() and 1<=int(port)<=65535,"Unexpected ADB server configuration"
         print("ADB_CONFIG_PARSED","custom_host",host!="127.0.0.1","custom_port",port!="5037",flush=True)
-        avail=capture("for c in adb bash python3 timeout; do if command -v $c >/dev/null 2>&1; then printf \"%s available\\n\" $c; fi; done")
-        print("TOOLS",[(x,x+" available" in avail) for x in ("adb","bash","python3","timeout")],flush=True)
-        # Use ADB smart socket, and never publish host, serial, raw output or media metadata.
+        atlas=supervisor("/addons/e22a62a5_adb_server/info")
+        assert atlas.get("state")=="started","Atlas ADB addon not running"
+        atlas_ip=atlas.get("ip_address") or atlas.get("hostname")
+        gateway=capture("ip route | awk '/^default via / {print $3;exit}'").strip()
+        candidates=[host] if host!="127.0.0.1" else []
+        candidates += [atlas_ip,gateway]
+        candidates=list(dict.fromkeys(x for x in candidates if isinstance(x,str) and re.fullmatch(r"[A-Za-z0-9_.-]+",x)))
         helper='exec 8<>/dev/tcp/"$1"/"$2" || exit 12; req(){ printf "%04x%s" "${#1}" "$1" >&8; IFS= read -r -N 4 ack <&8; [[ "$ack" = OKAY ]] || { echo "ADB_HANDSHAKE_FAILED"; exit 13; }; }; req "host:transport:$3"; req "shell:$4"; cat <&8'
-        shellfn="adbshell(){ LC_ALL=C timeout 35 bash -c "+shlex.quote(helper)+" _ "+shlex.quote(host)+" "+shlex.quote(port)+" "+shlex.quote(transport)+' "$1"; }'
-        send(shellfn+"; printf '\\nY7%s\\n' ADB_READY");wait("Y7ADB_READY")
         def adb(cmd,timeout=45):
             return capture("adbshell "+shlex.quote(cmd),timeout)
-        ident=adb("getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model")
-        print("IDENT_RECV","length",len(ident),"lines",len(ident.splitlines()),"serial_match",hardware.casefold() in ident.casefold(),"model_match",model.casefold() in ident.casefold(),"known_error",next((k for k in ("Connection refused","No route to host","not found","No such file","Permission denied","timed out","command not found","Name or service not known","syntax error","ADB_HANDSHAKE_FAILED") if k.lower() in ident.lower()),"none"),flush=True)
-        assert hardware.casefold() in [v.strip().casefold() for v in ident.splitlines()] and model.casefold() in [v.strip().casefold() for v in ident.splitlines()],"Tablet identity did not match HA service"
+        found=False
+        for index,server in enumerate(candidates):
+            shellfn="adbshell(){ LC_ALL=C timeout 35 bash -c "+shlex.quote(helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+' "$1"; }'
+            send(shellfn+"; printf '\\nY7%s\\n' ADB_READY");wait("Y7ADB_READY")
+            ident=adb("getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model")
+            identities=[v.strip().casefold() for v in ident.splitlines()]
+            serial_match=hardware.casefold() in identities
+            model_match=model.casefold() in identities
+            print("ADB_CANDIDATE",index+1,"serial_match",serial_match,"model_match",model_match,"error",next((k for k in ("Connection refused","No route to host","not found","No such file","Permission denied","timed out","Name or service not known","syntax error","ADB_HANDSHAKE_FAILED") if k.lower() in ident.lower()),"none"),flush=True)
+            if serial_match and model_match:
+                found=True;break
+        assert found,"No verified tablet ADB server from HA terminal"
         print("ADB_TARGET_VERIFIED",flush=True)
         def mode():
             s=adb("cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW")
