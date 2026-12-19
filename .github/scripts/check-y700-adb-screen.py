@@ -225,11 +225,20 @@ def main():
                 get="umask 077; (curl -fsSL --max-time 25 -o "+package+" "+ur+" || wget -q -T 25 -O "+package+" "+ur+") && sha256sum "+package
                 dl=capture(get,40)
                 assert dl.split()[0]==h,"Verified encryption helper unavailable"
-                q=capture("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin+" && "+agebin+" -r "+agekey+" -o "+exportfile+" "+png+" && chmod 0644 "+exportfile+" && wc -c < "+exportfile,35).strip()
-                if not q.isdigit():
-                    print("ENCRYPT_ERROR",next((x for x in ("not supported","permission denied","not found","unknown","unable to","error","can't") if x in q.lower()),"unclassified"),flush=True)
-                assert q.isdigit() and int(q)>int(size),"HA encryption step did not emit valid ciphertext"
-                assert int(q)<2700000
+                def stage(cmd,label):
+                    z=capture(cmd+"; ec=$?; printf '\\nRESULT:%s\\n' \"$ec\"",35)
+                    code=re.search(r"(?m)^RESULT:(\d+)$",z)
+                    # Output contains only this file operation; do not print paths or the image.
+                    err=z.split("RESULT:",1)[0].strip().replace(png,"<SCREEN>").replace(package,"<PACKAGE>").replace(agebin,"<TOOL>").replace(exportfile,"<OUT>").replace(agekey,"<KEY>")
+                    err=re.sub(r"/(?:config|homeassistant|tmp)/[^\s:]+","<FILE>",err)
+                    print(label,code[1] if code else "missing",err[:180],flush=True)
+                    return code is not None and code[1]=="0"
+                assert stage("umask 077; tar -xOzf "+package+" age/age > "+agebin+" && chmod 0700 "+agebin,"EXTRACT"),"Cannot extract verified temporary helper"
+                assert stage(agebin+" --version","AGE_VERSION"),"Cannot execute verified temporary helper"
+                assert stage("umask 077; "+agebin+" -r "+agekey+" -o "+exportfile+" "+png,"AGE_ENCRYPT"),"Could not create encrypted screenshot"
+                assert stage("chmod 0644 "+exportfile,"AGE_READABLE"),"Could not enable read of ciphertext"
+                q=capture("wc -c < "+exportfile).strip()
+                assert q.isdigit() and int(q)>int(size) and int(q)<2700000,"Invalid ciphertext size"
                 dh=capture("sha256sum "+exportfile).split()[0]
                 assert re.fullmatch(r"[a-f0-9]{64}",dh)
                 req=urllib.request.Request(origin+"/local/"+exportname,headers={"Accept":"application/octet-stream"})
