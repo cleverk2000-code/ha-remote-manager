@@ -265,6 +265,25 @@ def main():
                         data=subprocess.check_output([str(work/"age"),"-d","-i",str(kr)],input=enc,stderr=subprocess.DEVNULL)
                         return Image.open(io.BytesIO(data)).convert("RGB")
                     expected="가짜 아이돌"
+                    def actual_power_state():
+                        a=adb("dumpsys power | grep -E 'mWakefulness=|Display Power: state=' | head -8")
+                        m=re.search(r"\bmWakefulness=(Awake|Asleep|Dozing|Dreaming)",a)
+                        d=re.search(r"Display Power: state=(ON|OFF|DOZE)",a)
+                        return (m[1] if m else "unknown",d[1] if d else "unknown")
+                    mode,display=actual_power_state()
+                    print("DISPLAY_STATE",mode,display,flush=True)
+                    if mode in ("Asleep","Dozing","Dreaming") or display in ("OFF","DOZE") or screen_state()[0] in ("other","none"):
+                        adb("input keyevent KEYCODE_WAKEUP; sleep 1")
+                        mode,display=actual_power_state()
+                        print("DISPLAY_AFTER_WAKE",mode,display,flush=True)
+                        if mode in ("Asleep","Dozing") or display in ("OFF","DOZE"):
+                            adb("input keyevent KEYCODE_POWER; sleep 2")
+                            print("DISPLAY_AFTER_POWER",actual_power_state(),flush=True)
+                        guard2=adb("dumpsys window policy | grep -i -E 'isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen' | head -10")
+                        assert not re.search(r"(?:isKeyguardShowing|keyguardShowing|showingAndNotOccluded|mShowingLockscreen)[=:]\s*true",guard2,re.I),"Device locked; no UI interaction"
+                        adb(base+"frame_open; sleep 1")
+                        adb(start+"; sleep 2")
+                        print("FOCUS_AFTER_FRESH_WAKE",screen_state(),flush=True)
                     im=observe("before")
                     known=im.size==(2560,1600) and hashlib.sha256(im.crop((43,365,306,422)).tobytes()).hexdigest()=="5ff63b5d95e4ef15b09456e8e5d98cf2c2e72cb9e814466575d0d54be36d5bdc" and hashlib.sha256(im.crop((50,574,854,674)).tobytes()).hexdigest()=="a500f6f45d04ef0404e9ac5bf2d232e2b49c1ed2882994d2e3f6c14c610ca901"
                     print("VISIBLE_EXACT_PLAY_CONTROL",known,flush=True)
