@@ -204,16 +204,17 @@ def main():
                 length=int(size)
                 print("PNG_BYTES",length,flush=True)
                 def read_part(offset,count):
-                    q=capture("printf 'B64='; dd if="+png+" iflag=skip_bytes,count_bytes skip="+str(offset)+" count="+str(count)+" status=none | base64 -w0; printf '\\n'",25)
-                    p=re.search(r"(?m)^B64=([A-Za-z0-9+/=]+)",q)
-                    if not p:return b""
-                    return base64.b64decode(p.group(1),validate=True)
+                    q=capture("printf '\\nHEXBEGIN\\n'; tail -c +"+str(offset+1)+" "+png+" | head -c "+str(count)+" | od -An -v -t x1; printf 'HEXEND\\n'",30)
+                    if "HEXBEGIN" not in q or "HEXEND" not in q:return b""
+                    q=q.split("HEXBEGIN",1)[1].split("HEXEND",1)[0]
+                    rows=[row.strip() for row in q.splitlines() if re.fullmatch(r"\s*(?:[a-fA-F0-9]{2}\s*)+",row)]
+                    return bytes.fromhex(" ".join(rows))
                 parts=[]
-                for offset in range(0,length,12288):
-                    count=min(12288,length-offset)
+                for offset in range(0,length,16384):
+                    count=min(16384,length-offset)
                     part=read_part(offset,count)
                     if len(part)!=count:
-                        part=b"".join(read_part(offset+k,min(3072,count-k)) for k in range(0,count,3072))
+                        part=b"".join(read_part(offset+k,min(4096,count-k)) for k in range(0,count,4096))
                     if len(part)!=count:
                         print("PNG_SLICE",offset,count,len(part),flush=True)
                         raise RuntimeError("The screen transfer did not include all bytes")
