@@ -1,4 +1,4 @@
-name: Inspect Y700 lyric overlay stacking without permission changes
+name: Check Y700 active playback and overlay stacking without permission changes
 on:
   push:
     branches: [main]
@@ -15,7 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python -m pip install websocket-client
-      - name: Read overlay window order and bounds only
+      - name: Request test playback and observe overlay window order
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}

@@ -144,34 +144,49 @@ def main():
         assert found,"No verified tablet ADB server from HA terminal"
         print("ADB_TARGET_VERIFIED",flush=True)
 
-        # Read-only surface diagnostic; never write appops or Melon settings.
-        # Keep the output in memory; publish only window type, visibility, bounds and relative ordering.
-        raw=adb("echo Y7PERM; cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7MEDIA; dumpsys media_session | grep -A 28 -B 2 'package=com.iloen.melon'; echo Y7WINS; dumpsys window windows | grep -E 'Window #[0-9]+|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mFrame\\b|mLayer=|mBaseLayer=|mSurfaceLayer='; echo Y7DISPLAY; wm size",45)
-        perm,rest=raw.split("Y7PERM",1)[1].split("Y7MEDIA",1)
-        med,rest=rest.split("Y7WINS",1)
+
+        def state_snapshot():
+            s=adb("echo Y7MEDIA; dumpsys media_session | grep -E 'package=|state=PlaybackState|PlaybackState \\{|Media button session' | head -150; echo Y7POWER; dumpsys power | grep -E 'mWakefulness=|Display Power: state='; echo Y7FOCUS; dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='; echo Y7END")
+            med,rest=s.split("Y7MEDIA",1)[1].split("Y7POWER",1)
+            power,focus=rest.split("Y7FOCUS",1)
+            state=-1
+            lines=med.splitlines()
+            for i,l in enumerate(lines):
+                if "package=com.iloen.melon" in l:
+                    m=re.search(r"PlaybackState\s*\{\s*state=(-?\d+)","\n".join(lines[i:i+5]))
+                    if m:state=int(m.group(1));break
+            print("STATE","melon_session","package=com.iloen.melon" in med,"playback",state,"awake","mWakefulness=Awake" in power,"focus_melon","com.iloen.melon" in focus,"focus_fotoo","com.bo.fotoo" in focus,flush=True)
+            return state
+        state=state_snapshot()
+        if state!=3:
+            # Preserve overlay permissions. Wake and request an actual test track through the existing DUMP-protected receiver.
+            adb("input keyevent KEYCODE_WAKEUP; echo WAKE_OK")
+            r=adb("am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method command --es phrase "+shlex.quote("아이유의 좋은 날 틀어 줘")+"; echo TEST_SENT")
+            print("PLAY_PROBE_SENT","Broadcast completed" in r,flush=True)
+            adb("sleep 5; echo WAIT_OK")
+            state=state_snapshot()
+            if state!=3:
+                adb("sleep 5; echo WAIT_OK")
+                state=state_snapshot()
+        logs=adb("logcat -d -t 1500 | grep -E 'PROBE command|PROBE result=|TRACK_VERIFIED|TRACK_UNVERIFIED|Y700Lyrics' | tail -60; echo Y7LOGEND")
+        print("PROBE_SUCCESS_LOG",bool(re.search(r"PROBE command ok=true|TRACK_VERIFIED",logs)),"LRC_MATCH_LOG",bool(re.search(r"lookup matched lines=\d+|overlay visible: lyric slots=\d+",logs)),flush=True)
+        if state==3:
+            # The current playback is intentionally left running for the user's visual test.
+            out=adb("monkey -p com.bo.fotoo -c android.intent.category.LAUNCHER 1 2>&1; echo FOTOODONE")
+            print("FOTOO_LAUNCH_SENT","Events injected: 1" in out,flush=True)
+        raw=adb("echo Y7PERM; cmd appops get --user current com.iloen.melon SYSTEM_ALERT_WINDOW; echo Y7WINS; dumpsys window | grep -E 'Window #[0-9]+|Window\\{|mAttrs=|mOwnerUid=|mHasSurface=|mAppOpVisibility=|mViewVisibility=|isVisible=|isOnScreen=|mWindowFrames|mFrame=|Frames:|mLayer=|mBaseLayer=|mSurfaceLayer=' | head -1000; echo Y7DISPLAY; wm size",45)
+        perm,rest=raw.split("Y7PERM",1)[1].split("Y7WINS",1)
         wins,disp=rest.split("Y7DISPLAY",1)
         m=re.search(r"SYSTEM_ALERT_WINDOW:\s*(allow|ignore|deny|default|foreground)",perm)
-        state=re.search(r"PlaybackState\s*\{\s*state=(-?\d+)",med)
         dims=re.findall(r"(\d+)x(\d+)",disp)
-        print("MELON_PERMISSION",m.group(1) if m else "unknown","MEDIA_STATE",state.group(1) if state else "not_detected","DISPLAY",dims[-1] if dims else "unknown",flush=True)
+        print("MELON_PERMISSION",m.group(1) if m else "unknown","DISPLAY",dims[-1] if dims else "unknown","WINDOW_DATA_LENGTH",len(wins),"WINDOW_HEADERS",len(re.findall(r"Window #\d+",wins)),"HAS_MELON","com.iloen.melon" in wins,"HAS_LRC","Slideshow Lyrics" in wins,flush=True)
         blocks=re.split(r"(?=Window #\d+)",wins)
-        print("WINDOW_BLOCKS",len(blocks)-1,flush=True)
-        def details(block,kind,order):
-            typ=re.search(r"ty=([A-Z_0-9]+)",block)
-            visible=not re.search(r"mAppOpVisibility=false|mHasSurface=false|isVisible=false|isOnScreen=false|mViewVisibility=0x[48]",block) and bool(re.search(r"isVisible=true|isOnScreen=true|mHasSurface=true|mViewVisibility=0x0",block))
-            frames=re.findall(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",block)
-            print("WINDOW",kind,"order",order,"type",typ.group(1) if typ else "unknown","visible",visible,"frame",frames[:2],flush=True)
-            return visible
-        native=[];lrc=[]
         for order,block in enumerate(blocks[1:],1):
-            if "com.iloen.melon" in block:
+            if "com.iloen.melon" in block or "Slideshow Lyrics" in block:
                 typ=re.search(r"ty=([A-Z_0-9]+)",block)
-                if typ and typ.group(1) in ("APPLICATION_OVERLAY","SYSTEM_ALERT","PHONE","SYSTEM_OVERLAY","2038"):
-                    native.append(order); details(block,"MELON_NATIVE",order)
-                else: details(block,"MELON_OTHER",order)
-            if "Slideshow Lyrics" in block:
-                lrc.append(order);details(block,"LRC",order)
-        print("NATIVE_WINDOW_COUNT",len(native),"LRC_WINDOW_COUNT",len(lrc),"LRC_ABOVE_NATIVE",bool(native and lrc and min(lrc)<min(native)),flush=True)
+                visible=not re.search(r"mAppOpVisibility=false|mHasSurface=false|isVisible=false|isOnScreen=false|mViewVisibility=0x[48]",block) and bool(re.search(r"isVisible=true|isOnScreen=true|mHasSurface=true|mViewVisibility=0x0",block))
+                frames=re.findall(r"(?:mFrame=|frame=|Frame:)\s*(\[-?\d+,-?\d+\]\[-?\d+,-?\d+\]|Rect\(-?\d+, ?-?\d+ - -?\d+, ?-?\d+\))",block)
+                print("WINDOW","LRC" if "Slideshow Lyrics" in block else "MELON",order,"type",typ.group(1) if typ else "unknown","visible",visible,"frame",frames[:2],flush=True)
         print("PERMISSION_UNCHANGED",True,flush=True)
     finally:
         if term: term.close()
