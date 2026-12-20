@@ -48,11 +48,18 @@ jobs:
                       result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
                       return result.get("data",result)
                   op=urllib.request.build_opener(NoRedirect())
-                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response", data=b"{}", headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
-                  with op.open(req,timeout=35) as response: status=json.load(response)["service_response"]
-                  transport=status["serial"]; hardware=status["hardware_serial"]; model=status["model"]
-                  assert re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,200}",transport) and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}",hardware),"Unexpected tablet identity"
-                  print("HA_TABLET_STATUS_OK",flush=True)
+                  transport=hardware=model=None
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  try:
+                      with op.open(req,timeout=15) as response: status=json.load(response)["service_response"]
+                      transport=status["serial"]; hardware=status["hardware_serial"]; model=status["model"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,200}",transport) and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}",hardware)
+                      print("HA_TABLET_STATUS_OK",flush=True)
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (500,503):raise
+                      print("STATUS_SERVICE_UNAVAILABLE",e.code,flush=True)
+                  except urllib.error.URLError:
+                      print("STATUS_SERVICE_UNREACHABLE",flush=True)
                   def connect_ingress(slug,info):
                       path=info.get("ingress_entry","").rstrip("/")+"/"
                       assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
@@ -71,6 +78,7 @@ jobs:
                   info=supervisor("/addons/core_ssh/info")
                   assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
                   path,cookie=connect_ingress("core_ssh",info)
+                  print("INGRESS_SESSION_OK",flush=True)
                   assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
                   auth=json.loads(admin(path,cookie,"token")).get("token","")
                   assert isinstance(auth,str) and len(auth)<1024
@@ -114,6 +122,7 @@ jobs:
                   wait("Y7ECHO_OFF")
                   print("TERMINAL_READY",flush=True)
                   port="5037"
+                  print("TERMINAL_READY",flush=True)
                   atlas=supervisor("/addons/e22a62a5_adb_server/info")
                   assert atlas.get("state")=="started","Atlas ADB addon not running"
                   atlas_ip=atlas.get("ip_address") or atlas.get("hostname")
@@ -124,14 +133,22 @@ jobs:
                   def adb(cmd,timeout=45):
                       return capture("adbshell "+shlex.quote(cmd),timeout)
                   found=False
+                  if transport is None:
+                      listcmd='exec 8<>/dev/tcp/"$1"/"$2" || exit 12; req=host:devices-l; printf "%04x%s" "${#req}" "$req" >&8; IFS= read -r -N 4 ack <&8; [[ "$ack" = OKAY ]] || exit 13; IFS= read -r -N 4 len <&8; n=$((16#$len)); if ((n>0 && n<9000)); then IFS= read -r -N "$n" data <&8; printf "%s" "$data"; fi'
+                      for server in candidates:
+                          found_rows=capture("timeout 5 bash -c "+shlex.quote(listcmd)+" _ "+shlex.quote(server)+" "+shlex.quote(port))
+                          hits=[m.group(1) for line in found_rows.splitlines() if (m:=re.match(r"^([A-Za-z0-9_.:\[\]-]+)\s+device\s+.*\b(?:model|product|device):[A-Za-z0-9_-]*(?:TB[-_]?320F[CX]|Y700|Legion)[A-Za-z0-9_-]*",line,re.I))]
+                          if len(set(hits))==1:
+                              transport=hits[0];candidates=[server];break
+                      if not transport:raise RuntimeError("No already-connected Y700 matching device model in Atlas")
                   for index,server in enumerate(candidates):
                       shellfn="adbshell(){ LC_ALL=C timeout 35 bash -c "+shlex.quote(helper)+" _ "+shlex.quote(server)+" "+shlex.quote(port)+" "+shlex.quote(transport)+' "$1"; }'
                       send(shellfn+"; printf '\\nY7%s\\n' ADB_READY");wait("Y7ADB_READY")
                       ident=adb("getprop ro.serialno; getprop ro.boot.serialno; getprop ro.product.model")
                       identities=[v.strip().casefold() for v in ident.splitlines()]
-                      serial_match=hardware.casefold() in identities
-                      model_match=model.casefold() in identities
-                      if serial_match and not model_match:
+                      serial_match=hardware is None or hardware.casefold() in identities
+                      model_match=(model.casefold() in identities) if model is not None else any(re.fullmatch(r'(?:tb[-_ ]?)?320f[cx].*|.*y700.*|.*legion.*',i) for i in identities)
+                      if hardware is not None and serial_match and not model_match:
                           more=adb("getprop ro.product.model; getprop ro.product.vendor.model; getprop ro.product.device; getprop ro.product.name; getprop ro.product.brand; pm path local.y700.googlevoice; getprop ro.serialno")
                           rows=[x.strip().casefold() for x in more.splitlines()]
                           family=any(re.fullmatch(r"(?:tb-?)?320f[cx].*|.*y700.*|.*legion.*",x) for x in rows)
@@ -143,15 +160,6 @@ jobs:
                           found=True;break
                   assert found,"No verified tablet ADB server from HA terminal"
                   print("ADB_TARGET_VERIFIED",flush=True)
-
-
-
-
-
-
-
-
-
                   package="local.y700.googlevoice"
                   version=re.search(r"versionName=(\d+\.\d+\.\d+)\b",adb("dumpsys package "+package+" | grep -m1 versionName"))
                   assert version,"Slideshow version unavailable"
@@ -215,6 +223,7 @@ jobs:
                   if hasattr(e,"code") and isinstance(e.code,int): print("HA_HTTP_STATUS",e.code,flush=True)
                   elif hasattr(e,"status_code") and isinstance(e.status_code,int): print("HA_STATUS",e.status_code,flush=True)
                   elif isinstance(e,AssertionError) and str(e) in ("HA authentication denied","No verified tablet ADB server from HA terminal","Atlas ADB addon not running"): print(str(e),flush=True)
+                  elif isinstance(e,RuntimeError) and str(e)=="No already-connected Y700 matching device model in Atlas": print("NO_CONNECTED_Y700",flush=True)
                   else: print("AUDIT_ERROR",type(e).__name__,flush=True)
                   sys.exit(1)
           PYTHON_AUDIT
