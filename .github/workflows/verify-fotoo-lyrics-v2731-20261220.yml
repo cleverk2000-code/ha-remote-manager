@@ -192,13 +192,16 @@ jobs:
                       first=player()
                       if re.search(r"state=(?:3|6|8)\b",first):
                           print("SKIPPED_ACTIVE_PLAYBACK",flush=True);return
-                      command="am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method command --es phrase "+shlex.quote("멜론에서 소연의 퇴사할게요 틀어 줘")
+                      if not re.search(r"퇴사할게[여요]",first):
+                          print("SKIPPED_TEST_TRACK_NOT_SELECTED",flush=True);return
+                      command="am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method play_current"
                       begin=int(adb("date +%s").strip())
                       attempted=True
                       adb(command,38)
-                      for _ in range(5):
-                          time.sleep(3)
+                      for attempt in range(5):
+                          time.sleep(2)
                           current=focus()
+                          print("LIVE_SAMPLE",attempt,"awake",awake(),"fotoo","com.bo.fotoo/" in current,"melon","com.iloen.melon/" in current,"playing",bool(re.search(r"state=3\b",player())),flush=True)
                           overlay=adb("dumpsys window windows | grep -F 'Slideshow Lyrics Five Slots' | head -2")
                           recent=adb("logcat -d -v epoch -s Y700Lyrics:I | tail -35")
                           found=False
@@ -212,6 +215,12 @@ jobs:
                           if "Slideshow Lyrics Five Slots" in overlay and "com.bo.fotoo/" in current:
                               verified=True
                               print("FOTOO_WITH_LYRIC_WINDOW",True,"populated_logged",found,flush=True);break
+                      adb_recent=adb("logcat -d -v epoch -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I Y700LyricsGate:I | tail -80")
+                      for row in adb_recent.splitlines():
+                          tm=re.search(r"(?:^|\s)(\d{10})\.\d+",row)
+                          if not tm or int(tm.group(1))<begin:continue
+                          val=re.search(r"(?:PROBE command ok=(?:true|false) destination=[a-z_]+|play_current_session=(?:true|false)|track changed duration_ms=\d+|lookup started|provider=[A-Z]+ stage=[a-z]+ attempt=\d+ (?:result=[a-z]+|error=[A-Za-z0-9_]+)|overlay attach failed=[A-Za-z0-9_]+|screen inactive|lookup matched source=[A-Z_]+ lines=\d+|all lyric providers[^\r\n]+|gate: [A-Za-z0-9_ =-]+)",row)
+                          if val:print("APP_LOG",val.group(),flush=True)
                       if not verified:print("FOTOO_WITH_LYRIC_WINDOW",False,"fotoo","com.bo.fotoo/" in focus(),flush=True)
                   finally:
                       if attempted:
