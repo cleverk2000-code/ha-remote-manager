@@ -1,0 +1,168 @@
+name: Save and verify existing water display scale
+on:
+  push:
+    branches: [room-water-percentage-20261220]
+    paths: ['.github/workflows/room-water-percentage-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip -q install websocket-client==1.8.0
+      - name: Verify known water gauge formatting and save scoped YAML
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat >/tmp/water-cert.pem <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIDETCCAfmgAwIBAgIUH4PQuKFjwimPNsXNcsC0rCxcUyEwDQYJKoZIhvcNAQEL
+          BQAwGDEWMBQGA1UEAwwNSEEtUm9vbS1XYXRlcjAeFw0yNjEyMjAxNDM4MzBaFw0y
+          NjEyMjIxNDM4MzBaMBgxFjAUBgNVBAMMDUhBLVJvb20tV2F0ZXIwggEiMA0GCSqG
+          SIb3DQEBAQUAA4IBDwAwggEKAoIBAQCp3VLR3QSUwfP4O2wvyCugRJ7n8PHBc3f8
+          hbZUZt9dBIRHeR/9jtoMA4PLfi+JgPuP12HmH+bmR90giBrLmfjyeA9J1DJbnLsn
+          n1hEtQi9QR8DaqBNcjebjaYaOWZNQLEZyHYV0+ixSgkmiX/ePr7JXRpOIZjzj1eZ
+          EUB2ZDoDutlS39FeCSsWzShBoLLyqxib1QH6JM7xAfTMOsI78vigkeijY+GEj3OO
+          DpLJSzm7v065Me7p1vHXS3C5gpmp1hYLwGzWBCdg8Ip77zC7GL7vmB4RjpMyCZru
+          RXRiahRmqlT6+S+Eq1dhNG9hCoW2bzxrTmpyyW9I+xItXyfPPe6JAgMBAAGjUzBR
+          MB0GA1UdDgQWBBRamvfPDWIkowEYnUlV6ho69eHc/jAfBgNVHSMEGDAWgBRamvfP
+          DWIkowEYnUlV6ho69eHc/jAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA
+          A4IBAQCHDV6HVT+cebguNJ1s7E2hkAI9j+9j/vG4jnHdDqUI3kXGhXQ1emZN+4+O
+          4RhM6riJLbG6lwVf7YfOuXiWDRxU0mzyKJDe1qW1muDHy4UJGjcP5AYzEw4v0uCR
+          /W9jo0HYpKthY2pzsjshi4xfzidqsNrTJ/4wNj5nLBNJSxTQUwJ2emsdcIjk+jpK
+          yPxJpr/vSy4AmVm8ldGVI1IdoAo/00poap8MXxbbguIMA/+XZs/czO7bT8Cfy3L4
+          67lbK28hSe2BMJGFD3+ulxprGB49aOm8iCX40uhAY1TCbMWRbBTeB9WTDnAdCYDo
+          ImVyF/bKrrmPaIn/ZSstG0E5aIX2
+          -----END CERTIFICATE-----
+          CERT
+          python - <<'PY'
+          import os,re,sys,math,copy,json,hashlib,subprocess,base64,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          AREA_LOCKS=["2056161f9e4e3dbdfa090e56173a2c61f61e5beff7f8c3b6f8a98c65d7fd664b","05e7db4902209dbab6891dc9af290c4c77d81816d59374ec01610ec6a163983f","0934284cb785012383b02480c905e0b44ef3df2f85de63f1b81b3ac10527550a"]
+          START_CARDS=["9018c2eed2a514cfbb5c35345e31ef52c30bce41a7b2b705046ed6a77693b3aa","c6b95681720bf02f8c1981bfe11bf667ac8958671bfe4d7f039a18b45defead2"]
+          RESOURCE_SHA="22a2078b8ca979c31853182a28dff3cd2ef850e14d326df82581cce3b1ee419c"
+          CLASS="custom:mini-humidifier"
+          RAW_ATTR="humidifier.water_level"
+          SOURCE_MAPPER="""(raw, entity) => {
+            if (!entity || ['unknown', 'unavailable'].includes(entity.state)) return '';
+            if (typeof raw !== 'number' && typeof raw !== 'string') return '';
+            if (String(raw).trim() === '') return '';
+            const numeric = Number(raw);
+            return Number.isFinite(numeric) && numeric >= 0 && numeric <= 128
+              ? numeric / 128 * 100
+              : '';
+          }"""
+          UNIT_MAPPER="(value) => typeof value === 'number' && Number.isFinite(value) ? '%' : ''"
+          SPANS={"rowSpan":"row_span","colSpan":"col_span","rowSpanLg":"row_span_lg","colSpanLg":"col_span_lg","rowSpanXl":"row_span_xl","colSpanXl":"col_span_xl"}
+          def h(s): return hashlib.sha256(s.encode()).hexdigest()
+          def digest(x): return h(json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=False))
+          def verify(ok,code):
+              if not ok: raise RuntimeError(code)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          def main():
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              verify(u.scheme=="https" and u.hostname and token and not(u.username or u.password or u.query or u.fragment) and u.path in ("/",""),"untrusted_origin")
+              op=urllib.request.build_opener(NoRedirect())
+              def rest(path,raw=False):
+                  req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+                  with op.open(req,timeout=18) as f: return f.read(3*1024*1024) if raw else json.load(f)
+              sock=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=25,redirect_limit=0)
+              verify(json.loads(sock.recv()).get("type")=="auth_required","unexpected_protocol")
+              sock.send(json.dumps({"type":"auth","access_token":token}))
+              verify(json.loads(sock.recv()).get("type")=="auth_ok","auth_denied")
+              seq=0
+              def ws(typ,**kw):
+                  nonlocal seq
+                  seq+=1; sock.send(json.dumps(dict(type=typ,id=seq,**kw),ensure_ascii=False))
+                  d=json.loads(sock.recv())
+                  if d.get("id")!=seq or not d.get("success"):
+                      raise RuntimeError("ws_error_"+re.sub("[^A-Za-z0-9_]","_",typ)+"_"+re.sub("[^A-Za-z0-9_]","_",str(d.get("error",{}).get("code","unknown"))))
+                  return d["result"]
+              cfg=lambda: ws("dwains_more/configuration/get")
+              room_map={h(a["area_id"]):a["area_id"] for a in ws("config/area_registry/list")}
+              rooms=[room_map[k] for k in AREA_LOCKS]
+              er={e["entity_id"]:e for e in ws("config/entity_registry/list")}
+              dr={d["id"]:d for d in ws("config/device_registry/list")}
+              def area(e): return e.get("area_id") or dr.get(e.get("device_id"),{}).get("area_id")
+              before=cfg(); verify(before.get("installed_version")=="3.12.8","dashboard_version_changed")
+              cms=before["area_cards"]
+              master_cards=[c for c in cms.get(rooms[0],{}).values() if c.get("type")==CLASS]
+              verify(len(master_cards)==1 and master_cards[0]["indicators"].get("water_level",{}).get("hide") and "water_status" in master_cards[0]["indicators"],"master_status_mismatch")
+              resources=[r for r in ws("lovelace/resources") if "mini-humidifier" in r.get("url","")]
+              verify(len(resources)==1 and resources[0].get("type")=="module","card_asset_missing")
+              ru=urlsplit(resources[0]["url"])
+              verify(not(ru.netloc or ru.scheme or ru.fragment) and ru.path.startswith(("/hacsfiles/","/local/")) and ".." not in ru.path,"card_asset_origin")
+              raw=rest(ru.path+("?"+ru.query if ru.query else ""),True)
+              verify(hashlib.sha256(raw).hexdigest()==RESOURCE_SHA,"card_asset_changed")
+              asset=raw.decode()
+              # Execute the effective value getter and exact template options with
+              # synthetic state only; no credentials or requests go into Node.
+              value=re.search(r'get value\(\)\{([^{}]+)\}get unit\(\)',asset)
+              verify(value and "this.config.functions.mapper" in value.group(1),"installed_rounding_method_missing")
+              body=value.group(1).replace("oc(b,this.config.round)","round(b,this.config.round)")
+              verify(body!=value.group(1) and "round" in body,"installed_rounding_mismatch")
+              unit=re.search(r'get unit\(\)\{([^{}]+)\}get hide\(',asset)
+              verify(unit and "this.config.functions.unit" in unit.group(1),"installed_unit_method_missing")
+              node="const a=require('node:assert/strict'); const mapper=("+SOURCE_MAPPER+"); const unit=("+UNIT_MAPPER+");"
+              node+="const round=(v,d)=>Number(String(Math.round(Number(v+'e'+d)))+'e-'+d);"
+              node+="const getter=function(){"+body+"};const getUnit=function(){"+unit.group(1)+"};"
+              node+="const calc=(raw,state='on')=>{const self={entity:{state},humidifier:{entity:{}},config:{round:0,functions:{mapper,unit:{template:unit}}},originalValue:raw,get value(){return getter.call(this);}}; return String(self.value)+getUnit.call(self)};"
+              node+="for(const [x,y] of [[0,'0%'],[64,'50%'],[95,'74%'],[128,'100%'],['95','74%'],[null,''],[undefined,''],['unknown',''],['',''],[NaN,''],[129,'']])a.equal(calc(x),y);a.equal(calc(95,'unavailable'),'');a.equal(calc(95,'unknown'),'');"
+              n=subprocess.run(["node","-e",node],env={"PATH":os.environ.get("PATH","/usr/bin:/bin")},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+              verify(n.returncode==0,"installed_mapper_fixture_failed")
+              work=[]; results=[]
+              for i,a in enumerate(rooms[1:]):
+                  found=[(f,c) for f,c in cms.get(a,{}).items() if c.get("type")==CLASS]
+                  verify(len(found)==1,"room_card_mismatch")
+                  fn,old=found[0]
+                  verify(fn.endswith(".yaml") and digest(old)==START_CARDS[i],"room_card_concurrently_changed")
+                  eid=old["entity"]; ent=er[eid]; did=ent.get("device_id")
+                  verify(did and area(ent)==a and dr.get(did,{}).get("model")=="zhimi.humidifier.ca4","unexpected_humidifier_model_or_area")
+                  waters=[e["entity_id"] for e in er.values() if e.get("device_id")==did and area(e)==a and e.get("disabled_by") is None and e["entity_id"].startswith("sensor.") and e["entity_id"].endswith("_water_level")]
+                  verify(len(waters)==1,"raw_water_sensor_not_unique")
+                  st=rest("/api/states/"+waters[0]); rv=st.get("attributes",{}).get(RAW_ATTR)
+                  verify(type(rv) in (int,float) and math.isfinite(rv) and 0<=rv<=128,"live_raw_water_attribute_missing")
+                  new=copy.deepcopy(old)
+                  ind=new["indicators"]["water_level"]
+                  ind["round"]=0
+                  ind["unit"]={"template":UNIT_MAPPER}
+                  ind["source"]={"entity":waters[0],"attribute":RAW_ATTR,"mapper":SOURCE_MAPPER}
+                  verify(old["indicators"]["water_level"]["icon"]==ind["icon"] and old["indicators"]["water_level"]["order"]==ind["order"],"layout_indicator_changed")
+                  work.append((a,fn,old,new))
+                  results.append({"raw":rv,"percent":math.floor(rv/128*100+0.5),"old_state_already_scaled":st.get("state"),"source_raw":True})
+              def save(a,fn,card):
+                  sizes={m:str(card.get(k,"1")) for m,k in SPANS.items()}
+                  got=ws("dwains_more/add_card",area_id=a,page="areas",filename=fn.removesuffix(".yaml"),position=card["position"],card_data=json.dumps(card,ensure_ascii=False),**sizes)
+                  verify(got.get("card")==card,"card_write_readback_mismatch")
+              writes=[]
+              try:
+                  for a,fn,old,new in work:
+                      verify(cfg().get("area_cards",{}).get(a,{}).get(fn)==old,"card_changed_before_write")
+                      writes.append((a,fn,old,new))
+                      save(a,fn,new)
+                  exp=copy.deepcopy(before)
+                  for a,fn,old,new in work: exp["area_cards"][a][fn]=new
+                  after=cfg()
+                  verify(after==exp,"post_readback_scope_mismatch")
+              except Exception:
+                  failed=False
+                  for a,fn,old,new in reversed(writes):
+                      try:
+                          saved=cfg().get("area_cards",{}).get(a,{}).get(fn)
+                          if saved==new: save(a,fn,old)
+                          elif saved!=old: failed=True
+                      except Exception: failed=True
+                  print("HCL_ROLLBACK","partial" if failed else "completed")
+                  raise
+              data={"rows":results,"master_unchanged":True,"badges_unchanged":True,"native_mapper_fixture":True,"device_commands":0}
+              blob=subprocess.run(["openssl","cms","-encrypt","-binary","-aes256","-outform","DER","/tmp/water-cert.pem"],input=json.dumps(data).encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+              print("HCL_WRITE_OK "+base64.b64encode(blob).decode())
+          try: main()
+          except Exception as e:
+              print("HCL_ERROR",type(e).__name__,getattr(e,"code",""),str(e) if type(e) is RuntimeError else "")
+              sys.exit(1)
+          PY
