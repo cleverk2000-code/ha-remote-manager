@@ -1,0 +1,247 @@
+name: Deploy inline room AQI to Dwains More
+on:
+  push:
+    branches: [deploy-dwains-room-aqi-title]
+    paths: ['.github/workflows/deploy-dwains-room-aqi-title.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  verify-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Validate existing bundles and reload only the dashboard
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import base64, difflib, hashlib, io, json, math, os, re, shlex, subprocess, sys, tarfile, tempfile, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          from pathlib import Path
+          import websocket
+          
+          def patch(s):
+              def swap(old, new):
+                  nonlocal s
+                  if s.count(old)!=1: raise ValueError("Exact field anchor mismatch "+old[:90])
+                  s=s.replace(old,new,1)
+              def sub(pattern,new):
+                  nonlocal s
+                  updated,n=re.subn(pattern,new,s,flags=re.M)
+                  if n!=1: raise ValueError("Unexpected layout anchor count "+str(n))
+                  s=updated
+              swap('const ddAqiBadge = ddAqiValue', 'const ddAqiInline = ddAqiValue')
+              swap('info-badge room-aqi-badge inline-flex items-center px-1 py-0.5 rounded text-xs font-medium','room-title-aqi')
+              sub(r'(<h3 class="font-semibold text-lg">)(\$\{(?:e|data)\.area\.name\})(</h3>)',
+                  lambda m:'<h3 class="font-semibold text-lg ${ddAqiValue === null ? \'\' : \'room-title-with-aqi\'}">${ddAqiValue === null ? '+m[2][2:-1]+' : '+('html' if 'data.' in m[2] else 'n.qy')+'`<span class="room-title-label">'+m[2]+'</span>${ddAqiInline}`}</h3>')
+              sub(r"^                if \(domain === 'fan' && ddAqiValue !== null\) \{\n[^\n]+\n[^\n]+\n                \}\n","")
+              assert s.count("ddAqiInline")==2 and "ddAqiBadge" not in s
+              # Preserve the portrait card heights while closing the empty badge slot.
+              old="        .dd-more-room-card h3 { margin: 0 0 .2rem !important; overflow-wrap: anywhere; }"
+              swap(old,old+"""
+                  /* DD_MORE_AQI_TITLE_V1: same live value/color, no badge chrome. */
+                  .dd-more-room-card h3.room-title-with-aqi {
+                    display: flex; align-items: baseline; min-width: 0; column-gap: 1em; column-gap: 1ic;
+                  }
+                  .room-title-with-aqi .room-title-label { min-width: 0; overflow-wrap: anywhere; }
+                  .room-title-with-aqi .room-title-aqi {
+                    flex: none; font-size: .77em; font-weight: 700; font-variant-numeric: tabular-nums;
+                    white-space: nowrap; position: relative; top: .05em; background: none; border: 0; padding: 0;
+                  }
+                  @media (orientation: portrait) {
+                    .dd-more-room-card .info.room-aqi-info { padding-bottom: 1.47rem; }
+                  }""")
+              return s
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      with op.open(req,timeout=30) as response:
+                          assert response.status==200
+                          return response.read(1500000)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  tag="X"+os.environ["GITHUB_RUN_ID"]+"X"
+                  def send(line):
+                      line=line.replace(r"\nPF%s\n",r"\nPF"+tag+r"%s\n")
+                      assert len(line)<=900 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0"+line.encode("ascii")+b"\r")
+                  def wait(mark,timeout=35):
+                      needle=("PF"+tag+mark[2:]).encode()
+                      error=("PF"+tag+"ERROR_PATCH").encode()
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if not raw: break
+                          if raw[:1]==b"0":
+                              buf=(buf+raw[1:])[-8192:]
+                              if error in buf:
+                                  raise RuntimeError("HA frontend staging or concurrent-change guard failed")
+                              if needle in buf: return
+                      raise RuntimeError("Terminal did not return expected result")
+                  def request(suffix, payload=None):
+                      req=urllib.request.Request(origin+suffix,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                      with op.open(req,timeout=30) as r: return r.read(2000000)
+                  def revisions():
+                      html=request("/").decode()
+                      return set(re.findall(r'/dwains_more/js/dwains-dashboard-loader\.js\?version=([0-9a-z.\-]+)',html))
+                  cfg0=call("dwains_more/configuration/get")
+                  assert cfg0.get("installed_version")=="3.12.8","Unexpected dashboard version"
+                  rev0=revisions()
+                  assert len(rev0)==1,"No unique registered Dwains More revision"
+                  salt="?aqi_deploy="+os.environ["GITHUB_RUN_ID"]
+                  prefix="/dwains_more/js/"
+                  layout="dwains-dashboard-layout.js"
+                  loader="dwains-dashboard-loader.js"
+                  base_name="dwains-dashboard.js"
+                  loader_before=request(prefix+loader+salt)
+                  names=re.findall(rb'"/dwains_more/js/(dwains-more-[a-f0-9]{8}\.js)"',loader_before)
+                  assert len(names)==1,"Unexpected route bundle"
+                  route=names[0].decode()
+                  names=(base_name,route)
+                  originals={name:request(prefix+name+salt) for name in names}
+                  updated={name:patch(raw.decode("utf-8")).encode() for name,raw in originals.items()}
+                  docs=call("config/area_registry/list")
+                  area_ids={item["area_id"] for item in docs}
+                  dr={x["id"]:x.get("area_id") for x in call("config/device_registry/list")}
+                  er={x["entity_id"]:x.get("area_id") or dr.get(x.get("device_id")) for x in call("config/entity_registry/list") if x["entity_id"].startswith("sensor.")}
+                  visible=set()
+                  for state in call("get_states"):
+                      info=state.get("attributes",{})
+                      area=er.get(state.get("entity_id"))
+                      if area not in area_ids or info.get("device_class")!="aqi" or "valid_sources" in info or "total_sources" in info: continue
+                      try: val=float(state["state"])
+                      except (ValueError,TypeError): continue
+                      if math.isfinite(val) and val>=0: visible.add(area)
+                  assert visible,"No existing room AQI sensors detected; left unchanged"
+                  print("ROOMS_WITH_AVAILABLE_AQI",len(visible),flush=True)
+                  h=hashlib.sha256
+                  def hashfile(files):
+                      return "".join(f"{h(body).hexdigest()}  {f}\n" for f,body in files.items()).encode()
+                  diffs={f+".diff":"".join(difflib.unified_diff(originals[f].decode().splitlines(keepends=True),updated[f].decode().splitlines(keepends=True),fromfile=f,tofile=f)).encode() for f in names}
+                  assert all(0<len(v)<7500 for v in diffs.values()),"Patch size unexpectedly large"
+                  for f in names:
+                      with tempfile.TemporaryDirectory() as d:
+                          path=Path(d)/f
+                          path.write_bytes(originals[f])
+                          subprocess.run(["patch","--batch","--forward","-p0"],cwd=d,input=diffs[f+".diff"],capture_output=True,check=True)
+                          assert path.read_bytes()==updated[f]
+                          test_path=path.with_suffix(".mjs")
+                          path.rename(test_path)
+                          subprocess.run(["node","--check",str(test_path)],capture_output=True,check=True)
+                  print("JS_AND_EXACT_DIFF_CHECKED",flush=True)
+                  files={"base.sha256":hashfile(originals),"target.sha256":hashfile(updated),**diffs}
+                  pkg=io.BytesIO()
+                  with tarfile.open(fileobj=pkg,mode="w:gz") as tar:
+                      for name,body in files.items():
+                          member=tarfile.TarInfo(name)
+                          member.size=len(body);member.mode=0o600
+                          tar.addfile(member,io.BytesIO(body))
+                  raw=pkg.getvalue()
+                  encoded=base64.b64encode(raw).decode()
+                  dst="/config/custom_components/dwains_more/js"
+                  backup="/config/.dwains-aqi-before-"+os.environ["GITHUB_RUN_ID"]
+                  def one(command, marker):
+                      send("if "+command+"; then printf '\\nPF%s\\n' "+marker[2:]+"; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
+                      wait(marker)
+                  one("dst="+dst+"; test -d \"$dst\" && test ! -L \"$dst\" && stage=$(mktemp -d /config/.dwains-aqi-stage.XXXXXXXX) && mkdir \"$stage/new\"","PFREADY")
+                  for i in range(0,len(encoded),640):
+                      one("test -n \"$stage\" && printf '%s' '"+encoded[i:i+640]+"' >> \"$stage/data.b64\"","PFB"+str(i))
+                  one("base64 -d \"$stage/data.b64\" > \"$stage/p.tgz\" && printf '%s  %s\\n' "+h(raw).hexdigest()+" \"$stage/p.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/p.tgz\" -C \"$stage\"","PFEXTRACT")
+                  f1,f2=names
+                  one(f'test ! -L "$dst/{f1}" && test ! -L "$dst/{f2}" && (cd "$dst" && sha256sum -c "$stage/base.sha256" >/dev/null) && cp -p "$dst/{f1}" "$dst/{f2}" "$stage/new/"',"PFBEFORE")
+                  one('(cd "$stage/new" && for f in '+f1+' '+f2+'; do if command -v patch >/dev/null; then patch -s -p0 < "$stage/$f.diff" || exit 1; else busybox patch -p0 < "$stage/$f.diff" || exit 1; fi; done && sha256sum -c "$stage/target.sha256" >/dev/null)',"PFPATCHED")
+                  one(f'(cd "$dst" && sha256sum -c "$stage/base.sha256" >/dev/null) && (umask 077; mkdir "{backup}") && cp -p "$dst/{f1}" "$dst/{f2}" "{backup}/"',"PFBACKUP")
+                  switched=False
+                  try:
+                      switched=True
+                      one(f'(cd "$dst" && sha256sum -c "$stage/base.sha256" >/dev/null) && mv "$stage/new/{f1}" "$dst/{f1}" && mv "$stage/new/{f2}" "$dst/{f2}"',"PFINSTALLED")
+                      for name,body in updated.items():
+                          assert request(prefix+name+salt+"&check=1")==body,"New file not served before activation"
+                      request("/api/services/dwains_more/reload",{})
+                      for i in range(12):
+                          rev1=revisions()
+                          if len(rev1)==1 and rev1!=rev0: break
+                          time.sleep(2)
+                      else: raise RuntimeError("Dashboard reload did not advance frontend revision")
+                      for name,body in updated.items():
+                          assert request(prefix+name+"?version="+next(iter(rev1)))==body
+                      assert request(prefix+loader+salt+"&check=1")==loader_before
+                      assert call("dwains_more/configuration/get")==cfg0,"Dashboard settings changed during deployment"
+                      print("VERIFIED_LIVE_TITLE_AQI","ROOMS",len(visible),"REVISION",next(iter(rev1)),"CONFIG_UNCHANGED","NO_CORE_RESTART",flush=True)
+                  except Exception:
+                      if switched:
+                          # Restore only scoped assets and only when bytes have not been changed by another operation.
+                          names_sha=[(name,h(originals[name]).hexdigest(),h(updated[name]).hexdigest()) for name in names]
+                          for name,oldsha,newsha in names_sha:
+                              one(f'actual=$(sha256sum "$dst/{name}" | cut -d " " -f1); case "$actual" in {newsha}) cp -p "{backup}/{name}" "$stage/{name}.restore" && mv "$stage/{name}.restore" "$dst/{name}";; {oldsha}) true;; *) false;; esac',"PFRESTORE"+str(names.index(name)))
+                          request("/api/services/dwains_more/reload",{})
+                          print("REVERTED_SCOPED_FRONTEND",flush=True)
+                      raise
+                  finally:
+                      if term:
+                          try:
+                              one('case "$stage" in /config/.dwains-aqi-stage.*) rm -rf -- "$stage";; *) false;; esac',"PFCLEAN")
+                          except Exception: pass
+              finally:
+                  if term: term.close()
+                  sock.close()
+          
+          if __name__=="__main__":
+              try:
+                  main()
+              except Exception as e:
+                  allowed={"Unexpected dashboard version","No unique registered Dwains More revision","Unexpected route bundle","No existing room AQI sensors detected; left unchanged","New file not served before activation","Dashboard reload did not advance frontend revision","Dashboard settings changed during deployment","HA frontend staging or concurrent-change guard failed","Terminal did not return expected result"}
+                  print("DEPLOY_ERROR",type(e).__name__,getattr(e,"code",""),str(e) if str(e) in allowed else "",flush=True)
+                  sys.exit(1)
+          PY
