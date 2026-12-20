@@ -154,12 +154,9 @@ jobs:
 
                   package="local.y700.googlevoice"
                   cmds={
-                    "power":"date '+%H:%M:%S'; dumpsys power | grep -E 'mWakefulness=|mLastWakeTime|mLastSleepTime' |head -8",
-                    "services":"dumpsys activity services local.y700.googlevoice |grep -E 'ServiceRecord|startRequested='|head -22; settings get secure enabled_accessibility_services | tr : '\\n' | grep local.y700.googlevoice",
-                    "gates":"logcat -d -v threadtime -s Y700LyricsGate:I Y700Lyrics:I Y700NightScreen:I |grep -v -E 'eq=|error=.*URL'|tail -32",
-                    "windows":"dumpsys window windows |grep -Ei 'Slideshow:FotooInfo|Window #[0-9]+.*(local.y700.googlevoice|fotoo|Keyguard)'|head -18; dumpsys window | grep -m4 -E 'mCurrentFocus=|mFocusedApp='",
-                    "problems":"logcat -d -v threadtime -s AndroidRuntime:E |grep -A14 -B3 'Process: local.y700.googlevoice'|tail -22",
-                    "permission":"cmd appops get local.y700.googlevoice SYSTEM_ALERT_WINDOW; dumpsys accessibility |grep -iE 'Bound services|FotooDateService' |head -12"
+                    "time":"date '+%H:%M:%S'; dumpsys power | grep -E 'mWakefulness=|mLastWakeTime|mLastSleepTime' |head -8",
+                    "lock":"dumpsys window policy | grep -iE 'keyguard|mAwake' | grep -viE 'password|notification'|head -40; dumpsys trust | grep -iE 'deviceLocked|isSecure|deviceSecure' | head -10",
+                    "front":"dumpsys window | grep -m4 -E 'mCurrentFocus=|mFocusedApp='; dumpsys window windows | grep -m3 -F Slideshow:FotooInfo; logcat -d -v brief -s Y700LyricsGate:I |tail -10"
                   }
                   out={k:adb(v)[:12500] for k,v in cmds.items()}
                   from cryptography.hazmat.primitives.asymmetric import padding
