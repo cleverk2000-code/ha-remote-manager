@@ -1,0 +1,45 @@
+name: Install verified PhotoFrame 0.1.26 notice layout
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/deploy-photoframe-notice26.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: e766c11987507860b0b93c70422da920ae8bd666
+          path: base-photoframe
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 65580c559dcf68d6c8d7a49f6ca072ee4385b997
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm pinned source, fonts and the approved layout
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+          python -m pip install websocket-client==1.8.0 -r verified-photoframe/photoframe_app/requirements.txt
+          python -m py_compile .github/scripts/deploy-photoframe-notice26.py
+          PYTHONPATH=verified-photoframe/photoframe_app/src:verified-photoframe/tests python -m unittest -v test_render test_weather_metrics
+      - name: Upgrade PhotoFrame and verify running version and PNG
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python -u .github/scripts/deploy-photoframe-notice26.py
