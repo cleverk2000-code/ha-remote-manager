@@ -1,0 +1,108 @@
+name: Read corridor elevator and all-off traces
+on:
+  push:
+    branches: [read-elevator-all-off-20261220]
+    paths: ['.github/workflows/read-elevator-all-off-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python -m pip install websocket-client
+      - name: Read only the relevant HA trace, history and config
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit,urlencode,quote
+          from datetime import datetime,timezone,timedelta
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          base="https://"+u.netloc
+          def api(path,data=None):
+              req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=25) as r:
+                  return json.loads(r.read())
+          def emit(kind,*rows): print(kind,json.dumps(rows,ensure_ascii=False),flush=True)
+          def scan(obj,path="",parents=()):
+              if isinstance(obj,list):
+                  for i,x in enumerate(obj):yield from scan(x,path+"/"+str(i),parents)
+              if isinstance(obj,dict):
+                  keep={k:obj.get(k) for k in ("action","service","trigger","platform","entity_id","target","id","alias","condition","value_template","event_type","delay") if k in obj}
+                  if keep:yield path,keep,parents
+                  for k,v in obj.items():
+                      if k in ("then","else","sequence","default","choose","parallel","actions","action","triggers","trigger","conditions","condition"):
+                          yield from scan(v,path+"/"+k,parents+(tuple(obj.get("if",[])),) if k in ("then","else") else parents)
+          ids={"all_off":"1796222710017","direct":"1797427006383","away":"1794581479489"}
+          entities=set(["event.bogdo_elrebeiteo_button","switch.bogdo_elbe_switch","switch.elbe_switch","event.st_mqtt_zcl_controls_button_2"])
+          cfg={}
+          for label,id in ids.items():
+              try:
+                  c=api("/api/config/automation/config/"+id)
+              except urllib.error.HTTPError as e:
+                  emit("CONFIG_ERROR",label,e.code);continue
+              cfg[label]=c
+              emit("CONFIG",label,id,c.get("alias"),c.get("mode"),c.get("trace"))
+              for path,item,parents in scan(c):
+                  raw=json.dumps(item,ensure_ascii=False)
+                  if ("trigger" in item or "platform" in item) and label in ("all_off","direct"):
+                      item={k:v for k,v in item.items() if k in ("trigger","platform","entity_id","id")}
+                      emit("TRIGGER",label,path,item)
+                      e=item.get("entity_id",[])
+                      entities.update(x for x in ([e] if isinstance(e,str) else e) if isinstance(x,str) and x.startswith(("event.","switch.","binary_sensor.")))
+                  if any(y in raw for y in ("elbe_switch","엘리베이터","elrebeiteo","script.elevator")):
+                      emit("ELEVATOR_CONFIG",label,path,item,parents)
+          try:
+              s=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+              assert json.loads(s.recv()).get("type")=="auth_required"
+              s.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(s.recv()).get("type")=="auth_ok"
+              counter=0
+              def ws(t,**opts):
+                  global counter
+                  counter+=1;s.send(json.dumps(dict(id=counter,type=t,**opts)))
+                  r=json.loads(s.recv())
+                  if not r.get("success"):raise ValueError(r.get("error",{}).get("code"))
+                  return r.get("result")
+              for label,id in ids.items():
+                  rows=ws("trace/list",domain="automation",item_id=id) or []
+                  for row in rows[-12:]:
+                      ts=row.get("timestamp",{}).get("start","")
+                      if not ("2026-12-20T03:5" in ts or ts.startswith("2026-12-20T04:")):continue
+                      rid=row.get("run_id")
+                      if not rid:continue
+                      d=ws("trace/get",domain="automation",item_id=id,run_id=rid) or {}
+                      d=d.get("trace",d) if not ("timestamp" in d or "last_step" in d) else d
+                      track=d.get("trace",{})
+                      emit("TRACE",label,ts,d.get("trigger"),d.get("state"),d.get("script_execution"),d.get("last_step"))
+                      for path,steps in track.items():
+                          for st in steps:
+                              res=st.get("result") or {}
+                              if not isinstance(res,dict):continue
+                              params=res.get("params",{})
+                              svc=(params.get("domain","")+"."+params.get("service","")) if isinstance(params,dict) else ""
+                              tg=params.get("target",{}) if isinstance(params,dict) else {}
+                              ed=params.get("service_data",{}).get("entity_id") if isinstance(params,dict) and isinstance(params.get("service_data",{}),dict) else None
+                              hay=json.dumps([tg,ed],ensure_ascii=False)
+                              er=st.get("error")
+                              if "elbe_switch" in hay or er or (label in ("all_off","direct") and isinstance(res.get("result"),bool)):
+                                  emit("TRACE_DETAIL",label,path,svc,tg,ed,res.get("result"),str(er)[:140] if er else None)
+              s.close()
+          except Exception as e:
+              emit("TRACE_ERROR",type(e).__name__,str(e)[:55] if isinstance(e,ValueError) else "")
+          try:
+              q=urlencode({"filter_entity_id":",".join(sorted(entities)),"end_time":"2026-12-20T04:27:05+00:00","minimal_response":"","no_attributes":""})
+              rows=api("/api/history/period/"+quote("2026-12-20T03:53:00+00:00",safe="")+"?"+q)
+              for seq in rows:
+                  if seq:emit("HISTORY",seq[0].get("entity_id"),[(x.get("last_changed",x.get("last_updated")),x.get("state")) for x in seq])
+          except urllib.error.HTTPError as e:
+              emit("HISTORY_ERROR",e.code)
+          PY
