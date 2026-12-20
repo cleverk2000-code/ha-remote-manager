@@ -1,0 +1,84 @@
+name: Read Dreame shortcut and script metadata
+on:
+  push:
+    branches: [read-dreame-shortcuts-20261220]
+    paths: ['.github/workflows/read-dreame-shortcuts-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install websocket-client==1.8.0 cryptography
+      - name: Read authorized entity metadata only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              try:
+                  dev=call("config/device_registry/list"); ent=call("config/entity_registry/list")
+                  op=urllib.request.build_opener(NoRedirect())
+                  req=urllib.request.Request(origin+"/api/states",headers={"Authorization":"Bearer "+token})
+                  with op.open(req,timeout=20) as f: states={v["entity_id"]:v for v in json.load(f)}
+                  pat=re.compile(r"dreame|r2254|드리미|로청|로봇.?청소",re.I)
+                  short=re.compile(r"shortcut|단축|구역.?청소|지정.?청소",re.I)
+                  ids={e.get("device_id") for e in ent if e.get("entity_id","").startswith("vacuum.") and pat.search(str(e.get("platform",""))+" "+e["entity_id"])}-{None}
+                  ids.update(d["id"] for d in dev if any(pat.search(str(d.get(k,""))) for k in ("manufacturer","model","name","name_by_user")))
+                  devices=[{k:d.get(k) for k in ("name","name_by_user","manufacturer","model","sw_version")} for d in dev if d["id"] in ids]
+                  reg={e["entity_id"]:e for e in ent}
+                  rows=[]
+                  for eid in sorted(set(states)|set(reg)):
+                      e=reg.get(eid,{}); s=states.get(eid,{}); name=s.get("attributes",{}).get("friendly_name") or e.get("name") or e.get("original_name") or ""
+                      vacuum=eid.startswith("vacuum.")
+                      relev=e.get("device_id") in ids or bool(pat.search(str(e.get("platform",""))+" "+eid+" "+name))
+                      if not (vacuum or eid.startswith("script.") or eid.startswith(("button.","select.","scene.","automation.","switch.","sensor.")) and (relev or short.search(eid+" "+name))):continue
+                      out={"id":eid,"name":name,"platform":e.get("platform"),"disabled":e.get("disabled_by"),"hidden":e.get("hidden_by"),"loaded":bool(s),"state":s.get("state")}
+                      if vacuum:out["shortcut_attrs"]={k:v for k,v in s.get("attributes",{}).items() if re.search(r"shortcut",k,re.I)}
+                      rows.append(out)
+                  from cryptography.hazmat.primitives import serialization,hashes
+                  from cryptography.hazmat.primitives.asymmetric import padding
+                  from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                  import base64,zlib
+                  pub=serialization.load_der_public_key(base64.b64decode("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAp22z1QhVjeZ1zOpqvh70EPI+B2ZyGkHjJ2toFXjCy7bwd+pN3xzYlaJRR9pgzNnq5k6nEZIE91NnPcBvj/sRQSp6NtsBAj8mii1xOhtTAU0Kgf/rS84cRlSTFNvm673BFIqjdbUyhQ3yyow8WRAAddDkh4KhzGmN8DYvnL5M5+agZIsIZHngrKiH/L751NbpB//kad4Qcz6ym9J9WBdqYfVHzLbZoN5m6YF1knVjPGEuC6nDg4BUM3+xo9VPctSpx1s0QeRIB5eIZmU32s1YTUFGhuHHgbunbE5SPigntPulB4EgT8dRikncvFxnesKr43ATEE/yvr4MXVRps4mppQIDAQAB"))
+                  key=AESGCM.generate_key(bit_length=256); nonce=os.urandom(12)
+                  wrap=pub.encrypt(key,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+                  data=zlib.compress(json.dumps({"devices":devices,"entries":rows},ensure_ascii=False).encode())
+                  print("DREAME_PRIVATE_RESULT "+base64.b64encode(wrap+nonce+AESGCM(key).encrypt(nonce,data,None)).decode(),flush=True)
+              finally:
+                  sock.close()
+          try: main()
+          except Exception as e:
+              print("DREAME_READ_ERROR",type(e).__name__,getattr(e,"code",None),flush=True)
+              sys.exit(1)
+          PY
