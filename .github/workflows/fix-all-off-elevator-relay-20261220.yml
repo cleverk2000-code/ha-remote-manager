@@ -1,0 +1,109 @@
+name: Fix relay used by the corridor all-off button
+on:
+  push:
+    branches: [fix-all-off-elevator-relay-20261220]
+    paths: ['.github/workflows/fix-all-off-elevator-relay-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Apply and verify only the elevator pulse config
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import copy,json,os,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          base="https://"+u.netloc
+          def api(path,data=None):
+              req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=25) as r:
+                  raw=r.read()
+                  try:return json.loads(raw)
+                  except ValueError:return raw.decode()
+          off="/api/config/automation/config/1796222710017"
+          direct="/api/config/automation/config/1797427006383"
+          oldrelay="switch.elbe_switch"
+          newrelay="switch.bogdo_elbe_switch"
+          def pulse_parts(obj,eid):
+              matches=[]
+              def walk(x):
+                  if isinstance(x,list):
+                      for i in x:walk(i)
+                  if isinstance(x,dict):
+                      if x.get("alias")=="엘리베이터 호출 1회 (2초)" and isinstance(x.get("then"),list):
+                          seq=x["then"]
+                          assert len(seq)==3 and [seq[0].get("action"),seq[-1].get("action")]==["switch.turn_on","switch.turn_off"]
+                          assert seq[1].get("delay",{}).get("seconds")==2
+                          assert [seq[0]["target"]["entity_id"],seq[-1]["target"]["entity_id"]]==[eid,eid]
+                          matches.append(x)
+                      for z in x.values():
+                          if isinstance(z,(dict,list)):walk(z)
+              walk(obj.get("actions",[]))
+              assert len(matches)==1,"Expected one existing all-off pulse"
+              return matches[0]
+          def still_idle():
+              template="{% for a in states.automation if a.attributes.id in ['1796222710017','1797427006383'] %}{{ a.attributes.id }}|{{ a.state }}|{{ a.attributes.current|int(0) }};{% endfor %}"
+              data=api("/api/template",{"template":template})
+              assert isinstance(data,str)
+              assert set(filter(None,data.strip().split(";")))=={"1796222710017|on|0","1797427006383|on|0"},"Automation disabled or running"
+              assert api("/api/states/"+newrelay)["state"]=="off","Relay not idle"
+              assert api("/api/states/input_boolean.away_processing")["state"]=="off","Away routine is running"
+          old=api(off)
+          d=api(direct)
+          assert [d["actions"][i]["target"]["entity_id"] for i in (0,2)]==[newrelay,newrelay]
+          assert [d["actions"][i]["action"] for i in (0,2)]==["switch.turn_on","switch.turn_off"]
+          assert any(x.get("id")=="all_off" and x.get("entity_id")=="event.st_mqtt_zcl_controls_button_2" for x in old["triggers"])
+          try:
+              legacy=api("/api/states/"+oldrelay).get("state","unknown")
+          except urllib.error.HTTPError as e:
+              if e.code!=404:raise
+              legacy="missing"
+          assert legacy in ("missing","unavailable","unknown"),"Legacy relay unexpectedly operational"
+          print("LEGACY_RELAY",legacy,flush=True)
+          want=copy.deepcopy(old)
+          branch=pulse_parts(want,oldrelay)
+          assert isinstance(branch.get("if"),list) and len(branch["if"])==1
+          assert "trigger.id" in branch["if"][0]["value_template"] and "'all_off'" in branch["if"][0]["value_template"]
+          branch["then"][0]["target"]["entity_id"]=newrelay
+          branch["then"][2]["target"]["entity_id"]=newrelay
+          # On an immediately adjacent button press, do not reset a pulse that is already in progress.
+          guard={"condition":"state","entity_id":newrelay,"state":"off"}
+          branch["if"].append(guard)
+          back=copy.deepcopy(want)
+          rollback_copy=pulse_parts(back,newrelay)
+          assert rollback_copy["if"].pop()==guard
+          rollback_copy["then"][0]["target"]["entity_id"]=oldrelay
+          rollback_copy["then"][2]["target"]["entity_id"]=oldrelay
+          assert back==old,"Unexpected change outside the elevator pulse"
+          still_idle()
+          assert api(off)==old and api(direct)==d,"Changed concurrently, not writing"
+          did_post=False
+          try:
+              reply=api(off,want)
+              did_post=True
+              assert reply.get("result")=="ok"
+              got=api(off)
+              assert all(got.get(k)==v for k,v in want.items()),"Readback mismatch"
+              pulse_parts(got,newrelay)
+              assert api(direct)==d,"Direct button config unexpectedly changed"
+              still_idle()
+              print("VERIFIED one 2s pulse with the working relay; duplicate guard; original lights/triggers and standalone button unchanged; no device service called",flush=True)
+          except Exception:
+              if did_post:
+                  if all(api(off).get(k)==v for k,v in want.items()):
+                      api(off,old)
+                      assert all(api(off).get(k)==v for k,v in old.items())
+                      print("ROLLED_BACK",flush=True)
+              raise
+          PY
