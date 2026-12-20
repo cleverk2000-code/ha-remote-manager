@@ -105,27 +105,32 @@ jobs:
               ok(fn and "return" in fn.group(3) and all(word in fn.group(3) for word in ("state","off","humidifying")),"native_badge_state_function_not_found")
               body=fn.group(3)
               # Unavailable list is the only free variable in this tiny installed method.
-              deps=set(re.findall(r'\b([A-Za-z_$][\w$]*)\.includes\(',body))-{fn.group(1),fn.group(2)}
-              ok(len(deps)<=1,"badge_function_dependencies")
-              badge_test="const assert=require('node:assert/strict');"
-              if deps: badge_test+="const "+next(iter(deps))+"=['unavailable','unknown'];"
+              body, dependencies = re.subn(r'(?<![\w$.])[\w$]+(?:\.[\w$]+)*\.includes\(', "__unavailable.includes(",body)
+              ok(dependencies==1,"badge_function_dependencies")
+              dom=re.search(r'_roomDomainEntities\([\w$]+,[\w$]+\)\{',dash)
+              ok(dom and dom.start()<fn.start(),"native_room_badge_selection_missing")
+              domain_method=dash[dom.start():fn.start()].strip()
+              ok(all(k in domain_method for k in ("cfg.hidden","cfg.disabled","cfg.excluded")) and "hidden_in_area" not in domain_method,"unexpected_native_badge_filter")
+              badge_test="const assert=require('node:assert/strict');const __unavailable=['unavailable','unknown'];"
               badge_test+="const active=("+fn.group(1)+","+fn.group(2)+")=>{"+body+"};for(const s of ['off','unknown','unavailable'])assert.equal(active({state:s},'humidifier'),false);for(const s of ['on','humidifying'])assert.equal(active({state:s},'humidifier'),true);"
-              subprocess.run(["node","-e",badge_test],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              badge_test+="const helper={"+domain_method+"};const id='humidifier.test';const box={_hass:{states:{[id]:{entity_id:id,state:'off'}}},configuration:{entities:{[id]:{hidden:true,hidden_in_area:true}}},_entityBelongsToArea:()=>true};const room={area:{area_id:'sample'},entities:[id]};assert.equal(helper._roomDomainEntities.call(box,room,'humidifier').length,0);box.configuration.entities[id].hidden=false;assert.equal(helper._roomDomainEntities.call(box,room,'humidifier').length,1);"
+              br=subprocess.run(["node","-e",badge_test],env={"PATH":os.environ.get("PATH","/usr/bin:/bin")},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+              ok(br.returncode==0,"native_badge_fixture_failed")
               original=rest(LAYOUT)
               ok(original.get("target")=="dwains_more" and not original.get("pending"),"layout_busy")
               for a,k in zip(aset,eid): ok(original["registry"]["entities"][k]["area_id"]==a,"manager_area_mismatch")
               patch_e={}
               for i in (0,2):
                   old=before_e.get(eid[i],{})
-                  f={k:v for k,v in {"disabled":False,"excluded":False,"hidden_in_area":True}.items() if bool(old.get(k))!=v}
+                  f={k:v for k,v in {"disabled":False,"excluded":False,"hidden":False,"hidden_in_area":True}.items() if bool(old.get(k))!=v}
                   if f: patch_e[eid[i]]=f
-              ok(before_e.get(eid[1],{}).get("hidden_in_area") and not(before_e.get(eid[1],{}).get("disabled") or before_e.get(eid[1],{}).get("excluded")),"existing_badge_changed")
+              ok(before_e.get(eid[1],{}).get("hidden_in_area") and not(before_e.get(eid[1],{}).get("disabled") or before_e.get(eid[1],{}).get("excluded") or before_e.get(eid[1],{}).get("hidden")),"existing_badge_changed")
               # This badge groups the humidifier domain. Prevent a different kind of
               # device, a dehumidifier, from lighting the requested humidifier badge.
               excluded_dryers=[]
               for k,e in er.items():
                   own=area(e); old=before_e.get(k,{})
-                  if (not k.startswith("humidifier.") or own not in aset or k in eid or e.get("disabled_by") is not None or e.get("hidden_by") is not None or old.get("disabled") or old.get("excluded")):
+                  if (not k.startswith("humidifier.") or own not in aset or k in eid or e.get("disabled_by") is not None or e.get("hidden_by") is not None or old.get("disabled") or old.get("excluded") or old.get("hidden")):
                       continue
                   try: state=rest("/api/states/"+k)
                   except urllib.error.HTTPError as ex:
@@ -175,7 +180,7 @@ jobs:
                   for k,v in patch_e.items(): expected_entities.setdefault(k,{}).update(v)
                   ok(after["entities"]==expected_entities,"unexpected_hide_or_badge_changes")
                   ok(all(after.get(k)==before[k] for k in set(before)-{"area_cards","entities"}),"unrelated_configuration_changed")
-                  ok(all(after["entities"].get(k,{}).get("hidden_in_area") and not(after["entities"].get(k,{}).get("disabled") or after["entities"].get(k,{}).get("excluded")) for k in eid),"badge_or_room_only_flag_mismatch")
+                  ok(all(after["entities"].get(k,{}).get("hidden_in_area") and not(after["entities"].get(k,{}).get("disabled") or after["entities"].get(k,{}).get("excluded") or after["entities"].get(k,{}).get("hidden")) for k in eid),"badge_or_room_only_flag_mismatch")
                   changed_registry={e["entity_id"]:(e.get("hidden_by"),e.get("disabled_by"),area(e)) for e in ws("config/entity_registry/list") if e["entity_id"] in set(eid+excluded_dryers)}
                   original_registry={k:(er[k].get("hidden_by"),er[k].get("disabled_by"),area(er[k])) for k in eid+excluded_dryers}
                   ok(changed_registry==original_registry,"registry_changed")
