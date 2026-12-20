@@ -1,0 +1,126 @@
+name: Inspect evening E1002 contact and frame dispatch read-only
+on:
+  push:
+    branches: [read-e1002-evening-contact-20261220]
+    paths: ['.github/workflows/read-e1002-evening-contact-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install websocket-client==1.8.0
+      - name: Read existing server telemetry only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              try:
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started"
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      sess=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:
+                      sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                  op=urllib.request.build_opener(NoRedirect())
+                  def app(path, state=None):
+                      headers={"Cookie":"ingress_session="+sess}
+                      data=None
+                      if state is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":state["session"]})
+                          data=b"{}"
+                      with op.open(urllib.request.Request(origin+ep+path,headers=headers,data=data),timeout=35) as f:
+                          return json.load(f)
+                  d=app("api/state")
+                  sd=d.get("seeed") or {}
+                  out={"version":info.get("version"),"state":{"published_at":d.get("published_at"),"published_mode":d.get("published_mode"),"scheduled_mode":d.get("scheduled_mode"),"last_sent":sd.get("last_sent"),"busy":sd.get("busy"),"has_error":bool(sd.get("error"))}}
+                  policy=app("api/curation-policy")
+                  stage=policy.get("stage") or {}
+                  out["curation"]={k:stage.get(k) for k in ("status","date","art_date","activated_at")}
+                  for route in ("api/seeed-diagnose","api/seeed-playlist-check"):
+                      try:
+                          read=app(route,d)
+                          fields=("device_match","device_matches","last_seen","last_online_time","last_refresh_time","last_update","last_sync_time","status","online","online_status","device_status","firmware_version","refresh_interval","battery_saving","power_saving","active_latest","active_count","own_count","active_latest_same_asset")
+                          out[route]={k:read[k] for k in fields if k in read and type(read[k]) in (bool,int,str,type(None))}
+                      except urllib.error.HTTPError as e: out[route]={"http":e.code}
+                      except Exception as e: out[route]={"error_type":type(e).__name__}
+                  from datetime import datetime,timedelta,timezone
+                  from urllib.parse import urlencode,quote
+                  KST=timezone(timedelta(hours=9)); midnight=datetime.now(KST).replace(hour=0,minute=0,second=0,microsecond=0)
+                  def core(url,data=None):
+                      headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"}
+                      with op.open(urllib.request.Request(origin+url,headers=headers,data=None if data is None else json.dumps(data).encode()),timeout=24) as res:
+                          return res.read(1024*1024).decode(errors="replace")
+                  out["recorder"]={}
+                  try:
+                      template=r"""{% set ns=namespace(rows=[]) %}{% for s in states if (s.domain in ['device_tracker','binary_sensor','sensor','update'] and ((s.entity_id ~ ' ' ~ (s.name or '')) | lower | regex_search('e1002|seeed|reterminal|photoframe|sensecraft|iptime'))) %}{% set ns.rows=ns.rows+[s.entity_id] %}{% endfor %}{{ ns.rows|to_json }}"""
+                      ids=json.loads(core("/api/template",{"template":template}))
+                      out["recorder"]["matching_tracker"]=sum(str(x).startswith(("device_tracker.","binary_sensor.")) for x in ids)
+                      out["recorder"]["candidate_count"]=len(ids)
+                      candidates=[x for x in ids if re.search("e1002|seeed|reterminal|photoframe|sensecraft",x,re.I) and not x.startswith("update.")]
+                      if candidates:
+                          q=urlencode({"filter_entity_id":",".join(candidates),"minimal_response":"","no_attributes":""})
+                          h=json.loads(core("/api/history/period/"+quote(midnight.isoformat())+"?"+q))
+                          out["recorder"]["transition_times"]=[[v.get("last_changed",v.get("lu")) for v in g[-25:]] for g in h]
+                  except Exception as e: out["recorder"]["error"]={"type":type(e).__name__,"http":getattr(e,"code",None)}
+                  try:
+                      entries=call("config_entries/get")
+                      if isinstance(entries,list):
+                          out["nearby_integrations_count"]=sum(1 for x in entries if re.search("iptime|router|unifi|openwrt|asuswrt|fritz|omada|seeed|photoframe|sensecraft|reterminal",str(x.get("domain")),re.I))
+                  except Exception as e: out["integrations_error"]=type(e).__name__
+                  try:
+                      log=core("/api/hassio/addons/local_photoframe/logs")
+                      summary={"total_lines":len(log.splitlines()),"time_edges":[],"events":[]}
+                      for line in log.splitlines():
+                          stamp=re.match(r"^\s*(20\d\d-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[,.]\d+)?(?:Z|[+-]\d\d:\d\d)?)",line)
+                          if stamp and stamp.group(1)[:10] in ("2026-12-19","2026-12-20"):
+                              when=stamp.group(1)
+                              if not summary["time_edges"]:summary["time_edges"]=[when,when]
+                              else:summary["time_edges"][1]=when
+                              event=re.search(r"(?i)\b(photoframe running|worker failed|admin operation failed|deploy|downlink|sent|publish|last_seen|contact|wake|boot|serial)\b",line)
+                              if event:summary["events"].append([when,event.group(1).lower()])
+                      summary["events"]=summary["events"][-70:]
+                      out["addon_logs"]=summary
+                  except Exception as e: out["addon_logs"]={"error":type(e).__name__,"http":getattr(e,"code",None)}
+                  print("E1002_EVENING_SAFE",json.dumps(out,separators=(",",":")),flush=True)
+              finally:
+                  sock.close()
+          try: main()
+          except Exception as e:
+              print("E1002_READ_ERROR",type(e).__name__,getattr(e,"code",None),flush=True)
+              sys.exit(1)
+          PY
