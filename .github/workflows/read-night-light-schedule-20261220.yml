@@ -1,0 +1,76 @@
+name: Read current light schedules
+on:
+  push:
+    branches: [read-night-light-schedule-20261220]
+    paths: ['.github/workflows/read-night-light-schedule-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read only and encrypt result
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat >/tmp/mood-check-cert.pem <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIDDzCCAfegAwIBAgIUcsJYZasrU3jrzEMgbEb2Ltl8FfkwDQYJKoZIhvcNAQEL
+          BQAwFzEVMBMGA1UEAwwMSEEtUmVhZC1Pbmx5MB4XDTI2MTIyMDE0MTI1OVoXDTI2
+          MTIyMTE0MTI1OVowFzEVMBMGA1UEAwwMSEEtUmVhZC1Pbmx5MIIBIjANBgkqhkiG
+          9w0BAQEFAAOCAQ8AMIIBCgKCAQEAllfcq9S5NAAgJulq/AcRD5FES3kdxLO8uDuP
+          WnjsNAoV3SL6anijfc05khykBX9e6lOdN16yD+6OJSx01jWG8sIR6k0oonPfapAW
+          Q6XDcWSfCbeb4O4Qe8qAL+MJ6HkQjNQn712EyW2aAslUGshE1f+K4f6Vw3ntOgNT
+          dsOezuQ9KIxMNCnV5yh67dQsTMpqCwp8cWtFvJDPrsTsrpkB37vZ5wxP6psSA0o+
+          SMeCt2Ba1XZQqfGQBZ3wOM6t/PsLyaV/mVsfnLQN7MhYFpJT6Q4KYdYZkU/fZQJs
+          SJzFcOGMX23TqGO3RcpY0/3DJjLnb7PzcX9fL6l5/l9YLzB9jQIDAQABo1MwUTAd
+          BgNVHQ4EFgQU2273Zr+XRmX5nPVE4OpIQckOCg8wHwYDVR0jBBgwFoAU2273Zr+X
+          RmX5nPVE4OpIQckOCg8wDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOC
+          AQEAB8/iqwJK60o+BScSgxJxFNVFGaX8Nf8kiAKV9VXpQyEdYqB1Q/G4bJHdj/FW
+          TLqZsz4v3lKUF0K+ukVIaqkkwwtCzWmSkm703RBnxii5uN0v9MebE62x3XhWQTOO
+          bDQDBaZ0/IImPpt0IEi/ybfFxxg5u4F+NMioGEDGlFDZXqHOjeDwRq1EXkJpD4yk
+          spPH0z79wrG2EUxB5xA2bJowbRT4gtEsOiQ7/0+20rb9JulwgCbjfVGf9qV1WXiV
+          gzJq/I0HeZFCEYYtJ5LoKXcEYqKwtHMNBoG+mQP8eJVhlqoJqN6TGzLU0zippYD7
+          3uzjSTWYXuFimlN1w+5rb8MBwQ==
+          -----END CERTIFICATE-----
+          CERT
+          python - <<'PY'
+          import os,json,re,urllib.request,urllib.error,subprocess,base64
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone,timedelta
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          op=urllib.request.build_opener(NoRedirect())
+          u=urlsplit(os.environ['HA_URL'].strip())
+          assert u.scheme=='https' and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ('','/')
+          origin='https://'+u.netloc
+          headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip(),'Content-Type':'application/json'}
+          def request(path,data=None):
+              with op.open(urllib.request.Request(origin+path,headers=headers,data=None if data is None else json.dumps(data).encode()),timeout=12) as res:
+                  return json.load(res)
+          pat=r'무드\s*등|mudeu?deung|mood.?light|mood_|취침\s*등|night.?light'
+          def match(s): return bool(re.search(pat,s,re.I))
+          def main():
+              tpl="""{% set ns=namespace(a=[],l=[]) %}{% for s in states.automation %}{% set ns.a=ns.a+[[s.entity_id,s.name,s.attributes.id,s.state,s.attributes.last_triggered|string]] %}{% endfor %}{% for s in states.light %}{% set ns.l=ns.l+[[s.entity_id,s.name,s.state,s.attributes.brightness]] %}{% endfor %}{{ dict(a=ns.a,l=ns.l)|to_json }}"""
+              d=request('/api/template',{'template':tpl})
+              lights=[x for x in d['l'] if match(' '.join(x[:2]))]
+              ids=[x[0] for x in lights]
+              entries=[]
+              for x in d['a']:
+                  if not (match(' '.join(x[:2])) or re.search(r'조명|소등|점등|야간|수면|취침|예약|스케줄|light|night|off|schedule|거실|안방|해담|하늘|늘이', ' '.join(x[:2]),re.I)): continue
+                  if not isinstance(x[2],(str,int)): continue
+                  try: config=request('/api/config/automation/config/'+quote(str(x[2]),safe=''))
+                  except urllib.error.HTTPError: continue
+                  raw=json.dumps(config,ensure_ascii=False)
+                  if not (match(' '.join(x[:2])) or any(i in raw for i in ids) or match(raw)): continue
+                  entries.append([x,config])
+              output={'time':datetime.now(timezone(timedelta(hours=9))).isoformat(),'lights':lights,'entries':entries}
+              encrypted=subprocess.run(['openssl','cms','-encrypt','-aes256','-binary','-outform','DER','/tmp/mood-check-cert.pem'],input=json.dumps(output,ensure_ascii=False).encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+              print('MOOD_SAFE '+base64.b64encode(encrypted).decode())
+          try: main()
+          except Exception as e:
+              print('MOOD_ERROR',type(e).__name__,getattr(e,'code',''))
+              raise SystemExit(1)
+          PY
