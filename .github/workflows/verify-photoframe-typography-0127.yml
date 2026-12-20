@@ -1,0 +1,79 @@
+name: Verify PhotoFrame typography after scheduled rendering
+on:
+  push:
+    branches: [verify-photoframe-typography-0127]
+    paths: ['.github/workflows/verify-photoframe-typography-0127.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install websocket-client==1.8.0 Pillow==13.0.0
+      - name: Read only PhotoFrame version and published time
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          import time, datetime
+          from PIL import Image
+          import io
+          def main():
+              u=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert u.scheme=="https" and u.hostname and token and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+              assert json.loads(w.recv()).get("type")=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(w.recv()).get("type")=="auth_ok"
+              serial=0
+              def ws(typ, **params):
+                  nonlocal serial
+                  serial+=1
+                  w.send(json.dumps({"type":typ,"id":serial,**params}))
+                  r=json.loads(w.recv())
+                  assert r["id"]==serial and r["success"], "HA request failed"
+                  return r["result"]
+              slug="local_photoframe"
+              result=ws("supervisor/api",endpoint="/addons/"+slug+"/info",method="get")
+              info=result.get("data",result)
+              assert info["state"]=="started" and info["version"]=="0.1.27"
+              path=info["ingress_entry"].rstrip("/")+"/"
+              assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path)
+              try:
+                  session=ws("hassio/ingress/session",slug=slug)["session"]
+              except (AssertionError,KeyError):
+                  result=ws("supervisor/api",endpoint="/ingress/session",method="post")
+                  session=result.get("data",result)["session"]
+              op=urllib.request.build_opener(NoRedirect())
+              def app(route):
+                  with op.open(urllib.request.Request("https://"+u.netloc+path+route,headers={"Cookie":"ingress_session="+session}),timeout=12) as res:
+                      return res.read(2*1024*1024)
+              since=datetime.datetime.fromisoformat("2026-12-20T23:58:44+09:00")
+              for i in range(23):
+                  s=json.loads(app("api/state"))
+                  try: fresh=datetime.datetime.fromisoformat(s["published_at"])>=since
+                  except (KeyError,TypeError,ValueError): fresh=False
+                  if fresh and s["published_mode"]=="info": break
+                  if i<22: time.sleep(5)
+              with Image.open(io.BytesIO(app("api/preview.png"))) as im:
+                  png_ok=im.format=="PNG" and im.size==(800,480)
+                  if s.get("published_mode")=="info":
+                      assert im.convert("RGB").getpixel((499,44))==(255,0,0)
+              report={"fresh_info":fresh and s.get("published_mode")=="info","png_ok":png_ok,"version":info["version"],"last_published":s.get("published_at")}
+              print("TYPOGRAPHY_RENDER_SAFE "+json.dumps(report))
+              w.close()
+          try:
+              main()
+          except Exception as e:
+              print("VERIFY_ERROR",type(e).__name__)
+              sys.exit(1)
+          PY
