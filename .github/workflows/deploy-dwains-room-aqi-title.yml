@@ -180,7 +180,16 @@ jobs:
                           path.rename(test_path)
                           subprocess.run(["node","--check",str(test_path)],capture_output=True,check=True)
                   print("JS_AND_EXACT_DIFF_CHECKED",flush=True)
-                  files={"base.sha256":hashfile(originals),"target.sha256":hashfile(updated),**diffs}
+                  patcher="\nfunction emit(v) {if (out++) printf \"\\n\"; printf \"%s\",v}\nfunction copy_to(n,   rc) {\n  while (pos < n) {\n    rc=(getline row < original)\n    if (rc!=1) exit 31\n    emit(row)\n    pos++\n  }\n}\nBEGIN {pos=1; hunk=0}\nsubstr($0,1,3)==\"@@ \" {\n  split($2,part,\",\")\n  start=substr(part[1],2)+0\n  if (start<pos) exit 32\n  copy_to(start)\n  hunk=1\n  next\n}\nhunk {\n  op=substr($0,1,1)\n  if (op!=\"+\" && op!=\"-\" && op!=\" \") exit 33\n  body=substr($0,2)\n  if (op!=\"+\") {\n    if ((getline row < original)!=1 || row!=body) exit 34\n    pos++\n  }\n  if (op!=\"-\") emit(body)\n}\nEND {\n  if (hunk!=1) exit 35\n  while ((getline row < original)==1) emit(row)\n  if (eol) printf \"\\n\"\n  close(original)\n}\n".encode()
+                  for name in names:
+                      with tempfile.TemporaryDirectory() as d:
+                          orig=Path(d)/name
+                          orig.write_bytes(originals[name])
+                          code=orig.with_suffix(".awk")
+                          code.write_bytes(patcher)
+                          rebuilt=subprocess.run(["awk","-v","eol="+str(int(originals[name].endswith(b"\n"))),"-v","original="+str(orig),"-f",str(code)],env={**os.environ,"LC_ALL":"C"},input=diffs[name+".diff"],capture_output=True,check=True).stdout
+                          assert rebuilt==updated[name],"Portable patch did not match expected SHA"
+                  files={"apply.awk":patcher,"base.sha256":hashfile(originals),"target.sha256":hashfile(updated),**diffs}
                   pkg=io.BytesIO()
                   with tarfile.open(fileobj=pkg,mode="w:gz") as tar:
                       for name,body in files.items():
@@ -204,7 +213,10 @@ jobs:
                   one("base64 -d \"$stage/data.b64\" > \"$stage/p.tgz\" && printf '%s  %s\\n' "+h(raw).hexdigest()+" \"$stage/p.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/p.tgz\" -C \"$stage\"","PFEXTRACT")
                   f1,f2=names
                   one(f'test ! -L "$dst/{f1}" && test ! -L "$dst/{f2}" && (cd "$dst" && sha256sum -c "$stage/base.sha256" >/dev/null) && cp -p "$dst/{f1}" "$dst/{f2}" "$stage/new/"',"PFBEFORE")
-                  one('(cd "$stage/new" && for f in '+f1+' '+f2+'; do if command -v patch >/dev/null; then patch -s -p0 < "$stage/$f.diff" || exit 1; else busybox patch -p0 < "$stage/$f.diff" || exit 1; fi; done && sha256sum -c "$stage/target.sha256" >/dev/null)',"PFPATCHED")
+                  for f in names:
+                      eol=int(originals[f].endswith(b"\n"))
+                      one(f'LC_ALL=C awk -v eol={eol} -v original="$stage/new/{f}" -f "$stage/apply.awk" "$stage/{f}.diff" > "$stage/{f}.staged" && mv "$stage/{f}.staged" "$stage/new/{f}"',"PFAPPLY"+str(names.index(f)))
+                  one('(cd "$stage/new" && sha256sum -c "$stage/target.sha256" >/dev/null)',"PFPATCHED")
                   one(f'(cd "$dst" && sha256sum -c "$stage/base.sha256" >/dev/null) && (umask 077; mkdir "{backup}") && cp -p "$dst/{f1}" "$dst/{f2}" "{backup}/"',"PFBACKUP")
                   switched=False
                   try:
