@@ -1,0 +1,107 @@
+name: Read kitchen motion history
+on:
+  push:
+    branches: [read-kitchen-motion-range-20261220]
+    paths: ['.github/workflows/read-kitchen-motion-range-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install websocket-client
+      - name: Read kitchen sensor history only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PYTHON_AUDIT'
+          import base64, json, os, re, sys, time, uuid, shlex, urllib.request, urllib.error, xml.etree.ElementTree as ET
+          from urllib.parse import urlsplit
+          import websocket
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response", data=b"{}", headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=35) as response: status=json.load(response)["service_response"]
+                  transport=status["serial"]; hardware=status["hardware_serial"]; model=status["model"]
+                  assert re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,200}",transport) and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}",hardware),"Unexpected tablet identity"
+                  print("HA_TABLET_STATUS_OK",flush=True)
+                  def ha_json(path,obj=None):
+                      headers={"Authorization":"Bearer "+token}
+                      data=None
+                      if obj is not None:
+                          data=json.dumps(obj).encode()
+                          headers["Content-Type"]="application/json"
+                      with op.open(urllib.request.Request(origin+path,data=data,headers=headers),timeout=25) as res:
+                          raw=res.read(1000000).decode()
+                          return json.loads(raw) if res.headers.get_content_type()=="application/json" else raw
+                  from urllib.parse import quote,urlencode
+                  template="""{% for s in states.binary_sensor if 'jubang' in s.entity_id or 'kitchen' in s.entity_id or '주방' in s.name %}{% if s.attributes.device_class in ['motion','occupancy','presence'] or '모션' in s.name or 'motion' in s.entity_id or 'presence' in s.entity_id %}{{ s.entity_id }}|{{ s.attributes.device_class or 'unspecified' }}{{ '\\n' }}{% endif %}{% endfor %}"""
+                  try:
+                      candidates=ha_json("/api/template",{"template":template})
+                      selected=[]
+                      for line in str(candidates).splitlines():
+                          if re.fullmatch(r"binary_sensor\.[a-z0-9_]+\|[a-z_]+",line.strip()):
+                              eid,kind=line.strip().split("|")
+                              if eid not in [x[0] for x in selected]:selected.append((eid,kind))
+                      print("HA_KITCHEN_MOTION_ENTITIES",len(selected),flush=True)
+                      if selected:
+                          query=urlencode({"filter_entity_id":",".join(x[0] for x in selected),
+                              "end_time":"2026-12-20T02:35:36+00:00","minimal_response":"","no_attributes":""})
+                          data=ha_json("/api/history/period/"+quote("2026-12-20T02:25:52+00:00",safe="")+"?"+query)
+                          print("HA_HISTORY_SERIES",len(data),flush=True)
+                          for seq in data:
+                              if not seq:continue
+                              eid=seq[0].get("entity_id","")
+                              kind=dict(selected).get(eid,"unknown")
+                              if eid not in dict(selected):continue
+                              for n,row in enumerate(seq):
+                                  state=row.get("state","")
+                                  instant=row.get("last_changed",row.get("last_updated",""))
+                                  if state in ["on","off","unavailable","unknown"] and re.fullmatch(r"2026-12-20T\d\d:\d\d:\d\d(?:\.\d+)?(?:\+00:00|Z)",instant):
+                                      print("HA_KITCHEN_EVENT",kind,instant,state,"START_STATE" if n==0 else "TRANSITION",flush=True)
+                  except Exception as exc:
+                      print("HA_KITCHEN_HISTORY_ERROR",type(exc).__name__,getattr(exc,"code",None),flush=True)
+
+
+              finally:
+                  if term:
+                      try: term.close()
+                      except Exception: pass
+                  sock.close()
+          if __name__=="__main__":
+              try: main()
+              except Exception as e:
+                  if hasattr(e,"code") and isinstance(e.code,int): print("HA_HTTP_STATUS",e.code,flush=True)
+                  elif hasattr(e,"status_code") and isinstance(e.status_code,int): print("HA_STATUS",e.status_code,flush=True)
+                  elif isinstance(e,AssertionError) and str(e) in ("HA authentication denied","No verified tablet ADB server from HA terminal","Atlas ADB addon not running"): print(str(e),flush=True)
+                  else: print("AUDIT_ERROR",type(e).__name__,flush=True)
+                  sys.exit(1)
+          PYTHON_AUDIT
