@@ -1,0 +1,63 @@
+name: Install verified PhotoFrame 0.1.27 notice typography
+on:
+  push:
+    branches: [deploy-photoframe-typography-0127]
+    paths: ['.github/workflows/deploy-photoframe-typography-0127.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 65580c559dcf68d6c8d7a49f6ca072ee4385b997
+          path: base-photoframe
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 518f56d8be97dd8318e37cec55ec090290ceaaaa
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm pinned source, fonts and the approved layout
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+          python -m pip install websocket-client==1.8.0 -r verified-photoframe/photoframe_app/requirements.txt
+          python -m py_compile .github/scripts/deploy-photoframe-typography-0127.py
+          PYTHONPATH=verified-photoframe/photoframe_app/src:verified-photoframe/tests python -m unittest -v test_render test_weather_metrics test_kids_gpt
+      - name: Require passing exact source build and container smoke test
+        env:
+          EXPECTED_SOURCE_SHA: 518f56d8be97dd8318e37cec55ec090290ceaaaa
+        run: |
+          python - <<'PY'
+          import json, os, time, urllib.request
+          url="https://api.github.com/repos/cleverk2000-code/photoframe-app/actions/runs/50640433478"
+          for _ in range(50):
+              with urllib.request.urlopen(url,timeout=12) as res:
+                  run=json.load(res)
+              assert run["head_sha"]==os.environ["EXPECTED_SOURCE_SHA"]
+              if run["status"]=="completed":
+                  assert run["conclusion"]=="success","Source build or smoke test did not pass"
+                  break
+              time.sleep(8)
+          else:
+              raise RuntimeError("Timed out waiting for source CI; production left unchanged")
+          PY
+      - name: Upgrade PhotoFrame and verify running version and PNG
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: python -u .github/scripts/deploy-photoframe-typography-0127.py
