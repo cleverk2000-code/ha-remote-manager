@@ -1,0 +1,94 @@
+name: Inspect morning device contact and frame dispatch read-only
+on:
+  push:
+    branches: [read-e1002-morning-contact-20261220]
+    paths: ['.github/workflows/read-e1002-morning-contact-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install websocket-client cryptography
+      - name: Read existing server telemetry only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              try:
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started"
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      sess=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:
+                      sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                  op=urllib.request.build_opener(NoRedirect())
+                  def app(path, state=None):
+                      headers={"Cookie":"ingress_session="+sess}
+                      data=None
+                      if state is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":state["session"]})
+                          data=b"{}"
+                      with op.open(urllib.request.Request(origin+ep+path,headers=headers,data=data),timeout=35) as f:
+                          return json.load(f)
+                  d=app("api/state")
+                  sd=d.get("seeed") or {}
+                  out={"version":info.get("version"),"state":{"published_at":d.get("published_at"),"published_mode":d.get("published_mode"),"scheduled_mode":d.get("scheduled_mode"),"last_sent":sd.get("last_sent"),"busy":sd.get("busy"),"has_error":bool(sd.get("error"))}}
+                  for route in ("api/seeed-diagnose","api/seeed-playlist-check"):
+                      try:
+                          read=app(route,d)
+                          fields=("device_match","device_matches","last_seen","last_online_time","last_refresh_time","last_update","last_sync_time","status","online","online_status","device_status","firmware_version","refresh_interval","battery_saving","power_saving","active_latest","active_count","own_count","active_latest_same_asset")
+                          out[route]={k:read[k] for k in fields if k in read and type(read[k]) in (bool,int,str,type(None))}
+                      except urllib.error.HTTPError as e: out[route]={"http":e.code}
+                      except Exception as e: out[route]={"error_type":type(e).__name__}
+                  from cryptography.hazmat.primitives import serialization, hashes
+                  from cryptography.hazmat.primitives.asymmetric import padding
+                  from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                  import base64,zlib
+                  pub=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsLQBYq6EnNiX+yM7tCec\nEISKHLEvj36qW6NMshICTR0PpBVeSaBZxrF1M+Ng5/tFVSphWKRFXxWoUC7NVeTk\nvit/y/SdN6y0Lseo0lv01j274lIzq7Pvxmt1NYrnfgkhcmKbVLplY2UwkwRpCuLo\ntx65P/Jo95yUCyev9tcLUEvaJa4FTWrmJGNtSlvRl32oLqeie5o2japJi2kkKEc9\npJrs1V4Zhk6T172YrK9bdPRP7b1HcABwdFmUDKGr+XgUFv+ntvc+hcCQqsjuGB21\n9XAGGiL7bEgxfDrXM1Ic5nYHSGZY/44WFnJEnUnRpuoGcX5gp1D/JkdBAUA5eg4Q\nSQIDAQAB\n-----END PUBLIC KEY-----\n".encode())
+                  secret=AESGCM.generate_key(bit_length=256)
+                  nonce=os.urandom(12)
+                  wrapped=pub.encrypt(secret,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+                  ct=AESGCM(secret).encrypt(nonce,zlib.compress(json.dumps(out).encode()),None)
+                  print("E1002_ENCRYPTED "+base64.b64encode(wrapped+nonce+ct).decode(),flush=True)
+              finally:
+                  sock.close()
+          try: main()
+          except Exception as e:
+              print("E1002_READ_ERROR",type(e).__name__,getattr(e,"code",None),flush=True)
+              sys.exit(1)
+          PY
