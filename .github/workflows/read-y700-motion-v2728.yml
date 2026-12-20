@@ -153,7 +153,10 @@ jobs:
 
 
                   package="local.y700.googlevoice"
-                  assert re.search(r"versionName=2\.7\.28\b",adb("dumpsys package "+package+" | grep -m1 versionName")),"Expected 2.7.28"
+                  version=re.search(r"versionName=(\d+\.\d+\.\d+)\b",adb("dumpsys package "+package+" | grep -m1 versionName"))
+                  assert version,"Slideshow version unavailable"
+                  print("SLIDESHOW_VERSION",version.group(1),flush=True)
+                  read_epoch=int(time.time())
                   def motion_running():
                       return "ServiceRecord{" in adb("dumpsys activity services "+package+" | grep -F MotionService | head -5")
                   def snapshot():
@@ -187,8 +190,17 @@ jobs:
                               extra=state.group()
                           else:extra=""
                           rows.append((kst,event,extra))
+                  epochs=[int(m.group(1)) for line in log.splitlines() if (m:=re.match(r"\s*(\d{10})(?:\.\d+)?\s+",line))]
+                  def seoul(t): return datetime.fromtimestamp(t,timezone(timedelta(hours=9))).isoformat(timespec="seconds")
+                  print("AUDIT_TIME",seoul(read_epoch),"LOG_FIRST",seoul(min(epochs)) if epochs else "NONE","LOG_LAST",seoul(max(epochs)) if epochs else "NONE",flush=True)
+                  power=adb("dumpsys power | grep -Ei 'mWakefulness=|mLastWakeTime=|mLastSleepTime=|mLastGlobalWakeTime=|mLastGlobalSleepTime=' | head -12")
+                  for ln in power.splitlines():
+                      m=re.search(r"\b(mLast(?:Global)?(?:Wake|Sleep)Time)=\d+\s*\((\d+) ms ago\)",ln)
+                      if m: print("DISPLAY_TRANSITION",m.group(1),seoul(int(time.time())-int(m.group(2))/1000),flush=True)
                   for row in rows[-30:]:print("MOTION_EVENT",*row,flush=True)
-                  camera=adb("dumpsys media.camera | grep -Ei 'Client package name:|local.y700.googlevoice|latest request|Device is active|Ongoing requests' | head -34")
+                  camera=adb("dumpsys media.camera | grep -Ei 'Active Camera Clients|Client package name:|local.y700.googlevoice|latest request|Device is active|Ongoing requests|Camera service events log' | head -50")
+                  current_ownership=camera.split("Camera service events log",1)[0]
+                  print("CAMERA_CURRENT_OWNER",bool(re.search(r"(?:Client package name:|Package Name:)\s*"+re.escape(package)+r"\b",current_ownership,re.I)),flush=True)
                   print("CURRENT","service",live,"awake",awake,"fotoo",frame,"unlocked",unlocked,
                         "camera_mentions_app",package in camera,"camera_streaming",bool(re.search(r"Device is active|Ongoing requests|latest request",camera,re.I)),
                         "log_event_count",len(rows),flush=True)
