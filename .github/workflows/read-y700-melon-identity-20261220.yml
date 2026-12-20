@@ -158,7 +158,16 @@ jobs:
                       if blocks[i]!="com.iloen.melon":continue
                       for line in blocks[i+1].splitlines():
                           match=re.search(r"metadata:\s*size=\d+,\s*description=(퇴사할게[여요])\s*,\s*([\w .()·/&'-]{1,80})",line)
-                          if match:print("MELON_TEST_METADATA",match.group(1).strip(),match.group(2).strip(),flush=True)
+                          hit=re.search(r"퇴사할게[여요]",line)
+                          if hit:
+                              # Print only the selected public test recording's title and the following first metadata field.
+                              fragment=line[hit.end():].strip()
+                              candidate=re.sub(r"^\s*[,|:/·-]+\s*","",fragment).split(",",1)[0].strip()
+                              if 1<=len(candidate)<=70 and re.fullmatch(r"[\w .()·/&'!+-]+",candidate) and not re.search(r"https?|[0-9]{5}",candidate,re.I):
+                                  print("MELON_TEST_METADATA",hit.group(),candidate,flush=True)
+                              else:
+                                  matches=re.findall(r"(?:전소연|소연|[Ss][Oo][Yy][Ee][Oo][Nn]|여자|아이들)",fragment)
+                                  print("MELON_TEST_FIELD_TOKENS",hit.group(),"markers",matches[:8],"field_length",len(candidate),"prefix_separator",fragment[:1] in ",|:/·-",flush=True)
                           match=re.search(r"PlaybackState\s*[{(]\s*state\s*=\s*([A-Z_]+\(\d+\)|\d+).*?\bposition\s*=\s*(-?\d+).*?\bspeed\s*=\s*(-?[\d.]+)",line)
                           if match:print("MELON_TEST_PLAYBACK",*match.groups(),flush=True)
                   data=adb("logcat -b main -d -v epoch -s Y700Melon:I | tail -120")
