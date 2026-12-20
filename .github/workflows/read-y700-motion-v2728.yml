@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "<stdin>", line 42, in <module>
+  File "read.yml", line 179
+    live=motion_running()
+                         ^
+IndentationError: unindent does not match any outer indentation level
