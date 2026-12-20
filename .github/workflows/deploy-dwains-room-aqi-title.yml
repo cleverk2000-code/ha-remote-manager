@@ -193,7 +193,11 @@ jobs:
                   backup="/config/.dwains-aqi-before-"+os.environ["GITHUB_RUN_ID"]
                   def one(command, marker):
                       send("if "+command+"; then printf '\\nPF%s\\n' "+marker[2:]+"; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
-                      wait(marker)
+                      try: wait(marker)
+              except Exception:
+                  print('FAILED_STAGE',marker,flush=True)
+                  raise
+              if not marker.startswith('PFB') or marker in ('PFBEFORE','PFBACKUP'): print('STAGE_OK',marker,flush=True)
                   one("dst="+dst+"; test -d \"$dst\" && test ! -L \"$dst\" && stage=$(mktemp -d /config/.dwains-aqi-stage.XXXXXXXX) && mkdir \"$stage/new\"","PFREADY")
                   for i in range(0,len(encoded),640):
                       one("test -n \"$stage\" && printf '%s' '"+encoded[i:i+640]+"' >> \"$stage/data.b64\"","PFB"+str(i))
