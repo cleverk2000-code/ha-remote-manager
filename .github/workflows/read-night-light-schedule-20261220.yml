@@ -53,7 +53,7 @@ jobs:
           pat=r'무드\s*등|mudeu?deung|mood.?light|mood_|취침\s*등|night.?light'
           def match(s): return bool(re.search(pat,s,re.I))
           def main():
-              tpl="""{% set ns=namespace(a=[],l=[]) %}{% for s in states.automation %}{% set ns.a=ns.a+[[s.entity_id,s.name,s.attributes.id,s.state,s.attributes.last_triggered|string]] %}{% endfor %}{% for s in states.light %}{% set ns.l=ns.l+[[s.entity_id,s.name,s.state,s.attributes.brightness]] %}{% endfor %}{{ dict(a=ns.a,l=ns.l)|to_json }}"""
+              tpl="""{% set ns=namespace(a=[],l=[]) %}{% for s in states.automation %}{% set ns.a=ns.a+[[s.entity_id,s.name,s.attributes.get('id'),s.state,s.attributes.get('last_triggered')|string]] %}{% endfor %}{% for s in states.light %}{% set ns.l=ns.l+[[s.entity_id,s.name,s.state,s.attributes.get('brightness')]] %}{% endfor %}{{ dict(a=ns.a,l=ns.l)|to_json }}"""
               d=request('/api/template',{'template':tpl})
               lights=[x for x in d['l'] if match(' '.join(x[:2]))]
               ids=[x[0] for x in lights]
