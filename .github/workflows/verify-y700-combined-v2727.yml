@@ -1,4 +1,4 @@
-name: Verify direct Fotoo launch with Slideshow overlay
+name: Y700 night-screen read-only audit
 on:
   push:
     branches: [verify-y700-combined-v2727]
@@ -8,10 +8,10 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 26
+    timeout-minutes: 5
     steps:
-      - run: python -m pip install websocket-client
-      - name: Launch Fotoo once via its standard launcher and verify its overlay
+      - run: python -m pip install websocket-client cryptography
+      - name: Collect and encrypt read-only power diagnostics
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
@@ -50,13 +50,6 @@ jobs:
                   op=urllib.request.build_opener(NoRedirect())
                   req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response", data=b"{}", headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
                   with op.open(req,timeout=35) as response: status=json.load(response)["service_response"]
-                  deadline=time.monotonic()+1320
-                  while status.get("slideshow","").strip()!="versionName=2.7.27":
-                      assert time.monotonic()<deadline,"Signed update not yet installed"
-                      time.sleep(24)
-                      try:
-                          with op.open(req,timeout=35) as response: status=json.load(response)["service_response"]
-                      except (urllib.error.HTTPError,TimeoutError):continue
                   transport=status["serial"]; hardware=status["hardware_serial"]; model=status["model"]
                   assert re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,200}",transport) and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}",hardware),"Unexpected tablet identity"
                   print("HA_TABLET_STATUS_OK",flush=True)
@@ -159,43 +152,27 @@ jobs:
 
 
 
-                  pkg="com.bo.fotoo"
-                  version=adb("dumpsys package local.y700.googlevoice | grep -m 1 versionName=")
-                  assert re.search(r"versionName=2\.7\.27\b",version),"Verified tablet changed version; no launch"
-                  screen=adb("dumpsys power | grep -m 1 mWakefulness=")
-                  if not re.search(r"\bmWakefulness=Awake\b",screen):
-                      adb("input keyevent KEYCODE_WAKEUP",20)
-                      time.sleep(2.5)
-                  # Standard launcher intent, never the Slideshow automation or Fotoo autoplay extras.
-                  launch=adb("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n com.bo.fotoo/.ui.splash.FTSplashActivity",30)
-                  accepted=bool(re.search(r"Status:\s*ok|intent has been delivered|task has been brought to the front",launch,re.I))
-                  print("STANDARD_FOTOO_LAUNCH",accepted,flush=True)
-                  assert accepted,"Fotoo launcher intent did not succeed"
-                  for i in range(5):
-                      time.sleep(1.2)
-                      focus=adb("dumpsys window | grep -m 4 -E 'mCurrentFocus=|mFocusedApp='")
-                      win=adb("dumpsys window windows | grep -m 3 -F Slideshow:FotooInfo")
-                      ev=adb("logcat -d -v brief -s Y700LyricsGate:I | grep -E 'Fotoo via|overlay permission unavailable|screen inactive|not Fotoo' | tail -6")
-                      foreground=any(pkg in line and ("mCurrentFocus=" in line or "mFocusedApp=" in line) for line in focus.splitlines())
-                      shown=bool(re.search(r"Window\s*#\d+\s+Window\{[^\n]*Slideshow:FotooInfo",win))
-                      gate=bool(re.search(r"Fotoo via (focused window|active window|usage event)",ev))
-                      if foreground and shown and gate:
-                          print("DIRECT_FOTOO_FOREGROUND_AND_OVERLAY",True,flush=True)
-                          break
-                  else:
-                      print("DIRECT_FOTOO_CHECK",foreground,shown,gate,flush=True)
-                      sys.exit(2)
-                  media=adb("dumpsys media_session | grep -Ei 'Autumn Leaves.*Eddie Higgins Trio|Eddie Higgins Trio.*Autumn Leaves' | head -4")
-                  sample=bool(re.search(r"Autumn Leaves.*Eddie Higgins Trio|Eddie Higgins Trio.*Autumn Leaves",media,re.I))
-                  if sample:
-                      for _ in range(10):
-                          log=adb("logcat -d -v brief -s Y700Lyrics:I | grep -F 'instrumental lyrics hidden source=' | tail -5")
-                          if "instrumental lyrics hidden source=" in log:
-                              print("PLAYING_INSTRUMENTAL_SUPPRESSED",True,flush=True)
-                              break
-                          time.sleep(4)
-                      else: print("LIVE_INSTRUMENTAL_SAMPLE_NOT_CONFIRMED",flush=True)
-                  else: print("NO_LIVE_INSTRUMENTAL_SAMPLE_PLAYING",flush=True)
+                  package="local.y700.googlevoice"
+                  cmds={
+                    "power":"date '+%H:%M:%S'; dumpsys power | grep -E 'mWakefulness=|mLastWakeTime|mLastSleepTime' |head -8",
+                    "services":"dumpsys activity services local.y700.googlevoice |grep -E 'ServiceRecord|startRequested='|head -22; settings get secure enabled_accessibility_services | tr : '\\n' | grep local.y700.googlevoice",
+                    "gates":"logcat -d -v threadtime -s Y700LyricsGate:I Y700Lyrics:I Y700NightScreen:I |grep -v -E 'eq=|error=.*URL'|tail -32",
+                    "windows":"dumpsys window windows |grep -Ei 'Slideshow:FotooInfo|Window #[0-9]+.*(local.y700.googlevoice|fotoo|Keyguard)'|head -18; dumpsys window | grep -m4 -E 'mCurrentFocus=|mFocusedApp='",
+                    "problems":"logcat -d -v threadtime -s AndroidRuntime:E |grep -A14 -B3 'Process: local.y700.googlevoice'|tail -22",
+                    "permission":"cmd appops get local.y700.googlevoice SYSTEM_ALERT_WINDOW; dumpsys accessibility |grep -iE 'Bound services|FotooDateService' |head -12"
+                  }
+                  out={k:adb(v)[:12500] for k,v in cmds.items()}
+                  from cryptography.hazmat.primitives.asymmetric import padding
+                  from cryptography.hazmat.primitives import hashes,serialization
+                  from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                  import zlib
+                  pem="-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtH5QJZ56+grQGbx3xP6U\nSJrwWO1pgDE0ZKrSk9nObTpqy9Y+Bev5++cJ5XJcYnMdflydSnPYeW2bLLLJx8rE\n6TCmfKzjb1zHFOzVTiIFb9PIBIrtgxpnAJ9znPnd5fk8HDCuWyj74WGgyJwhzSBF\nVTIjcmJs+gCBU9+RpZ9yyW8UylAoQcmUv6H4XxQZytS+4PA6chr8f4wsRGAq0hlv\nG8EoPGguKgdPDgwsAITBOZQoOoVeXPKII9HBIXeUoaa0mSOfc3TOmBKNxjl9WWGg\nYXggZMUv8PT+yDLJ3rrhtW+r4Sy1PJ1dyR6I6kRc5TQ/GRDzXg5Vl0OEN7ODztkN\nZQIDAQAB\n-----END PUBLIC KEY-----\n".encode()
+                  key=AESGCM.generate_key(bit_length=256); nonce=os.urandom(12)
+                  pub=serialization.load_pem_public_key(pem)
+                  wrapped=pub.encrypt(key,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+                  ct=AESGCM(key).encrypt(nonce,zlib.compress(json.dumps(out).encode()),None)
+                  encoded=base64.b64encode(wrapped+nonce+ct).decode()
+                  for n in range(0,len(encoded),3500): print("Y700_ENCRYPTED "+encoded[n:n+3500],flush=True)
               finally:
                   if term:
                       try: term.close()
