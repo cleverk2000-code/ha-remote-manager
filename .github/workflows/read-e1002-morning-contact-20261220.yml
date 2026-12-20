@@ -75,11 +75,50 @@ jobs:
                           out[route]={k:read[k] for k in fields if k in read and type(read[k]) in (bool,int,str,type(None))}
                       except urllib.error.HTTPError as e: out[route]={"http":e.code}
                       except Exception as e: out[route]={"error_type":type(e).__name__}
+                  from datetime import datetime,timedelta,timezone
+                  from urllib.parse import urlencode,quote
+                  KST=timezone(timedelta(hours=9)); midnight=datetime.now(KST).replace(hour=0,minute=0,second=0,microsecond=0)
+                  def core(url,data=None):
+                      headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"}
+                      with op.open(urllib.request.Request(origin+url,headers=headers,data=None if data is None else json.dumps(data).encode()),timeout=24) as res:
+                          return res.read(1024*1024).decode(errors="replace")
+                  out["frame_program"]={"quiet":d.get("quiet"),"rows":d.get("schedule_rows")}
+                  out["recorder"]={}
+                  try:
+                      template=r"""{% set ns=namespace(rows=[]) %}{% for s in states if (s.domain in ['device_tracker','binary_sensor','sensor','update'] and ((s.entity_id ~ ' ' ~ (s.name or '')) | lower | regex_search('e1002|seeed|reterminal|photoframe|sensecraft|iptime'))) %}{% set ns.rows=ns.rows+[s.entity_id] %}{% endfor %}{{ ns.rows|to_json }}"""
+                      ids=json.loads(core("/api/template",{"template":template}))
+                      out["recorder"]["matching_tracker"]=sum(str(x).startswith(("device_tracker.","binary_sensor.")) for x in ids)
+                      out["recorder"]["matched_ids"]=ids
+                      candidates=[x for x in ids if re.search("e1002|seeed|reterminal|photoframe|sensecraft",x,re.I) and not x.startswith("update.")]
+                      if candidates:
+                          q=urlencode({"filter_entity_id":",".join(candidates),"minimal_response":"","no_attributes":""})
+                          h=json.loads(core("/api/history/period/"+quote(midnight.isoformat())+"?"+q))
+                          out["recorder"]["history"]=[[{k:v.get(k) for k in ("entity_id","last_changed","last_updated","state") if k in v and (k!="state" or isinstance(v[k],str) and re.fullmatch(r"[a-zA-Z0-9_ .:+-]{1,40}",v[k]))} for v in g[:80]] for g in h]
+                  except Exception as e: out["recorder"]["error"]={"type":type(e).__name__,"http":getattr(e,"code",None)}
+                  try:
+                      entries=call("config_entries/get")
+                      if isinstance(entries,list):
+                          out["nearby_integrations"]=[str(x.get("domain")) for x in entries if re.search("iptime|router|unifi|openwrt|asuswrt|fritz|omada|seeed|photoframe|sensecraft|reterminal",str(x.get("domain")),re.I)]
+                  except Exception as e: out["integrations_error"]=type(e).__name__
+                  try:
+                      log=core("/api/hassio/addons/local_photoframe/logs")
+                      summary={"total_lines":len(log.splitlines()),"time_edges":[],"events":[]}
+                      for line in log.splitlines():
+                          stamp=re.match(r"^\s*(20\d\d-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[,.]\d+)?(?:Z|[+-]\d\d:\d\d)?)",line)
+                          if stamp and stamp.group(1)[:10] in ("2026-12-19","2026-12-20"):
+                              when=stamp.group(1)
+                              if not summary["time_edges"]:summary["time_edges"]=[when,when]
+                              else:summary["time_edges"][1]=when
+                              event=re.search(r"(?i)\b(photoframe running|worker failed|admin operation failed|deploy|downlink|sent|publish|last_seen|contact|wake|boot|serial)\b",line)
+                              if event:summary["events"].append([when,event.group(1).lower()])
+                      summary["events"]=summary["events"][-70:]
+                      out["addon_logs"]=summary
+                  except Exception as e: out["addon_logs"]={"error":type(e).__name__,"http":getattr(e,"code",None)}
                   from cryptography.hazmat.primitives import serialization, hashes
                   from cryptography.hazmat.primitives.asymmetric import padding
                   from cryptography.hazmat.primitives.ciphers.aead import AESGCM
                   import base64,zlib
-                  pub=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsLQBYq6EnNiX+yM7tCec\nEISKHLEvj36qW6NMshICTR0PpBVeSaBZxrF1M+Ng5/tFVSphWKRFXxWoUC7NVeTk\nvit/y/SdN6y0Lseo0lv01j274lIzq7Pvxmt1NYrnfgkhcmKbVLplY2UwkwRpCuLo\ntx65P/Jo95yUCyev9tcLUEvaJa4FTWrmJGNtSlvRl32oLqeie5o2japJi2kkKEc9\npJrs1V4Zhk6T172YrK9bdPRP7b1HcABwdFmUDKGr+XgUFv+ntvc+hcCQqsjuGB21\n9XAGGiL7bEgxfDrXM1Ic5nYHSGZY/44WFnJEnUnRpuoGcX5gp1D/JkdBAUA5eg4Q\nSQIDAQAB\n-----END PUBLIC KEY-----\n".encode())
+                  pub=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwCgBBmgdrviXfxhABSCM\nemLTG6KdpLP21BuZDJacIePY32H+lE4Trw9VlHDMUfIK8sWHT8f88EG15lUeL4Qn\nC/3yL2D9P4j6xuoBz1Z32vzEiiS6P+uPBWKmsjYPjlR0sQ2uOGdKXDNxMw2sfycF\n8DPzno/Tr5P1AqM8vFFagC4bGesREoalPi8bqDeFUzO2hi5RJVqgbl3Q+7tSz7tH\nY588jsyAl03frKSW7auY24Iruk0xh1wgk8G+05mfqd+1EEAbECCqJKR7/w0y+4ES\nP4JCX9mnT5Jj7uqFJM2WKEg0CYaIc25jJGaqo1vVovzxDpLs1UfrBOEc6jjOhuBG\nLwIDAQAB\n-----END PUBLIC KEY-----\n".encode())
                   secret=AESGCM.generate_key(bit_length=256)
                   nonce=os.urandom(12)
                   wrapped=pub.encrypt(secret,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
