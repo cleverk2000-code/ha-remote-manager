@@ -193,7 +193,7 @@ jobs:
                       if re.search(r"state=(?:3|6|8)\b",first):
                           print("SKIPPED_ACTIVE_PLAYBACK",flush=True);return
                       command="am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method search --es title "+shlex.quote("퇴사할게여")+" --es artist "+shlex.quote("소연")
-                      begin=int(adb("date +%s").strip())
+                      begin=int(time.time())-3
                       attempted=True
                       outcome=adb(command,38)
                       print("BROADCAST","completed","Broadcast completed" in outcome,"denied","Permission Denial" in outcome,flush=True)
