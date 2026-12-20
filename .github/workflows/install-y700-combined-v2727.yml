@@ -1,0 +1,84 @@
+name: Install signed Y700 2.7.27 and verify the installed version
+on:
+  push:
+    branches: [install-y700-combined-v2727]
+    paths: ['.github/workflows/install-y700-combined-v2727.yml']
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Wait for the exact signed release and install without waking the screen
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json,os,re,sys,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          VERSION="2.7.27"
+          TARGET="67ecc16f8bd8f32c36a232272b5620e16c16bf64"
+          REPO="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def public(path):
+              req=urllib.request.Request(REPO+path,headers={"User-Agent":"Y700-versioned-install","Accept":"application/vnd.github+json"})
+              with opener.open(req,timeout=20) as f:return json.load(f)
+          def go():
+              deadline=time.monotonic()+1070
+              name="Y700-GoogleVoice-"+VERSION+".apk"
+              while True:
+                  try:
+                      rel=public("/releases/tags/google-v"+VERSION)
+                      assert not rel.get("draft") and not rel.get("prerelease")
+                      assets={a.get("name"):a for a in rel.get("assets",[]) if a.get("state")=="uploaded"}
+                      if name in assets and "SIGNING-CERT-SHA256" in assets:
+                          tag=public("/git/ref/tags/google-v"+VERSION)["object"]
+                          if tag["type"]=="tag":tag=public("/git/tags/"+tag["sha"])["object"]
+                          assert tag["type"]=="commit" and tag["sha"]==TARGET,"Unexpected release target"
+                          digest=assets[name]["digest"]
+                          assert re.fullmatch(r"sha256:[a-f0-9]{64}",digest)
+                          assert 0<assets[name]["size"]<30_000_000
+                          break
+                  except urllib.error.HTTPError as err:
+                      if err.code not in (404,429,500,502,503,504):raise
+                  if time.monotonic()>=deadline:raise TimeoutError("Signed release not yet published")
+                  time.sleep(36)
+              print("SIGNED_RELEASE_TARGET_VERIFIED",VERSION,flush=True)
+              u=urlsplit(os.environ["HA_URL"].strip())
+              assert u.scheme=="https" and u.hostname and u.path in ("","/") and not (u.username or u.password or u.query or u.fragment)
+              tok=os.environ["HA_TOKEN"].strip();assert tok
+              base="https://"+u.netloc+"/api/services/y700adb/"
+              def call(service,payload=None,timeout=30):
+                  req=urllib.request.Request(base+service+"?return_response",data=json.dumps(payload or {}).encode(),headers={"Authorization":"Bearer "+tok,"Content-Type":"application/json"},method="POST")
+                  with opener.open(req,timeout=timeout) as f:return json.load(f)["service_response"]
+              def version(status):
+                  m=re.fullmatch(r"\s*versionName=(\d+\.\d+\.\d+)\s*",status.get("slideshow",""))
+                  return m.group(1) if m else "unknown"
+              before=call("status"); initial=version(before)
+              print("Y700_BEFORE",initial,flush=True)
+              assert before.get("hardware_serial") and initial in {"2.7.25","2.7.26",VERSION},"Unexpected installed package; no write"
+              if initial!=VERSION:
+                  try:
+                      installed=call("install_apk",{"version":VERSION,"confirm":True},timeout=160)
+                      assert installed.get("installed") is True and installed.get("version_requested")==VERSION
+                      assert installed.get("sha256")==digest,"Release digest mismatch"
+                      print("APK_INSTALL_AND_DIGEST_VERIFIED",flush=True)
+                  except (TimeoutError,urllib.error.HTTPError) as err:
+                      print("INSTALL_RESPONSE_UNCERTAIN",getattr(err,"code",None),flush=True)
+              after=None
+              for _ in range(8):
+                  time.sleep(4)
+                  after=call("status")
+                  assert before["hardware_serial"]==after.get("hardware_serial"),"Unexpected hardware identity"
+                  if version(after)==VERSION:break
+              assert version(after or {})==VERSION,"Installed version not verified"
+              print("Y700_INSTALLED_VERSION",VERSION,flush=True)
+          try: go()
+          except Exception as exc:
+              print("INSTALL_OR_VERIFY_ERROR",type(exc).__name__,getattr(exc,"code",None),flush=True)
+              sys.exit(1)
+          PY
