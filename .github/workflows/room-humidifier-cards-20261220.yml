@@ -70,7 +70,7 @@ jobs:
               reg=ws("config/area_registry/list")
               areas={}
               for i,grp in enumerate(GROUPS):
-                  found=[a for a in reg if any(h(a.get(k)) in grp for k in ("area_id","name"))]
+                  found=[a for a in reg if h(a.get("name")) in grp] or [a for a in reg if h(a.get("area_id")) in grp]
                   if len(found)!=1: raise RuntimeError("Room match "+str(i)+" "+str(len(found)))
                   areas[str(i)]=shrink(found[0],["area_id","name"])
               aids={a["area_id"] for a in areas.values()}
