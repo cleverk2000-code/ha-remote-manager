@@ -47,9 +47,18 @@ jobs:
           assert u.scheme=='https' and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ('','/')
           origin='https://'+u.netloc
           headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip(),'Content-Type':'application/json'}
+          LAST_REQUEST={}
           def request(path,data=None):
-              with op.open(urllib.request.Request(origin+path,headers=headers,data=None if data is None else json.dumps(data).encode()),timeout=12) as res:
-                  return json.load(res)
+              LAST_REQUEST.update(path=path,method='GET' if data is None else 'POST')
+              read_only=data is None or path=='/api/template'
+              for i in range(2 if read_only else 1):
+                  try:
+                      with op.open(urllib.request.Request(origin+path,headers=headers,data=None if data is None else json.dumps(data).encode()),timeout=20) as res:
+                          return json.load(res)
+                  except urllib.error.HTTPError:
+                      raise
+                  except (urllib.error.URLError,TimeoutError):
+                      if not read_only or i: raise
           EXPECTED={"1796222710017":"0ba383fd7d2447c2ac4766120c3b19532e51baa299d3c2b0da70f7af045c092f","1794581479489":"2dee5eb7317a24812003322f5f759302f3a5ac13029e2ae3ed76f78e8f449ec4","1796210696365":"652a14e3dd4b9c4a2064aefd1e8cb6116bf50953d13034adc795368d43ad3cd5","unknown":"7a80062781a1bbc77bf9eabf03928f73df6b5c0673edbfd7f0950f00379ec2e9"}
           
           from copy import deepcopy
@@ -137,28 +146,33 @@ jobs:
               schedule=variables[M][2:-2].strip()
               keep=a['actions'][3]['variables']['protected_mood_lights'].replace("is_state('input_boolean.away_active','off')",'fixture_at_home')
               heating=b['actions'][5]['then'][1]['variables']['all_lights']
-              pre=[]
-              expected=[]
-              for hour in (7,8,20,21):
-                  for weekday in range(7):
-                      pre+=['{% set current_hour='+str(hour)+' %}{% set current_weekday='+str(weekday)+' %}',"{{ 1 if "+schedule+" else 0 }}"]
-                      expected.append('1' if hour in (7,21) else '0')
+              scheduled=('{% for current_hour in [7,8,20,21] %}'
+                         '{% for current_weekday in range(7) %}'
+                         '{{ 1 if '+schedule+' else 0 }}'
+                         '{% endfor %}{% endfor %}')
               mood=a['actions'][0]['variables']['mood_lights']
-              old_templates=[variables[k][2:-2].strip().replace("is_state('sun.sun', 'below_horizon')",'fixture_below_horizon') for k in ('haedam_protected','haneul_protected','geosil_protected')]
-              for trig,physical_case in ((None,False),({'id':'wallpad_all_off'},False),({'id':'bedroom_hold'},False),({'id':'all_off','entity_id':'event.fixture_other'},False),({'id':'all_off','entity_id':P},True)):
+              options=[]
+              expected=[]
+              for trig,physical_case in (({},False),({'id':'wallpad_all_off'},False),({'id':'bedroom_hold'},False),({'id':'all_off','entity_id':'event.fixture_other'},False),({'id':'all_off','entity_id':P},True)):
                   for athome in (False,True):
                       for hour in (13,22):
-                          pre+=["{% set trigger="+jinja_fixture(trig if trig is not None else {})+" %}","{% set fixture_at_home="+jinja_fixture(athome)+" %}","{% set fixture_below_horizon="+jinja_fixture(hour==22)+" %}","{% set current_hour="+str(hour)+" %}{% set current_weekday=2 %}","{% set mood_lights="+jinja_fixture(mood)+" %}"]
-                          pre+=[ "{% set "+v+"="+expr+" %}" for v,expr in zip(('haedam_protected','haneul_protected','geosil_protected'),old_templates)]
-                          pre+=["{% set entry_lights_only_off="+physical+" %}","{% set result %}"+keep+"{% endset %}"]
+                          options.append((trig,athome,hour))
                           for e in mood:
-                              pre+=["{{ 1 if '"+e+"' in result else 0 }}"]
                               expected.append('1' if (not physical_case if e==L else hour==22 or (physical_case and athome)) else '0')
-              for t,init,allow in (({'id':'switch_toggle','entity_id':Q},True,True),({'id':'switch_toggle','entity_id':Q},False,False),({'id':'switch_toggle','entity_id':'event.fixture_other'},True,False),({'id':'manual_away'},True,False),({'id':'reaway_timer'},False,False),({'id':'ha_start'},False,False),({},False,False)):
-                  pre+=["{% set trigger="+jinja_fixture(t)+" %}{% set initial_away="+jinja_fixture(init)+" %}","{% set result %}"+heating+"{% endset %}","{{ 1 if '"+L+"' in result else 0 }}"]
-                  expected.append('1' if allow else '0')
-              out=request('/api/template',{'template':'"'+''.join(pre)+'"'})
-              assert out==''.join(expected),'HA template matrix mismatch'
+              pre=["{% set options="+jinja_fixture(options)+" %}{% set mood_lights="+jinja_fixture(mood)+" %}{% for case in options %}",
+                   "{% set trigger=case[0] %}{% set fixture_at_home=case[1] %}{% set current_hour=case[2] %}{% set fixture_below_horizon=(current_hour==22) %}{% set current_weekday=2 %}"]
+              for v in ('haedam_protected','haneul_protected','geosil_protected'):
+                  expr=variables[v][2:-2].strip().replace("is_state('sun.sun', 'below_horizon')",'fixture_below_horizon')
+                  pre+=["{% set "+v+"="+expr+" %}"]
+              pre+=["{% set entry_lights_only_off="+physical+" %}","{% set result %}"+keep+"{% endset %}","{% for entity in mood_lights %}{{ 1 if entity in result else 0 }}{% endfor %}{% endfor %}"]
+              cases=[({'id':'switch_toggle','entity_id':Q},True,True),({'id':'switch_toggle','entity_id':Q},False,False),({'id':'switch_toggle','entity_id':'event.fixture_other'},True,False),({'id':'manual_away'},True,False),({'id':'reaway_timer'},False,False),({'id':'ha_start'},False,False),({},False,False)]
+              heat=("{% set options="+jinja_fixture([(t,i) for t,i,e in cases])+" %}{% for case in options %}"
+                    "{% set trigger=case[0] %}{% set initial_away=case[1] %}{% set result %}"+heating+"{% endset %}"
+                    "{{ 1 if '"+L+"' in result else 0 }}{% endfor %}")
+              expected_total=('1'*7+'0'*14+'1'*7)+''.join(expected)+''.join('1' if allow else '0' for _,_,allow in cases)
+              assert len(expected_total)==115,'test fixture length'
+              out=request('/api/template',{'template':'"'+scheduled+''.join(pre)+heat+'"'})
+              assert out==expected_total,'HA template matrix mismatch'
               return {'night_boundary_by_weekday':28,'lights_only_and_general_protection':80,'heating_source_cases':7}
           def states():
               return {k:request('/api/states/'+entity) for k,entity in LIVE.items()}
@@ -211,6 +225,6 @@ jobs:
           try:
               result(main())
           except Exception as e:
-              result({'error_type':type(e).__name__,'http':getattr(e,'code',None),'marker':str(e)[:150] if type(e) is AssertionError else None})
+              result({'error_type':type(e).__name__,'http':getattr(e,'code',None),'marker':str(e)[:150] if type(e) is AssertionError else None,'last_request':LAST_REQUEST,'reason_type':type(getattr(e,'reason',None)).__name__})
               raise SystemExit(1)
           PY
