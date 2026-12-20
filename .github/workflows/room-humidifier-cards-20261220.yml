@@ -38,82 +38,181 @@ jobs:
           -----END CERTIFICATE-----
           CERT
           python - <<'PY'
-          import base64, sys, json, hashlib, os, re, subprocess, urllib.request, urllib.error
+          import base64,copy,hashlib,json,math,os,re,subprocess,sys,urllib.request,urllib.error
           from urllib.parse import urlsplit
           import websocket
-          GROUPS = [["7f37b7e0f63dfca9478b77e8b5937b5bf44f23796663246b543ed61378941948","495964517b11bfd1cb8cb3d8b1f46ecebba16067088843d451c5785edfde96ab","495964517b11bfd1cb8cb3d8b1f46ecebba16067088843d451c5785edfde96ab","2056161f9e4e3dbdfa090e56173a2c61f61e5beff7f8c3b6f8a98c65d7fd664b"],["d77e2b9ab1ec4fa6553b783b2b7465bfc634750bbfe37633acc5aee9520a53bd","ee0f477a3c0597c1d2602d7ab1c43e32c822f22434f10dcfe4972c9805254744","2a7e01b92ef24a00fcee9cac78272224b1b232a7fc2fd2e6e7caa46a0adea5d6","e006c404bb0bff3b0de170b29877da2a4858d6592dc503505268433713c63903","0934284cb785012383b02480c905e0b44ef3df2f85de63f1b81b3ac10527550a"],["8f5394b72c03a1de9d1d23a297a567bbc1d4be8579dc483a2c31c56abb053df8","41643c7d42dc2b0fe61ee7f500714b8ce2f8c7166d000d8e2361b71f4d66916f","4cd0df8d103d3a7b39d077f28b99ebbec8c69bfb93a91da28221991b00c99a64","7827b953c0ee09a260fa803034db06f85347a2cc6edf181f31b6d4ce7d67b5f2"]]
-          def h(x): return hashlib.sha256(str(x).casefold().replace(" ","").encode()).hexdigest()
-          def tokens(o,fields): return " ".join(str(o.get(x) or "") for x in fields)
-          def shrink(o,keys): return {k:o.get(k) for k in keys if k in o}
-          M = re.compile(r"humidifier|humidif|zhimi.hum|deerma|mist|\uac00\uc2b5",re.I)
-          D = re.compile(r"relative.humidity|water|tank|humidity|temperature|mist|battery|mode|humidif|gaseub|\uc2b5\ub3c4|\uc218\uc704|\ubb3c",re.I)
+          LOCKS={"area_ids":["2056161f9e4e3dbdfa090e56173a2c61f61e5beff7f8c3b6f8a98c65d7fd664b","05e7db4902209dbab6891dc9af290c4c77d81816d59374ec01610ec6a163983f","0934284cb785012383b02480c905e0b44ef3df2f85de63f1b81b3ac10527550a"],"targets":[{"level":"0c7368c380e59d284441e6748e8c3e889cb85485cc0572b70336a5954f00453b","humidity":"2664ce78b873dd4a5c479324c1881a4ce0f5918c0c3267e6655945ac11dd42c0","temp":"739c6e558b4b33bc135d061f887a32756d86d7f8f34b6949d52be747f80a96bc","primary":"f732b748f61aa00508f54dde7b493040681808208412feb4f32ace4f5c3bcee8","count":11},{"level":"81202bd7a4c9eef7f8184b1e6d098ed0d605ace242a1faa77dfeb7750106e7ad","humidity":"97df1ded3c065558c2b8099bef91aee94c89bf9a6e038fbf09f371a0bdd658dd","temp":"be43c9158b2cad88377ae869351fb6d4678b147bf1a20822449eaf98757f2d73","primary":"062b623d57b044a28a142819237f4ff050e4515efd308c2eb447955ab4b2b090","count":12}],"source":"c6b95681720bf02f8c1981bfe11bf667ac8958671bfe4d7f039a18b45defead2","areas":{"0":"c6cbfeb55deb129f83824099ea09da642f2f5c253a688df648fcee129d4aa7f9","1":"88307296719580dc8cff756216e6c1ed060713d2c10ffedbbd039653f8ee7e98"}}
+          FILE="00-room-humidifier.yaml"
+          LAYOUT="/api/dwain_addon/layout"
+          CLASS="custom:mini-humidifier"
+          SPANS={"colSpan":"col_span","rowSpan":"row_span","colSpanLg":"col_span_lg","rowSpanLg":"row_span_lg","colSpanXl":"col_span_xl","rowSpanXl":"row_span_xl"}
+          MAPPER="""(value) => {
+            const key = String(value ?? '').trim().toLowerCase();
+            if (['normal', '1'].includes(key)) return '\uc815\uc0c1';
+            if (['low', 'min', 'empty', '0'].includes(key)) return '\ubd80\uc871';
+            if (['max', 'full', '2'].includes(key)) return '\uac00\ub4dd';
+            return key && !['unknown', 'unavailable'].includes(key) ? String(value) : '\u2014';
+          }"""
+          def h(x): return hashlib.sha256(x.encode()).hexdigest()
+          def digest(x): return h(json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=False))
+          def verify(cond,why):
+              if not cond: raise RuntimeError(why)
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,*a,**kw): return None
           def main():
               u=urlsplit(os.environ["HA_URL"].strip())
-              assert u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
-              tok=os.environ["HA_TOKEN"].strip(); assert tok
+              verify(u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/"),"untrusted_origin")
+              token=os.environ["HA_TOKEN"].strip()
+              verify(bool(token),"missing_auth")
               op=urllib.request.build_opener(NoRedirect())
-              def rest(path):
-                  with op.open(urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+tok}),timeout=12) as r: return json.load(r)
-              s=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=24,redirect_limit=0)
-              assert json.loads(s.recv()).get("type")=="auth_required"
-              s.send(json.dumps({"type":"auth","access_token":tok}))
-              assert json.loads(s.recv()).get("type")=="auth_ok"
-              uid=0
-              def ws(typ,**fields):
-                  nonlocal uid
-                  uid+=1; s.send(json.dumps(dict(type=typ,id=uid,**fields)))
-                  a=json.loads(s.recv())
-                  if a.get("id")!=uid or not a.get("success"): raise RuntimeError(typ+" "+str(a.get("error",{}).get("code")))
-                  return a["result"]
+              def rest(path,payload=None,raw=False):
+                  req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode())
+                  with op.open(req,timeout=25) as res:
+                      return res.read(4*1024*1024) if raw else json.load(res)
+              sock=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=25,redirect_limit=0)
+              verify(json.loads(sock.recv()).get("type")=="auth_required","untrusted_protocol")
+              sock.send(json.dumps({"type":"auth","access_token":token}))
+              verify(json.loads(sock.recv()).get("type")=="auth_ok","auth_denied")
+              seq=0
+              def ws(typ,**args):
+                  nonlocal seq
+                  seq+=1
+                  sock.send(json.dumps(dict(type=typ,id=seq,**args),ensure_ascii=False))
+                  res=json.loads(sock.recv())
+                  verify(res.get("id")==seq and res.get("success"),"ws_failed_"+re.sub(r"[^A-Za-z0-9_]","_",typ)+"_"+re.sub(r"[^A-Za-z0-9_]","_",str(res.get("error",{}).get("code","unknown"))))
+                  return res["result"]
+              cfg=lambda: ws("dwains_more/configuration/get")
               reg=ws("config/area_registry/list")
-              areas={}
-              for i,grp in enumerate(GROUPS):
-                  found=[a for a in reg if h(a.get("name")) in grp] or [a for a in reg if h(a.get("area_id")) in grp]
-                  if len(found)!=1: raise RuntimeError("Room match "+str(i)+" "+str(len(found)))
-                  areas[str(i)]=shrink(found[0],["area_id","name"])
-              aids={a["area_id"] for a in areas.values()}
+              byid={h(x["area_id"]):x for x in reg}
+              exact=[byid[a] for a in LOCKS["area_ids"]]
+              a0,a1,ref=(a["area_id"] for a in exact)
               er=ws("config/entity_registry/list")
-              dr=ws("config/device_registry/list")
-              dd={d["id"]:d for d in dr}
-              def area(e): return e.get("area_id") or dd.get(e.get("device_id"),{}).get("area_id")
-              erks=["entity_id","device_id","area_id","name","original_name","platform","hidden_by","disabled_by","original_device_class","device_class","entity_category","capabilities"]
-              drks=["id","name","name_by_user","model","manufacturer","area_id","disabled_by"]
-              cfg=ws("dwains_more/configuration/get")
-              area_cards=cfg.get("area_cards") or {}
-              room_cards={a:{} for a in aids}
-              card_keys={"type","entity","entities","position","sort_order","grouped_sort_order","col_span","row_span","col_span_lg","row_span_lg","col_span_xl","row_span_xl"}
-              def chamber(areaid):
-                  cc=area_cards.get(areaid,{})
-                  if isinstance(cc,dict):
-                      return {name:(card if M.search(json.dumps(card,ensure_ascii=False)) else {k:v for k,v in card.items() if k in card_keys}) if isinstance(card,dict) else {"kind":type(card).__name__} for name,card in cc.items()}
-                  return {"unhandled_kind":type(cc).__name__}
-              for a in aids: room_cards[a]=chamber(a)
-              device_ids={e.get("device_id") for e in er if area(e) in aids and (e["entity_id"].startswith("humidifier.") or M.search(tokens(e,erks[:7]))) and e.get("device_id")}
-              device_ids|={d["id"] for d in dr if d.get("area_id") in aids and M.search(tokens(d,drks[1:5]))}
-              seen=[]
-              for e in er:
-                  hit=e.get("device_id") in device_ids or (area(e) in aids and (D.search(tokens(e,erks[:7])) or M.search(tokens(e,erks[:7]))))
-                  if hit:
-                      row=dict(registry=shrink(e,erks),effective_area=area(e),dwains=(cfg.get("entities") or {}).get(e["entity_id"],{}))
-                      if e.get("device_id") in dd:
-                          row["device"]=shrink(dd[e["device_id"]],drks)
+              eh={h(x["entity_id"]):x for x in er}
+              dr={d["id"]:d for d in ws("config/device_registry/list")}
+              def room(e): return e.get("area_id") or dr.get(e.get("device_id"),{}).get("area_id")
+              before=cfg()
+              verify(before.get("installed_version")=="3.12.8","wrong_dashboard_version")
+              ac=before["area_cards"]
+              refs=[c for c in ac[ref].values() if c.get("type")==CLASS and digest(c)==LOCKS["source"]]
+              verify(len(refs)==1,"reference_card_mismatch")
+              reference=refs[0]
+              verify(set(reference["indicators"])=={"temperature","humidity","water_level"},"reference_fields_mismatch")
+              resources=ws("lovelace/resources")
+              choices=[r for r in resources if "mini-humidifier" in r.get("url","").casefold()]
+              verify(len(choices)==1 and choices[0].get("type")=="module","resource_missing_or_duplicate")
+              ru=urlsplit(choices[0]["url"])
+              verify(not(ru.scheme or ru.netloc or ru.fragment) and ru.path.startswith(("/hacsfiles/","/local/")) and ".." not in ru.path,"unsupported_resource_origin")
+              js=rest(ru.path+("?"+ru.query if ru.query else ""),raw=True)
+              verify(b"mini-humidifier" in js and b"mapper" in js,"unexpected_card_resource")
+              work={}
+              hide=[]
+              status={}
+              for i,a in enumerate((a0,a1)):
+                  verify(digest(before["areas"].get(a))==LOCKS["areas"][str(i)],"room_order_changed")
+                  verify(not before["areas"].get(a,{}).get("room_card_order"),"unexpected_manual_order")
+                  cards=ac.get(a,{})
+                  verify(FILE not in cards and not any(c.get("type")==CLASS for c in cards.values()),"card_already_present")
+                  verify(all(FILE<k for k,c in cards.items() if c.get("position")!="bottom"),"card_not_first")
+                  expected=LOCKS["targets"][i]
+                  ent={k:eh[expected[k]] for k in ("primary","temp","humidity","level")}
+                  did=ent["primary"].get("device_id")
+                  verify(bool(did) and all(x.get("device_id")==did and room(x)==a and x.get("disabled_by") is None for x in ent.values()),"wrong_room_or_device")
+                  replacements={k:v["entity_id"] for k,v in ent.items()}
+                  states={k:rest("/api/states/"+eid) for k,eid in replacements.items()}
+                  for k,field in [("primary","humidifier"),("temp","temperature"),("humidity","humidity")]:
+                      verify(states[k]["attributes"].get("device_class")==field,"wrong_state_type")
+                      verify(states[k]["state"] not in {"unknown","unavailable"},"source_unavailable")
+                  for k,unit in [("temp","\u00b0C"),("humidity","%")]:
+                      verify(states[k]["attributes"].get("unit_of_measurement")==unit and math.isfinite(float(states[k]["state"])),"unexpected_units")
+                  lvl=states["level"]
+                  card=copy.deepcopy(reference)
+                  card["entity"]=replacements["primary"]
+                  card["name"]=exact[i]["name"]+" \uac00\uc2b5\uae30"
+                  card["position"]="top"
+                  for field,k in [("temperature","temp"),("humidity","humidity"),("water_level","level")]:
+                      card["indicators"][field]["source"]["entity"]=replacements[k]
+                  if i==1:
+                      verify(lvl["attributes"].get("unit_of_measurement")=="%" and 0<=float(lvl["state"])<=100,"numeric_water_expected")
+                      grouped=[e["entity_id"] for e in er if e.get("device_id")==did and room(e)==a and e.get("disabled_by") is None]
+                      verify(len(grouped)==expected["count"] and all(not before["entities"].get(e,{}).get("hidden_in_area") for e in grouped),"unexpected_hide_selection")
+                      hide=grouped
+                  else:
+                      verify(lvl["attributes"].get("unit_of_measurement") is None and lvl["state"].lower() in {"normal","min","max","empty","full","low","0","1","2"},"status_water_expected")
+                      indicator=card["indicators"]["water_level"]
+                      indicator.pop("unit",None)
+                      indicator.pop("round",None)
+                      indicator["source"]["mapper"]=MAPPER
+                  # No references from the source room survive in either clone.
+                  verify(set(replacements.values()).isdisjoint({reference["entity"],*(r["source"]["entity"] for r in reference["indicators"].values())}),"source_overlap")
+                  work[a]=card
+                  status[a]={"water":"percent" if i==1 else "categorical","indicators":list(card["indicators"].keys()),"active":True}
+              original=rest(LAYOUT)
+              verify(original.get("target")=="dwains_more" and not original.get("pending"),"layout_busy")
+              verify(all(original["registry"]["entities"][e]["area_id"]==a1 for e in hide),"hide_scope_ambiguous")
+              patch={"entities":{e:{"hidden_in_area":True} for e in sorted(hide)}}
+              edit={"revision":original["revision"],"patch":patch}
+              preview=rest(LAYOUT,dict(edit,action="preview"))
+              changes=preview.get("changes",[])
+              verify(len(changes)==len(hide) and {f["id"] for f in changes}==set(hide) and all(f["scope"]=="entities" and f["key"]=="hidden_in_area" and f["after"] is True for f in changes),"unexpected_preview")
+              created=[]
+              backup=None
+              did_apply=False
+              try:
+                  for a,card in work.items():
+                      created.append(a)
+                      params={arg:str(card.get(key,"1")) for arg,key in SPANS.items()}
+                      persisted=ws("dwains_more/add_card",area_id=a,page="areas",filename=FILE.removesuffix(".yaml"),position="top",card_data=json.dumps(card,ensure_ascii=False),**params)
+                      verify(persisted.get("card")==card,"add_card_readback_failed")
+                  applied=rest(LAYOUT,dict(edit,action="apply"))
+                  backup=applied.get("backup_id")
+                  did_apply=bool(applied.get("changed"))
+                  verify(did_apply and isinstance(backup,str) and applied.get("revision")==preview.get("next_revision"),"room_hide_apply_failed")
+                  after=cfg()
+                  after_layout=rest(LAYOUT)
+                  verify(after_layout["revision"]==applied["revision"] and not after_layout["pending"],"post_layout_revision_mismatch")
+                  verify(after["areas"]==before["areas"],"area_settings_changed")
+                  exp_cards=copy.deepcopy(ac)
+                  for a,card in work.items(): exp_cards.setdefault(a,{})[FILE]=card
+                  verify(after["area_cards"]==exp_cards,"unrelated_area_card_changed")
+                  for a in work:
+                      first=next((k for k,c in after["area_cards"][a].items() if c.get("position")!="bottom"),None)
+                      verify(first==FILE,"top_card_not_first")
+                  exp_entities=copy.deepcopy(before["entities"])
+                  for e in hide: exp_entities.setdefault(e,{})["hidden_in_area"]=True
+                  verify(after["entities"]==exp_entities,"unrelated_entity_setting_changed")
+                  for k in set(before)-{"area_cards","entities"}: verify(after.get(k)==before[k],"unrelated_dashboard_settings_changed")
+                  ea={e["entity_id"]:(e.get("disabled_by"),e.get("hidden_by"),room(e)) for e in ws("config/entity_registry/list") if e["entity_id"] in hide}
+                  ea0={e["entity_id"]:(e.get("disabled_by"),e.get("hidden_by"),room(e)) for e in er if e["entity_id"] in hide}
+                  verify(ea==ea0,"ha_registry_modified")
+                  payload={"verified_rooms":2,"hidden_room_only_count":len(hide),"reference_unchanged":True,"physical_calls":0,"backup":backup,"status":status,"verify_resource":True,"card_filename":FILE}
+              except Exception:
+                  rollback_failed=False
+                  try:
+                      live=rest(LAYOUT)
+                      if not did_apply and live.get("revision")==preview["next_revision"] and not live.get("pending"):
+                          ids=[x for x in live.get("backups",[]) if x not in original.get("backups",[])]
+                          if len(ids)==1 and isinstance(ids[0],str):
+                              backup=ids[0]; did_apply=True
+                      if did_apply:
+                          verify(backup and live["revision"]==preview["next_revision"],"rollback_revision_changed")
+                          restored=rest(LAYOUT,{"action":"restore","revision":live["revision"],"backup_id":backup})
+                          verify(restored.get("revision")==original["revision"],"rollback_hide_failed")
+                  except Exception:
+                      rollback_failed=True
+                  for a in reversed(created):
                       try:
-                          st=rest("/api/states/"+e["entity_id"])
-                          attrs=st.get("attributes",{})
-                          row["state"]=shrink(st,["state"])
-                          row["state"]["attributes"]={k:v for k,v in attrs.items() if k in ["friendly_name","device_class","unit_of_measurement","supported_features","mode","available_modes","humidity","current_humidity","min_humidity","max_humidity","temperature","water_level","water_tank","target_humidity"]}
-                      except urllib.error.HTTPError as ex: row["state_error"]=ex.code
-                      seen.append(row)
-              dashboards=ws("lovelace/dashboards/list")
-              try: service=rest("/api/dwain_addon/layout"); addon={"available":True,"keys":sorted(service.keys()),"pending":bool(service.get("pending_transaction"))}
-              except urllib.error.HTTPError as ex: addon={"http":ex.code}
-              out={"areas":areas,"room_cards":room_cards,"config_areas":{a:(cfg.get("areas") or {}).get(a) for a in aids},"entities":seen,"dwains_version":cfg.get("installed_version"),"cards_keys":list(area_cards.keys()) if not any(room_cards.values()) else [],"addon":addon,"dashboard": [{k:v for k,v in x.items() if k in ["url_path","mode","title","show_in_sidebar","require_admin"]} for x in dashboards if re.search(r"dwain|liquid",str(x),re.I)]}
-              data=json.dumps(out,ensure_ascii=False,separators=(",",":")).encode()
+                          candidate=cfg().get("area_cards",{}).get(a,{}).get(FILE)
+                          if candidate==work[a]:
+                              ws("dwains_more/remove_card",area_id=a,page="areas",filename=FILE.removesuffix(".yaml"))
+                          elif candidate is not None:
+                              rollback_failed=True
+                      except Exception:
+                          rollback_failed=True
+                  print("HC_ROLLBACK", "needs_readback" if rollback_failed else "completed")
+                  raise
+              data=json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()
               enc=subprocess.run(["openssl","cms","-encrypt","-binary","-aes256","-outform","DER","/tmp/room-cert.pem"],input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
-              b=base64.b64encode(enc).decode()
-              for idx in range(0,len(b),1300): print("HC_SAFE",idx//1300,b[idx:idx+1300])
+              print("HC_WRITE_OK "+base64.b64encode(enc).decode())
           try: main()
           except Exception as exc:
               print("HC_ERROR",type(exc).__name__,getattr(exc,"code",""),str(exc) if type(exc) is RuntimeError else "")
