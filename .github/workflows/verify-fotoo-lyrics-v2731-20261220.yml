@@ -186,18 +186,17 @@ jobs:
                           print("OPTED_IN_MOTION_SERVICE",motion(),flush=True)
                       if "com.bo.fotoo/" not in focus():
                           adb("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.bo.fotoo")
-                          time.sleep(2)
+                          time.sleep(1)
                       if "com.bo.fotoo/" not in focus():
                           print("SKIPPED_FOTOO_NOT_VISIBLE",flush=True);return
                       first=player()
                       if re.search(r"state=(?:3|6|8)\b",first):
                           print("SKIPPED_ACTIVE_PLAYBACK",flush=True);return
-                      if not re.search(r"퇴사할게[여요]",first):
-                          print("SKIPPED_TEST_TRACK_NOT_SELECTED",flush=True);return
-                      command="am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method play_current"
+                      command="am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method search --es title "+shlex.quote("퇴사할게여")+" --es artist "+shlex.quote("소연")
                       begin=int(adb("date +%s").strip())
                       attempted=True
-                      adb(command,38)
+                      outcome=adb(command,38)
+                      print("BROADCAST","completed","Broadcast completed" in outcome,"denied","Permission Denial" in outcome,flush=True)
                       for attempt in range(5):
                           time.sleep(2)
                           current=focus()
@@ -215,10 +214,9 @@ jobs:
                           if "Slideshow Lyrics Five Slots" in overlay and "com.bo.fotoo/" in current:
                               verified=True
                               print("FOTOO_WITH_LYRIC_WINDOW",True,"populated_logged",found,flush=True);break
-                      adb_recent=adb("logcat -d -v epoch -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I Y700LyricsGate:I | tail -80")
+                      adb_recent=adb("logcat -d -v brief -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I Y700LyricsGate:I | tail -80")
                       for row in adb_recent.splitlines():
                           tm=re.search(r"(?:^|\s)(\d{10})\.\d+",row)
-                          if not tm or int(tm.group(1))<begin:continue
                           val=re.search(r"(?:PROBE command ok=(?:true|false) destination=[a-z_]+|play_current_session=(?:true|false)|track changed duration_ms=\d+|lookup started|provider=[A-Z]+ stage=[a-z]+ attempt=\d+ (?:result=[a-z]+|error=[A-Za-z0-9_]+)|overlay attach failed=[A-Za-z0-9_]+|screen inactive|lookup matched source=[A-Z_]+ lines=\d+|all lyric providers[^\r\n]+|gate: [A-Za-z0-9_ =-]+)",row)
                           if val:print("APP_LOG",val.group(),flush=True)
                       if not verified:print("FOTOO_WITH_LYRIC_WINDOW",False,"fotoo","com.bo.fotoo/" in focus(),flush=True)
