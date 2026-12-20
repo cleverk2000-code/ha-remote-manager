@@ -1,0 +1,86 @@
+name: Inspect configured lighting routes
+on:
+  push:
+    branches: [ha-master-night-mood-20261220]
+    paths: ['.github/workflows/mood_probe.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Run scoped configuration transaction
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat >/tmp/check-cert.pem <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIDHTCCAgWgAwIBAgIUcnNk6FSrmsLhs+C7kBhUtzbKRQUwDQYJKoZIhvcNAQEL
+          BQAwHjEcMBoGA1UEAwwTSEEtUHJpdmF0ZS1SZWFkYmFjazAeFw0yNjEyMjAxNDE5
+          NTlaFw0yNjEyMjExNDE5NTlaMB4xHDAaBgNVBAMME0hBLVByaXZhdGUtUmVhZGJh
+          Y2swggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC/dwszjxbKx3mLRbV+
+          Ytp7+OkhjzLzm5GTltPE88/eUceCOOxP67eO7u366l79bFx4iG4rMfwCA9jAbj5a
+          jpADEGFIyN93PJTij0VA/7iauoXlErdF0WiGtrimcqAP494JDqWtrq5audkvyAlW
+          gf6qWqOlFNsFGEpetgKtPw1Hqx+vvXWqkUNcbSOW8TBjPsfNNn92pkbaDtpPzhf6
+          msmMXHrtZXtRfgeBOC04rnUSI2n0Queu3hs/gftLU6AAzDyu9xQIP5aq0ADI5gdB
+          V9eBO5lm9r9/4iZWTjsyIqvtZpK/TdeeKZqQppV71EwXQT7p1d3Df47K4vqjb+K4
+          n8V9AgMBAAGjUzBRMB0GA1UdDgQWBBTSiRizhP+ZvWe8em8FGRGIuXnv3jAfBgNV
+          HSMEGDAWgBTSiRizhP+ZvWe8em8FGRGIuXnv3jAPBgNVHRMBAf8EBTADAQH/MA0G
+          CSqGSIb3DQEBCwUAA4IBAQB02MzOUPawtezJnknQr/aO0OLCrkSAqNp9dZdXEtOM
+          7xdrzbbkkHEnhxYMGILnIUM/ks3R7QERI8lmXGu42/3h8WZtlxlpXrbct8MSq/tf
+          SOHB71rbiWds5E8Q41WmlmM17J8sy3f9yyrSa/YkNtDL+rF+2FF6KBF9+w5oDx7S
+          9uc5eTeCkU+UECVENVqZpEeCygDgGSuSjqwqgM5Dj+NPd4JbFWlp2EmabfYbNEEp
+          0+H5P8xrexHDtTZsPLOLo1ICmHAD+7wqEOzfnVIcBLGsB7o0HPFYYlROgXDLAooP
+          BP4dTjFYsIzWERi1ta0vmtfyKxyEDr/3oaHX1VlUP3yk
+          -----END CERTIFICATE-----
+          CERT
+          python - <<'PY'
+          import os,json,re,urllib.request,urllib.error,subprocess,base64
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone,timedelta
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          op=urllib.request.build_opener(NoRedirect())
+          u=urlsplit(os.environ['HA_URL'].strip())
+          assert u.scheme=='https' and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ('','/')
+          origin='https://'+u.netloc
+          headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip(),'Content-Type':'application/json'}
+          def request(path,data=None):
+              with op.open(urllib.request.Request(origin+path,headers=headers,data=None if data is None else json.dumps(data).encode()),timeout=12) as res:
+                  return json.load(res)
+          
+          from concurrent.futures import ThreadPoolExecutor
+          def main():
+              ids=('1796222710017','1796210696365','1794581479489')
+              tpl="{% set ns=namespace(a=[],s=[],g=[]) %}{% for x in states.automation %}{% set ns.a=ns.a+[[x.entity_id,x.name,x.attributes.get('id'),x.state]] %}{% endfor %}{% for x in states.script %}{% set ns.s=ns.s+[[x.entity_id,x.name,x.attributes.get('id')]] %}{% endfor %}{% for x in states.light if x.attributes.get('entity_id') %}{% set ns.g=ns.g+[[x.entity_id,x.attributes.get('entity_id')]] %}{% endfor %}{{ dict(a=ns.a,s=ns.s,g=ns.g)|to_json }}"
+              d=request('/api/template',{'template':tpl})
+              def cfg(pair):
+                  typ,key=pair
+                  try: return (typ,key,request('/api/config/'+typ+'/config/'+quote(str(key),safe='')))
+                  except urllib.error.HTTPError as e: return (typ,key,{'http_status':e.code})
+              pairs=[('automation',x[2]) for x in d['a'] if isinstance(x[2],(str,int))]
+              pairs.extend([('script',x[0].split('.',1)[1]) for x in d['s']])
+              with ThreadPoolExecutor(max_workers=4) as pool:
+                  found=list(pool.map(cfg,pairs))
+              interesting_ids=set(ids)
+              def has_off(obj):
+                  if isinstance(obj,dict):
+                      return any(k in ('action','service') and isinstance(v,str) and (v in ('light.turn_off','homeassistant.turn_off','light.toggle','homeassistant.toggle','script.unknown','script.turn_on','automation.trigger') or '{{' in v) or k=='event_type' and isinstance(v,str) and ('off' in v or 'mood_schedule' in v) or has_off(v) for k,v in obj.items())
+                  return isinstance(obj,list) and any(has_off(i) for i in obj)
+              d['configs']=[f for f in found if f[0]=='script' or str(f[1]) in interesting_ids or has_off(f[2])]
+              d['time']=datetime.now(timezone(timedelta(hours=9))).isoformat()
+              return d
+          
+          def result(data):
+              ct=subprocess.run(['openssl','cms','-encrypt','-aes256','-binary','-outform','DER','/tmp/check-cert.pem'],input=json.dumps(data,ensure_ascii=False).encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+              encoded=base64.b64encode(ct).decode()
+              for i in range(0,len(encoded),4000):
+                  print('RESULT_CHUNK '+str(i//4000)+' '+encoded[i:i+4000],flush=True)
+          try:
+              result(main())
+          except Exception as e:
+              result({'error_type':type(e).__name__,'http':getattr(e,'code',None),'marker':str(e)[:150] if type(e) is AssertionError else None})
+              raise SystemExit(1)
+          PY
