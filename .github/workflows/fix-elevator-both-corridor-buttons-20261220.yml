@@ -1,0 +1,116 @@
+name: Verify both corridor buttons use the same 2-second elevator pulse
+on:
+  push:
+    branches: [fix-elevator-both-corridor-buttons-20261220]
+    paths: ['.github/workflows/fix-elevator-both-corridor-buttons-20261220.yml']
+permissions:
+  contents: read
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Update only the existing heating-off elevator pulse and verify both
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import copy,json,os,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          base="https://"+u.netloc
+          def api(path,data=None):
+              req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with op.open(req,timeout=25) as r:
+                  raw=r.read()
+                  try:return json.loads(raw)
+                  except ValueError:return raw.decode()
+          root="/api/config/automation/config/"
+          off=root+"1796222710017"
+          away=root+"1794581479489"
+          direct=root+"1797427006383"
+          oldrelay="switch.elbe_switch"
+          newrelay="switch.bogdo_elbe_switch"
+          def pulse(config,eid):
+              candidates=[]
+              def walk(obj,parents=()):
+                  if isinstance(obj,list):
+                      for v in obj:walk(v,parents)
+                  elif isinstance(obj,dict):
+                      if obj.get("alias")=="엘리베이터 호출 1회 (2초)":candidates.append((obj,parents))
+                      for k,v in obj.items():
+                          if isinstance(v,(dict,list)):
+                              walk(v,parents+tuple(obj.get("if",[])) if k=="then" else parents)
+              walk(config["actions"])
+              assert len(candidates)==1
+              p,parents=candidates[0]
+              seq=p["then"]
+              assert len(seq)==3
+              assert seq[0]["action"]=="switch.turn_on" and seq[2]["action"]=="switch.turn_off"
+              assert [seq[0]["target"]["entity_id"],seq[2]["target"]["entity_id"]]==[eid,eid]
+              assert seq[1]=={"delay":{"seconds":2}}
+              return p,parents
+          def idle():
+              template="{% for a in states.automation if a.attributes.id in ['1796222710017','1794581479489','1797427006383'] %}{{ a.attributes.id }}|{{ a.state }}|{{ a.attributes.current|int(0) }};{% endfor %}"
+              state=api("/api/template",{"template":template})
+              assert isinstance(state,str) and set(filter(None,state.strip().split(";")))=={"1796222710017|on|0","1794581479489|on|0","1797427006383|on|0"},"An automation is busy or disabled"
+              assert api("/api/states/input_boolean.away_processing")["state"]=="off","Away routine is running"
+              assert api("/api/states/"+newrelay)["state"]=="off","Relay not idle"
+          off_before=api(off)
+          direct_before=api(direct)
+          away_before=api(away)
+          p,_=pulse(off_before,newrelay)
+          assert "all_off" in str(p["if"][0]["value_template"]) and "event.st_mqtt_zcl_controls_button_2" in str(p["if"][0]["value_template"])
+          assert [direct_before["actions"][i]["target"]["entity_id"] for i in (0,2)]==[newrelay,newrelay]
+          triggers=[{k:t[k] for k in ("id","trigger","platform","entity_id") if k in t} for t in away_before["triggers"] if t.get("id") in ("switch_toggle","manual_away")]
+          print("AWAY_BUTTON_TRIGGER",json.dumps(triggers,ensure_ascii=False),flush=True)
+          assert any(t.get("id")=="switch_toggle" and t.get("entity_id") for t in triggers)
+          idle()
+          if oldrelay not in json.dumps(away_before):
+              existing,parents=pulse(away_before,newrelay)
+              assert "initial_away" in existing["if"][0]["value_template"]
+              print("BOTH_VERIFIED_NO_CHANGE",flush=True)
+          else:
+              old,parents=pulse(away_before,oldrelay)
+              assert any("run_off" in guard.get("value_template","") for guard in parents)
+              assert len(old["if"])==1
+              cond=old["if"][0]["value_template"]
+              assert all(x in cond for x in ("initial_away","switch_toggle","manual_away"))
+              wanted=copy.deepcopy(away_before)
+              changed,_=pulse(wanted,oldrelay)
+              changed["then"][0]["target"]["entity_id"]=newrelay
+              changed["then"][2]["target"]["entity_id"]=newrelay
+              guard={"condition":"state","entity_id":newrelay,"state":"off"}
+              changed["if"].append(guard)
+              check=copy.deepcopy(wanted)
+              chk,_=pulse(check,newrelay)
+              assert chk["if"].pop()==guard
+              chk["then"][0]["target"]["entity_id"]=oldrelay
+              chk["then"][2]["target"]["entity_id"]=oldrelay
+              assert check==away_before,"Changes exceeded single pulse branch"
+              idle()
+              assert api(away)==away_before and api(off)==off_before and api(direct)==direct_before
+              applied=False
+              try:
+                  res=api(away,wanted)
+                  applied=True
+                  assert res.get("result")=="ok"
+                  current=api(away)
+                  assert all(current.get(k)==v for k,v in wanted.items())
+                  pulse(current,newrelay)
+                  assert api(off)==off_before and api(direct)==direct_before
+                  idle()
+                  print("BOTH_VERIFIED 2s ON then OFF; all-off already correct; only existing heating/away elevator pulse replaced; no physical switching",flush=True)
+              except Exception:
+                  if applied and all(api(away).get(k)==v for k,v in wanted.items()):
+                      api(away,away_before)
+                      assert all(api(away).get(k)==v for k,v in away_before.items())
+                      print("ROLLED_BACK",flush=True)
+                  raise
+          PY
