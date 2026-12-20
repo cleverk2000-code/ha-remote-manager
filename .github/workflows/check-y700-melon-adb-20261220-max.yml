@@ -152,134 +152,37 @@ jobs:
 
 
 
-                  package="local.y700.googlevoice"
-                  version=adb("dumpsys package "+package+" | grep -m1 versionName")
-                  match=re.search(r"versionName=(2\.7\.\d+)\b",version)
-                  assert match
-                  print("SLIDESHOW_VERSION",match.group(1),flush=True)
-                  def one(cmd,pattern):
-                      return bool(re.search(pattern,adb(cmd)))
-                  def awake():
-                      return one("dumpsys power | grep -m1 mWakefulness=",r"mWakefulness=Awake\b")
-                  def focus():
-                      v=adb("dumpsys window | grep -m1 mCurrentFocus=")
-                      if "com.bo.fotoo/" in v:return "FOTOO"
-                      if "com.iloen.melon/" in v:return "MELON"
-                      if "NotificationShade" in v:return "SHADE"
-                      if re.search(r"mCurrentFocus=null",v):return "NONE"
-                      return "OTHER"
-                  def unlocked():
-                      return one("dumpsys trust | grep -m1 deviceLocked",r"deviceLocked=(?:0|false)\b")
-                  def player():
-                      # Do not send title/artist metadata from other apps into CI logs.
-                      data=adb("dumpsys media_session | grep -Ei 'media button session is|mMediaButtonSession|state=PlaybackState|package=|active=|metadata:' | cut -c1-1200 | head -100")
-                      default=bool(re.search(r"(?:media button session is|mMediaButtonSession)[^\n]*com\.iloen\.melon",data,re.I))
+                  def view(label):
+                      data=adb("dumpsys media_session | grep -Ei 'media button session is|mMediaButtonSession|PlaybackState|package=|active=|metadata:' | cut -c1-1200 | head -100")
+                      d=bool(re.search(r"(?:media button session is|mMediaButtonSession)[^\n]*com\.iloen\.melon",data,re.I))
                       blocks=re.split(r"(?m)^\s*package=([^\s]+)[^\n]*\n",data)
-                      melon=[blocks[i+1] for i in range(1,len(blocks)-1,2) if blocks[i]=="com.iloen.melon"]
-                      any_active=bool(re.search(r"state\s*=\s*(?:3|6|8)\b",data))
-                      found=[]
-                      for block in melon:
+                      m=[blocks[i+1] for i in range(1,len(blocks)-1,2) if blocks[i]=="com.iloen.melon"]
+                      target=any(re.search(r"퇴사할게[여요]",q) for q in m)
+                      for block in m:
                           for row in block.splitlines():
-                              m=re.search(r"PlaybackState\s*[{(]\s*state\s*=\s*(\d+)",row)
-                              if not m:continue
-                              pos=re.search(r"\bposition\s*=\s*(-?\d+)",row)
-                              speed=re.search(r"\bspeed\s*=\s*(-?[\d.]+)",row)
-                              ec=re.search(r"\berrorCode\s*=\s*(-?\d+)",row,re.I)
-                              act=re.search(r"\bactions\s*=\s*(\d+)",row,re.I)
-                              reason=re.search(r"\berror(?:Message)?\s*=\s*([^,}]+)/?",row,re.I)
-                              err=reason.group(1) if reason else ""
-                              classification="none"
-                              if err and err.lower().strip() not in ("null","0","none"):
-                                  for pat,t in [(r"login|로그인|계정|세션","login"),(r"network|네트워크|연결|timeout","network"),(r"drm|라이선스|권한|지역","rights"),(r"구매|이용권|subscription|purchase","subscription"),(r"중복|duplicate|another device","concurrent")]:
-                                      if re.search(pat,err,re.I):classification=t;break
-                                  else:classification="other"
-                              found.append((int(m.group(1)),int(pos.group(1)) if pos else -1,float(speed.group(1)) if speed else 0,int(ec.group(1)) if ec else None,classification,int(act.group(1)) if act else 0))
-                      track=any(bool(re.search(r"퇴사할게[여요]",q)) for q in melon)
-                      return default,any_active,track,found
-                  def report_player(label):
-                      d,active,track,states=player()
-                      print("MEDIA_STATE",label,"target_default",d,"any_active",active,"target_song",track,"melon_states",states,flush=True)
-                      return d,active,track,states
-                  def playing(s):return any(x[0]==3 and x[2]>0 for x in s[3])
-                  def capture_log():
-                      data=adb("logcat -b main -d -v epoch -s Y700LyricProbe:I Y700Melon:I Y700Lyrics:I | tail -90")
-                      number=0
-                      for row in data.splitlines():
-                          stamp=re.search(r"(?:^|\s)(\d{10})\.\d+",row)
-                          if not stamp or int(stamp.group(1))<epoch:continue
-                          val=re.search(r"play_current_session=(?:true|false)|frame_running=(?:true|false).*? session=(?:true|false) playback=-?\d+|PROBE method=search ok=(?:true|false) reason=[a-z_]+|background method=search (?:sent actions=\d+|verified state=\d+ position=-?\d+ speed=[\d.]+|unverified state=\d+ position=-?\d+ speed=[\d.]+ changed=(?:true|false))|PROBE result=disabled_or_permission_missing|provider=[A-Z_]+ stage=[a-z]+ attempt=\d+ (?:result=[a-z]+|error=[A-Za-z0-9_]+)|lookup matched source=[A-Z_]+ lines=\d+|overlay visible: lyric slots=\d+ populated=\d+|overlay attach failed=[A-Za-z0-9_]+",row)
-                          if val: print("APP_LOG",val.group()[:300],flush=True);number+=1
-                      print("APP_EVENTS_CAPTURED",number,flush=True)
-                  was_awake=awake()
-                  before=focus()
-                  pre=report_player("before")
-                  print("DISPLAY_BEFORE",was_awake,before,flush=True)
-                  if was_awake and before!="FOTOO":
-                      print("SKIP_OTHER_APP_IN_USE",flush=True);return
-                  if pre[1]:
-                      print("SKIP_EXISTING_PLAYBACK",flush=True);return
-                  cmd="am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method "
-                  def read_broadcast(label,arg):
-                      outcome=adb(cmd+arg)
-                      print("BROADCAST",label,"complete","Broadcast completed" in outcome,"denied","Permission Denial" in outcome,flush=True)
-                  changed=False
-                  wake_by_us=False
-                  epoch=int(time.time())-4
-                  try:
-                      if not was_awake:
-                          wake_by_us=True
-                          adb("input keyevent KEYCODE_WAKEUP")
-                          time.sleep(.8)
-                      if not unlocked():
-                          print("SKIP_LOCKED",flush=True);return
-                      if focus()!="FOTOO":
-                          adb("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.bo.fotoo")
-                          time.sleep(.5)
-                      if focus()!="FOTOO":
-                          print("SKIP_FOTOO_NOT_VISIBLE",flush=True);return
-                      initial=report_player("before_action")
-                      read_broadcast("frame_status","frame_status")
-                      if initial[0] and initial[2] and not initial[1]:
-                          changed=True
-                          out=adb("cmd media_session dispatch play")
-                          print("NATIVE_PLAY_SENT","error" not in out.lower(),flush=True)
-                          time.sleep(1.5)
-                          res=report_player("native_play_1")
-                          time.sleep(1.8)
-                          res=report_player("native_play_2")
-                      else:
-                          res=initial
-                          print("NATIVE_PLAY_SKIPPED_NOT_SELECTED",flush=True)
-                      if not playing(res) and focus()=="FOTOO" and awake() and not res[1]:
-                          changed=True
-                          title=shlex.quote("퇴사할게여")
-                          artist=shlex.quote("소연")
-                          # Encode just the short fixed music command across tty; no auth data and no shell mutation.
-                          encoded=base64.b64encode((cmd+"search --es title "+title+" --es artist "+artist).encode()).decode()
-                          out=adb("printf %s "+encoded+" | base64 -d | sh")
-                          print("SEARCH_BROADCAST","complete","Broadcast completed" in out,"denied","Permission Denial" in out,flush=True)
-                          res=report_player("search_1")
-                          time.sleep(2)
-                          res=report_player("search_2")
-                      read_broadcast("final_frame_status","frame_status")
-                      for i in range(3):
-                          res=report_player("overlay_"+str(i))
-                          cur=focus()
-                          visible=one("dumpsys window windows | grep -m3 -F 'Slideshow Lyrics Five Slots'",r"Slideshow Lyrics Five Slots")
-                          print("DISPLAY_SAMPLE",i,cur,"overlay_window",visible,flush=True)
-                          if playing(res) and cur=="FOTOO" and visible:break
-                          time.sleep(1)
-                      capture_log()
-                  finally:
-                      if changed:
-                          current=player()
-                          if current[0] and current[2] and playing(current):
-                              adb("cmd media_session dispatch pause")
-                              time.sleep(.6)
-                              report_player("after_cleanup")
-                      if wake_by_us and awake() and (focus() in ("FOTOO","SHADE","NONE") or not unlocked()):
-                          adb("input keyevent KEYCODE_SLEEP")
-                      print("DISPLAY_AFTER",awake(),focus(),flush=True)
+                              if "PlaybackState" in row:
+                                  tokens=re.findall(r"(?:state|position|speed|updated|actions|errorCode) ?[=:] ?-?[\d.]+",row,re.I)
+                                  print("NATIVE_STATE",label,"|".join(tokens),"has_error",bool(re.search(r"error(?:Message)?\s*=\s*(?!null\b|0\b|none\b|[,}])[^\s,}]",row,re.I)),flush=True)
+                      print("GUARDS",label,"target_media_button_session",d,"same_song",target,flush=True)
+                      return d,target
+                  cmd="am broadcast -n local.y700.googlevoice/local.y700.sensevoice.MelonProbeReceiver -a local.y700.googlevoice.MELON_MEDIA_PROBE --es method frame_status"
+                  def brief(label):
+                      s=adb(cmd+"; logcat -b main -d -v brief -s Y700LyricProbe:I | tail -8")
+                      rows=re.findall(r"frame_running=(?:true|false)[^\n]*?session=(?:true|false) playback=(-?\d+)",s)
+                      print("SLIDESHOW_SESSION",label,rows[-1:] or "missing",flush=True)
+                      return int(rows[-1]) if rows else None
+                  d,t=view("before")
+                  active=brief("before")
+                  # Clean up only our test track, with Melon still the platform media-button target.
+                  if d and t and active==3:
+                      adb("cmd media_session dispatch pause")
+                      time.sleep(1)
+                  elif d and t and active in (1,2):
+                      print("ALREADY_NOT_PLAYING",flush=True)
+                  else:print("DID_NOT_PAUSE_UNVERIFIED_TARGET",flush=True)
+                  view("after")
+                  brief("after")
+                  print("DISPLAY_AWAKE","mWakefulness=Awake" in adb("dumpsys power | grep -m1 mWakefulness="),flush=True)
 
               finally:
                   if term:
