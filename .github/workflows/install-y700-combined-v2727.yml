@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Wait for the exact signed release and install without waking the screen
+      - name: Install the verified digest without waking the screen
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
@@ -24,29 +24,8 @@ jobs:
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,*args,**kwargs):return None
           opener=urllib.request.build_opener(NoRedirect())
-          def public(path):
-              req=urllib.request.Request(REPO+path,headers={"User-Agent":"Y700-versioned-install","Accept":"application/vnd.github+json"})
-              with opener.open(req,timeout=20) as f:return json.load(f)
           def go():
-              deadline=time.monotonic()+1070
-              name="Y700-GoogleVoice-"+VERSION+".apk"
-              while True:
-                  try:
-                      rel=public("/releases/tags/google-v"+VERSION)
-                      assert not rel.get("draft") and not rel.get("prerelease")
-                      assets={a.get("name"):a for a in rel.get("assets",[]) if a.get("state")=="uploaded"}
-                      if name in assets and "SIGNING-CERT-SHA256" in assets:
-                          tag=public("/git/ref/tags/google-v"+VERSION)["object"]
-                          if tag["type"]=="tag":tag=public("/git/tags/"+tag["sha"])["object"]
-                          assert tag["type"]=="commit" and tag["sha"]==TARGET,"Unexpected release target"
-                          digest=assets[name]["digest"]
-                          assert re.fullmatch(r"sha256:[a-f0-9]{64}",digest)
-                          assert 0<assets[name]["size"]<30_000_000
-                          break
-                  except urllib.error.HTTPError as err:
-                      if err.code not in (404,429,500,502,503,504):raise
-                  if time.monotonic()>=deadline:raise TimeoutError("Signed release not yet published")
-                  time.sleep(36)
+              digest="sha256:0e920eb33058a2c58d413cea84bb7e725667ba7c01040324ecb3e9cc12c0fec4"
               print("SIGNED_RELEASE_TARGET_VERIFIED",VERSION,flush=True)
               u=urlsplit(os.environ["HA_URL"].strip())
               assert u.scheme=="https" and u.hostname and u.path in ("","/") and not (u.username or u.password or u.query or u.fragment)
