@@ -30,12 +30,13 @@ ALLOWED = {
     ".github/scripts/photoframe_seeed_016_payload.json": "ba33e453db1221d26037d1195701a84931685dab",
     ".github/scripts/photoframe_seeed_015_payload.json": "1e52667f3fbbcd368ef55b4ada760d85b4322a1d",
     "photoframe-kids-digest/request.json": "336551fc5a609757028f753a8685a9efa271e9d3",
+    "photoframe-dot-jobs/request.json": "a8debae9178a7e9a2f5231753f2534c38e1892c3",
     "photoframe-curation/request.json": "057e90faff2d4a5db3908e367e653f5b78477441",
     "photoframe-kids-digest/crypto_bridge.py": "1b23d26c960fd456e9d701c71146d4a8ff6f2f1f",
     ".github/scripts/photoframe_seeed_019_payload.json": "eb13c835a36c103fbdb660b63fd3ca12d7b0b0c3",
     ".github/scripts/photoframe_stage_20261216.py": "960bc78582a99f9ff370e1894eb171ae0157135b"
 }
-DYNAMIC = {"photoframe-curation/request.json", "photoframe-kids-digest/request.json"}
+DYNAMIC = {"photoframe-dot-jobs/request.json", "photoframe-curation/request.json", "photoframe-kids-digest/request.json"}
 MAX = 2_000_000
 
 class NoRedirect(HTTPRedirectHandler):
