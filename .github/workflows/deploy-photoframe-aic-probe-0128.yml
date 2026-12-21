@@ -66,14 +66,29 @@ jobs:
           SLUG = "local_photoframe"
           FILES = ("config.yaml", "src/main.py")
           
-          def package():
+          def package(old):
               base = Path("base-photoframe/photoframe_app")
               target = Path("verified-photoframe/photoframe_app")
-              old = {name: (base/name).read_bytes() for name in FILES}
               new = "src/aic_probe.py"
               assert not (base/new).exists()
               files = {name: (target/name).read_bytes() for name in (*FILES,new)}
-              assert old["config.yaml"].replace(b'version: "0.1.27"', b'version: "0.1.28"', 1) == files["config.yaml"]
+              token = b'version: "0.1.27"'
+              assert files["config.yaml"]==(base/"config.yaml").read_bytes().replace(token,b'version: "0.1.28"',1)
+              assert old["config.yaml"].count(token)==1
+              files["config.yaml"]=old["config.yaml"].replace(token,b'version: "0.1.28"',1)
+              base_main=(base/"src/main.py").read_bytes()
+              old_imp=b'from chicago import CATALOG\n'
+              new_imp=old_imp+b'from aic_probe import probe as probe_aic\n'
+              old_route=b'            if path=="/api/kids-digest/export":return self.obj(self.app.kids_export(data))'
+              new_route='            if path=="/api/art-candidate-probe":\n                if set(data)-{"seed"}:raise ValueError("테스트 번호만 제출할 수 있습니다.")\n                return self.obj(probe_aic(self.app.source._get,data.get("seed")))\n'.encode()+old_route
+              def patch(main):
+                  assert main.count(old_imp)==main.count(old_route)==1 and b"/api/art-candidate-probe" not in main,"Live source lacks exact diagnostic anchors"
+                  patched=main.replace(old_imp,new_imp,1).replace(old_route,new_route,1)
+                  compile(patched,"main.py","exec")
+                  return patched
+              assert patch(base_main)==files["src/main.py"],"Unapproved source modifications in tested build"
+              files["src/main.py"]=patch(old["src/main.py"])
+              print("ORIGINAL_LIVE_CODE_PRESERVED_EXCEPT_PROBE_IMPORT_AND_ROUTE",flush=True)
               def checksums(mapping):
                   return "".join(hashlib.sha256(raw).hexdigest()+"  "+name+"\n" for name, raw in mapping.items()).encode()
               files["base.sha256"] = checksums(old)
@@ -169,7 +184,31 @@ jobs:
                       raise RuntimeError("Terminal did not return expected result")
                   send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \""+version+"\"$' \"$dst/config.yaml\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-aic28.XXXXXXXX) && printf '\\nPF%s\\n' READY")
                   wait("PFREADY")
-                  pkg=package(); encoded=base64.b64encode(pkg).decode()
+                  def read_existing(filename,number):
+                      assert filename in FILES
+                      start="READBEGIN"+str(number)
+                      end="READEND"+str(number)
+                      send("printf '\\nPF%s\\n' "+start+"; base64 \"$dst/"+filename+"\"; printf '\\nPF%s\\n' "+end)
+                      key1=("PF"+tag+start).encode()
+                      key2=("PF"+tag+end).encode()
+                      buf=b""
+                      deadline=time.monotonic()+25
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          v=term.recv()
+                          if isinstance(v,str):v=v.encode()
+                          if v[:1]!=b"0":continue
+                          buf+=v[1:]
+                          assert len(buf)<300000,"Live source snapshot exceeded limit"
+                          if key1 not in buf or key2 not in buf:continue
+                          raw=buf.split(key1,1)[1].split(key2,1)[0]
+                          encoded=re.sub(rb"[\\r\\n]+",b"",raw)
+                          result=base64.b64decode(encoded,validate=True)
+                          assert result and len(result)<180000
+                          return result
+                      raise RuntimeError("Unable to read source staging checkpoint")
+                  baseline={name:read_existing(name,i) for i,name in enumerate(FILES)}
+                  pkg=package(baseline); encoded=base64.b64encode(pkg).decode()
                   for offset in range(0,len(encoded),640):
                       block=encoded[offset:offset+640]
                       marker="PFCHUNK"+str(offset)
