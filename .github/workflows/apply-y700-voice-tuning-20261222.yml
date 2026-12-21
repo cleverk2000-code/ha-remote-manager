@@ -1,0 +1,230 @@
+name: Apply and verify Y700 voice tuning
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply-y700-voice-tuning-20261222.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright@1.57.0 && (test -x /usr/bin/google-chrome || npx playwright install chromium)
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          umask 077
+          __ha_script="$(mktemp)"
+          trap 'rm -f "$__ha_script"' EXIT
+          cat > "$__ha_script" <<'HA_PRIVATE_SCRIPT_EOF'
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=30) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          try:
+              d=call("status",{})
+              print("Y700_STATUS_MATCH",d.get("hardware_serial")=="__HA_Y700_SERIAL_RAW__" and d.get("model")=="TB320FC",flush=True)
+          except Exception as e:
+              print("ATLAS_STATUS_UNAVAILABLE",type(e).__name__,flush=True)
+          assert d.get("hardware_serial")=="__HA_Y700_SERIAL_RAW__" and d.get("model")=="TB320FC"
+          assert re.fullmatch(r"\s*versionName=2\.7\.37\s*",d.get("slideshow","")),"Unexpected app version; no settings changed"
+          serial=d["serial"]
+          assert re.fullmatch(r"(?:__HA_LAN_ADDR_3_DOT1__:[0-9]{1,5}|adb-__HA_Y700_SERIAL_RAW__[\w.-]+|__HA_Y700_SERIAL_RAW__)",serial)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1
+              w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=30)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":serial},f)
+          os.chmod("/tmp/y700-youtube-ingress.json",0o600)
+          w.close()
+          PY
+          cat > /tmp/y700-camera-diag.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"), assert=require("node:assert/strict");
+          const path="/tmp/y700-youtube-ingress.json";
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync(path));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
+            let sh,originalAwake,originalFocus,opened=false,latest={};
+            const pkg="local.y700.googlevoice", settings=pkg+"/local.y700.sensevoice.DirectVoiceActivity";
+            const dump="/data/local/tmp/yvoice-tuning-verify.xml";
+            try{
+              const context=await browser.newContext({viewport:{width:1400,height:900}});
+              await context.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await context.newPage();let data="",raw="";const decoder=new TextDecoder();
+              page.on("websocket",s=>s.on("framereceived",f=>{
+                const p=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                raw=(raw+p.toString("utf8")).slice(-160000);
+                if(p[0]===48)data=(data+decoder.decode(p.subarray(1),{stream:true})).slice(-160000);
+              }));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:35000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();await input.waitFor({state:"attached",timeout:23000});
+              await page.waitForTimeout(800);await input.focus();
+              const quote=x=>"'"+x.replace(/'/g,"'\\''")+"'";
+              const prefix="adb -s "+conf.serial+" shell ";
+              let seq=0;
+              async function command(line,timeout=15000){
+                data="";raw="";const tag="VOICEX"+(++seq)+"END";
+                await page.keyboard.insertText(line+"; printf '\\n%s%s\\n' 'VOICEX' '"+seq+"END'");
+                await page.keyboard.press("Enter");
+                const end=Date.now()+timeout;
+                while(Date.now()<end){
+                  await page.waitForTimeout(200);
+                  const t=(data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
+                  if(t.includes(tag))return t.slice(0,t.lastIndexOf(tag));
+                }
+                throw Error("ADB terminal response timed out");
+              }
+              sh=(line,ms)=>command(prefix+quote(line),ms);
+              const serial=await sh("getprop ro.serialno");
+              assert(serial.split("\n").some(x=>x.trim()==="__HA_Y700_SERIAL_RAW__"),"Wrong tablet transport");
+              const awake=async()=>/mWakefulness=Awake|mInteractive=true|Display Power: state=ON/.test((await sh("dumpsys power | grep -E 'mWakefulness=|mInteractive=|Display Power: state='")).split("\n").filter(x=>!x.includes("grep")).join("\n"));
+              const focus=async()=>((await sh("dumpsys window | grep -F mCurrentFocus=")).split("\n").filter(x=>x.includes("mCurrentFocus=")&&!x.includes("grep")).pop()||"");
+              originalAwake=await awake();originalFocus=await focus();
+              async function open(){
+                if(!await awake())await sh("input keyevent KEYCODE_WAKEUP");
+                await sh("wm dismiss-keyguard");
+                await sh("am start -W -n "+settings,20000);
+                await page.waitForTimeout(300);
+                assert((await focus()).includes(settings),"Settings window not focused; no blind input");
+                opened=true;
+              }
+              await open();
+              const textOf=n=>n.match(/text="([^"]*)"/)?.[1]||"";
+              const bounds=n=>n.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/)?.slice(1).map(Number);
+              async function ui(){
+                await sh("uiautomator dump "+dump,18000);
+                const t=await sh("cat "+dump+" | sed 's/></>\\n</g' | grep -E '호출어 민감도|호출어 마이크 게인|android.widget.SeekBar|android.widget.ScrollView'");
+                const nodes=(t.match(/<node\b[^>]*>/g)||[]).filter(n=>n.includes('package="'+pkg+'"'));
+                const scroll=nodes.find(n=>n.includes('class="android.widget.ScrollView"'));
+                const ret={scroll:scroll?bounds(scroll):null};
+                for(const [key,re] of [["sens",/^호출어 민감도\s*·\s*(\d+)%$/],["gain",/^호출어 마이크 게인\s*·\s*([+-]?\d+)\s*dB$/]]){
+                  const at=nodes.findIndex(n=>re.test(textOf(n)));
+                  if(at<0)continue;
+                  const match=textOf(nodes[at]).match(re), lb=bounds(nodes[at]);
+                  const after=nodes.slice(at+1).find(n=>n.includes('class="android.widget.SeekBar"')||/^호출어 (민감도|마이크 게인)/.test(textOf(n)));
+                  const b=after&&after.includes('class="android.widget.SeekBar"')?bounds(after):null;
+                  if(b&&lb&&b[3]-b[1]>12&&b[1]>=lb[3]-6&&b[1]-lb[3]<180)ret[key]={value:Number(match[1]),b};
+                }
+                return ret;
+              }
+              async function locate(key){
+                for(let i=0;i<10;i++){
+                  const q=await ui();
+                  if(q[key])return q[key];
+                  assert((await focus()).includes(settings),"Slideshow settings lost focus");
+                  assert(q.scroll,"Expected settings scroll view unavailable");
+                  const [l,t,r,b]=q.scroll,x=Math.round((l+r)/2);
+                  await sh("input swipe "+x+" "+Math.round(t+(b-t)*.74)+" "+x+" "+Math.round(t+(b-t)*.43)+" 380");
+                }
+                throw Error("Requested voice slider not visible");
+              }
+              async function tune(key,want,ratio){
+                let v=await locate(key);
+                console.log("VOICE_SETTING_BEFORE",key,v.value);
+                if(v.value!==want){
+                  const [l,t,r,b]=v.b, y=Math.round((t+b)/2);
+                  let low=l+1,high=r-2,x=Math.round(low+(high-low)*ratio);
+                  for(let i=0;i<13&&low<=high;i++){
+                    assert((await focus()).includes(settings),"Settings lost focus before slider adjustment");
+                    await sh("input tap "+x+" "+y);
+                    v=(await ui())[key];
+                    assert(v,"Tapped voice slider not found on readback");
+                    latest[key]=v.value;
+                    if(v.value===want)break;
+                    if(v.value<want)low=x+1;else high=x-1;
+                    x=Math.round((low+high)/2);
+                  }
+                }
+                latest[key]=v.value;
+                assert.equal(v.value,want,"Exact "+key+" could not be verified");
+              }
+              await tune("sens",100,1);
+              await tune("gain",5,11/18);
+              if((await focus()).includes(settings))await sh("input keyevent KEYCODE_BACK");
+              await open();
+              const sens=(await locate("sens")).value, gain=(await locate("gain")).value;
+              assert.equal(sens,100);assert.equal(gain,5);
+              console.log("Y700_VOICE_TUNING_PERSISTED",sens,gain);
+            }finally{
+              if(sh){
+                try{await sh("rm -f "+dump);}catch{}
+                try{
+                  if(opened&&(!originalFocus||!originalFocus.includes(settings))&&(await sh("dumpsys window | grep -F mCurrentFocus=")).includes(settings))await sh("input keyevent KEYCODE_BACK");
+                  if(opened&&!originalAwake)await sh("input keyevent KEYCODE_SLEEP");
+                }catch{}
+              }
+              console.log("LAST_VERIFIED_VOICE_VALUES",JSON.stringify(latest));
+              await browser.close();fs.rmSync(path,{force:true});
+            }
+          })().catch(e=>{console.error("VOICE_TUNING_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-camera-diag.cjs
+
+          HA_PRIVATE_SCRIPT_EOF
+          python3 - "$__ha_script" <<'HA_PRIVATE_RENDER_EOF'
+          import ipaddress, json, os, pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          source = p.read_text(encoding="utf-8")
+          try:
+              config = json.loads(os.environ.get("HA_LAN_CONFIG", ""))
+              if not isinstance(config, dict):
+                  raise ValueError()
+              pattern = re.compile(r"__HA_(LAN_ADDR_[0-9]+|Y700_SERIAL)_(RAW|DOT[1-4])__")
+              def render(m):
+                  key, fmt = m.groups()
+                  value = config[key]
+                  if not isinstance(value, str):
+                      raise ValueError()
+                  if key == "Y700_SERIAL":
+                      if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", value) or fmt != "RAW":
+                          raise ValueError()
+                  else:
+                      value = str(ipaddress.IPv4Address(value))
+                  result = value if fmt == "RAW" else value.replace(".", chr(92) * int(fmt[-1]) + ".")
+                  print("::add-mask::" + value, flush=True)
+                  if result != value:
+                      print("::add-mask::" + result, flush=True)
+                  return result
+              rendered = pattern.sub(render, source)
+              if pattern.search(rendered):
+                  raise ValueError()
+          except (ValueError, KeyError, TypeError, AttributeError):
+              raise SystemExit("Missing or invalid HA_LAN_CONFIG repository secret; configure it before running this workflow.") from None
+          p.write_text(rendered, encoding="utf-8")
+          HA_PRIVATE_RENDER_EOF
+          bash --noprofile --norc -e -o pipefail "$__ha_script"
