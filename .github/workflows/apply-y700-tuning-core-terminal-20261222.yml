@@ -118,9 +118,9 @@ jobs:
                       raise RuntimeError("Terminal result timed out")
                   check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
                   assert "BASHOK" in check,"Existing Terminal lacks Bash"
-                  url="https://api.github.com/repos/cleverk2000-code/ha-remote-manager/git/blobs/21d3bd3468f01b3e91a01edacba1c671f5db7c90"
+                  url="https://api.github.com/repos/cleverk2000-code/ha-remote-manager/git/blobs/042089dc3d797bbcd294508a0561c59665ad9fd7"
                   with op.open(urllib.request.Request(url,headers={"Accept":"application/vnd.github+json"}),timeout=20) as data:src=base64.b64decode(json.load(data)["content"])
-                  assert hashlib.sha1(("blob "+str(len(src))+"\0").encode()+src).hexdigest()=="21d3bd3468f01b3e91a01edacba1c671f5db7c90"
+                  assert hashlib.sha1(("blob "+str(len(src))+"\0").encode()+src).hexdigest()=="042089dc3d797bbcd294508a0561c59665ad9fd7"
                   enc=base64.b64encode(src).decode()
                   ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
                   assert "FILEREADY" in ret,"Could not stage scoped settings script"
@@ -134,7 +134,7 @@ jobs:
                       output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",230)
                       for line in output.splitlines():
                           ln=line.strip()
-                          if re.fullmatch(r"(?:VOICE_(?:ADB_DEVICE_CONFIRMED|XML_LOCAL_BYTES|UI_DUMP_OR_PULL_FAILED|SETTINGS_NOT_VISIBLE|BEFORE|READBACK|TUNING_PERSISTED)|SCRIPTEXIT)(?: [a-zA-Z0-9+ -]+)?",ln):
+                          if re.fullmatch(r"(?:VOICE_(?:VIEW_OWNER|FOREGROUND_SETTINGS|ADB_DEVICE_CONFIRMED|XML_LOCAL_BYTES|UI_DUMP_OR_PULL_FAILED|SETTINGS_NOT_VISIBLE|BEFORE|READBACK|TUNING_PERSISTED)|SCRIPTEXIT)(?: [a-zA-Z0-9+ -]+)?",ln):
                               print(ln,flush=True)
                       assert "SCRIPTEXIT 0" in output and "VOICE_TUNING_PERSISTED 100 +5" in output,"Exact slider settings not confirmed"
                   finally:
