@@ -1,0 +1,89 @@
+name: Identify pending review using the encrypted read-only export
+on:
+  push:
+    branches: [read-queued-note-409a1bfc]
+    paths: ['.github/workflows/read-queued-note-409a1bfc.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install websocket-client==1.8.0 cryptography
+      - name: Read existing server telemetry only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              try:
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started"
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      sess=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:
+                      sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                  op=urllib.request.build_opener(NoRedirect())
+                  def app(path, state=None):
+                      headers={"Cookie":"ingress_session="+sess}
+                      data=None
+                      if state is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":state["session"]})
+                          data=json.dumps(payload).encode("utf-8")
+                      with op.open(urllib.request.Request(origin+ep+path,headers=headers,data=data),timeout=35) as f:
+                          return json.load(f)
+                  import base64
+                  from cryptography.hazmat.primitives import hashes,serialization
+                  from cryptography.hazmat.primitives.asymmetric import padding
+                  payload={"public_key_pem":"-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7si5+cD5jOuYc4bLcaHu\nQCsgrkHtqmwbxbu1zMyWYYPMOCF42re+Uckf/T0maiGpOww/mtYmxs5iz3w4h28x\n7OVTUsEHjofLe87r2Bi0uY7WCniyDBdltAmRbXftvornGgsusu5IugjWkgdCBoE3\nko3Vul2gMsjrRLz1ZPieaWlfW2sr7yv/0qxc+x8y8F1uozGsedeNv5J+zU5GIG7A\np+otBujTxA9r67FECSVvsIseunFdj/q39tbQZLQ6ZypRwKVtdXSDVP5Q3PEBDqFH\n5eeYvRzKZv9qNPifsqqDENvcsMXHue8pUWrq6z/kO8F7ThNElJ8CToXU9PV8Gr9n\ndNt4zPTSkS8KM+oTyBcmzGr3zMMmQ05KQAGN88y+m+OMbpBHGybBtsrl+rfoW2zc\nKhsNsc42rGQWLzXGfpoHV/XUN3sU2OLvOfkJfiqVRGTo2uiToq8vsOEaks2EW+l5\nTZHFcwCJC47QcrtZiMFuI6ThkCsMyE2lVAjm5sza9gERAgMBAAE=\n-----END PUBLIC KEY-----\n","challenge":"409a1bfc8b38c4e9afbac7202aa03f9a"}
+                  key=serialization.load_pem_public_key(payload["public_key_pem"].encode())
+                  state=app("api/state")
+                  meta=app("api/kids-digest")
+                  labels=list(state["settings"]["child_map"].values())[:2]
+                  out={"labels":[str(s)[:16] for s in labels],"pending":meta.get("pending_count"),"last":meta.get("last_summary_at")}
+                  wrapped=key.encrypt(json.dumps(out,ensure_ascii=False).encode(),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+                  print("META_SEALED",base64.b64encode(wrapped).decode(),flush=True)
+                  if meta.get("pending_count")==1:
+                      sealed=app("api/kids-digest/export",state)
+                      assert set(sealed)=={"version","alg","challenge","encrypted_key","nonce","ciphertext"} and sealed["challenge"]==payload["challenge"]
+                      print("ENTRY_SEALED",json.dumps(sealed,separators=(",",":")),flush=True)
+              finally:
+                  sock.close()
+          try: main()
+          except Exception as e:
+              print("CHECK_ERROR",type(e).__name__,getattr(e,"code",None))
+              sys.exit(1)
+          PY
