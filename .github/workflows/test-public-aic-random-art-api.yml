@@ -1,0 +1,46 @@
+name: Test public Chicago artwork API
+on:
+  push:
+    branches: [test-public-aic-random-art-api]
+    paths: ['.github/workflows/test-public-aic-random-art-api.yml']
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read two random public-domain painting samples and image bytes
+        run: |
+          python3 -u - <<'PY'
+          import json,time,urllib.request,urllib.error
+          base="https://api.artic.edu/api/v1/artworks/search"
+          filt=[{"term":{"is_public_domain":True}},{"exists":{"field":"image_id"}},{"exists":{"field":"thumbnail.width"}},{"term":{"artwork_type_title.keyword":"Painting"}}]
+          fields="id,title,artist_title,artwork_type_title,is_public_domain,is_boosted,image_id".split(",")
+          saved=[]
+          for seed in (20261221,20261222):
+              q={"resources":"artworks","fields":fields,"boost":False,"limit":6,"query":{"function_score":{"query":{"bool":{"filter":filt}},"boost_mode":"replace","random_score":{"field":"id","seed":seed}}}}
+              req=urllib.request.Request(base,data=json.dumps(q).encode(),headers={"Content-Type":"application/json","Accept":"application/json","User-Agent":"PhotoFrame public API smoke test"})
+              try:
+                  with urllib.request.urlopen(req,timeout=12) as r:d=json.load(r);status=r.status
+              except urllib.error.HTTPError as e:
+                  html=e.read(128)
+                  print("SEARCH_HTTP_ERROR",e.code,"html_challenge",b"Just a moment" in html)
+                  raise SystemExit(1)
+              print("SEARCH_RESULT",status,seed,d.get("pagination",{}).get("total"),[(x.get("id"),x.get("title"),x.get("is_boosted")) for x in d["data"]])
+              assert len(d["data"])==6 and all(x["is_public_domain"] is True and x["artwork_type_title"]=="Painting" and x["image_id"] for x in d["data"])
+              saved.append(d)
+              time.sleep(1.1)
+          print("SAMPLE_OVERLAP",len({x["id"] for x in saved[0]["data"]}&{x["id"] for x in saved[1]["data"]}))
+          for d in saved:
+              x=d["data"][0]
+              url=d["config"]["iiif_url"]+"/"+x["image_id"]+"/full/843,/0/default.jpg"
+              try:
+                  with urllib.request.urlopen(url,timeout=12) as r:
+                      raw=r.read()
+                      assert raw[:3]==bytes.fromhex("ffd8ff")
+                      print("IMAGE_RESULT",x["id"],r.status,r.headers.get_content_type(),len(raw))
+              except urllib.error.HTTPError as e:
+                  print("IMAGE_HTTP_ERROR",e.code)
+                  raise SystemExit(1)
+              time.sleep(1.1)
+          PY
