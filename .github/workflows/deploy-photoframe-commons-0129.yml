@@ -71,19 +71,40 @@ jobs:
           FILES = ("config.yaml", "src/main.py", "src/curation.py", "src/sources.py", "src/web/app.js")
           
           def package():
-              import difflib, shutil, subprocess, tempfile
+              import difflib, subprocess
               base=Path("base-photoframe/photoframe_app")
               target=Path("verified-photoframe/photoframe_app")
-              changed="".join("".join(difflib.unified_diff((base/file).read_text().splitlines(keepends=True),
-                          (target/file).read_text().splitlines(keepends=True), "a/"+file, "b/"+file, n=1)) for file in FILES).encode()
-              with tempfile.TemporaryDirectory() as work:
-                  copy=Path(work)/"copy"
-                  shutil.copytree(base,copy)
-                  subprocess.run(["patch","--fuzz=0","-p1"],input=changed,cwd=copy,capture_output=True,check=True)
-                  assert all((copy/file).read_bytes()==(target/file).read_bytes() for file in FILES)
+              files={}
+              for idx,file in enumerate(FILES):
+                  old=(base/file).read_text().splitlines()
+                  fresh=(target/file).read_text().splitlines()
+                  groups=list(difflib.SequenceMatcher(None,old,fresh,autojunk=False).get_grouped_opcodes(2))
+                  program=["{ line[++total]=$0 }", "END {", "start=1"]
+                  def aa(line):
+                      return json.dumps(line,ensure_ascii=False)
+                  for g in groups:
+                      begin,end=g[0][1],g[-1][2]
+                      pasted=fresh[g[0][3]:g[-1][4]]
+                      conditions=" && ".join("line[i+"+str(j)+"]=="+aa(line) for j,line in enumerate(old[begin:end]))
+                      assert conditions
+                      program += [
+                          "found=0; pos=0",
+                          "for (i=start;i<="+str(1-len(old[begin:end]))+"+total;i++) {",
+                          "  if ("+conditions+") { found++; pos=i }",
+                          "}",
+                          "if (found!=1) exit 17",
+                          "for (i=start;i<pos;i++) print line[i]",
+                          *["print "+aa(v) for v in pasted],
+                          "start=pos+"+str(len(old[begin:end])),
+                      ]
+                  program+=["for (i=start;i<=total;i++) print line[i]", "}"]
+                  text=("\n".join(program)+"\n").encode()
+                  actual=subprocess.run(["awk","-f","/dev/stdin",str(base/file)],input=text,capture_output=True,check=True).stdout
+                  assert actual==(target/file).read_bytes(),"Portable patch does not match clean CI build"
+                  files["apply"+str(idx)+".awk"]=text
               module=(target/"src/commons_art.py").read_bytes()
               compile(module,"commons_art.py","exec")
-              files={"src/commons_art.py":module,"changes.patch":changed}
+              files["src/commons_art.py"]=module
               f=io.BytesIO()
               with tarfile.open(fileobj=f,mode="w:gz") as tar:
                   for name,raw in files.items():
@@ -190,7 +211,7 @@ jobs:
                       wait(marker)
                   send("test -n \"$stage\" && base64 -d \"$stage/patch.b64\" > \"$stage/patch.tgz\" && printf '%s  %s\\n' '"+hashlib.sha256(pkg).hexdigest()+"' \"$stage/patch.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/patch.tgz\" -C \"$stage\" && mkdir \"$stage/new\" && cp -a \"$dst/.\" \"$stage/new/\" && printf '\\nPF%s\\n' COPIED")
                   wait("PFCOPIED",60)
-                  send("if (cd \"$stage/new\" && sha256sum config.yaml src/main.py src/curation.py src/sources.py src/web/app.js > \"$stage/base.sha256\" && test ! -e src/commons_art.py && patch -F 0 -p1 < \"$stage/changes.patch\" >/dev/null && cp \"$stage/src/commons_art.py\" src/commons_art.py && grep -q 'candidate_artworks' src/main.py); then printf '\\nPF%s\\n' PATCHED; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
+                  send("if (cd \"$stage/new\" && sha256sum config.yaml src/main.py src/curation.py src/sources.py src/web/app.js > \"$stage/base.sha256\" && test ! -e src/commons_art.py && (i=0; for f in config.yaml src/main.py src/curation.py src/sources.py src/web/app.js; do awk -f \"$stage/apply$i.awk\" \"$f\" > \"$f.next\" && mv \"$f.next\" \"$f\" || exit 17; i=$((i+1)); done) && cp \"$stage/src/commons_art.py\" src/commons_art.py && grep -q 'candidate_artworks' src/main.py); then printf '\\nPF%s\\n' PATCHED; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
                   wait("PFPATCHED")
                   print("LIVE_COPY_PATCHED_EXACT_CONTEXT",flush=True)
                   backup="/config/.photoframe-commons-before-0129-"+os.environ["GITHUB_RUN_ID"]+".tgz"
