@@ -150,12 +150,19 @@ jobs:
                           if raw[:1]==b"0":buf+=raw[1:]
                           b=buf.find(begin);e=buf.find(end,b+len(begin)) if b>=0 else -1
                           if b>=0 and e>=0:
-                              data=buf[b+len(begin):e].strip()
-                              return base64.b64decode(data,validate=True)
+                              data=buf[b+len(begin):e]
+                              data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
+                              data=re.sub(rb"\s+",b"",data)
+                              try: return base64.b64decode(data,validate=True)
+                              except ValueError:
+                                  print("SOURCE_TRANSFER_FORMAT",name,"size",len(data),"invalid",len(re.sub(rb"[A-Za-z0-9+/=]",b"",data)),flush=True)
+                                  raise RuntimeError("Terminal source transfer formatting error")
                       raise RuntimeError("Scoped live file read timed out")
                   base=Path("base-photoframe/photoframe_app")
                   target=Path("verified-photoframe/photoframe_app")
                   live={f:collect_file(f,i) for i,f in enumerate(FILES)}
+                  expected={"config.yaml":"25cb1663ce5d317f2c91678dbfe2ccd2c728300435916c051ac32dcacc11166a","Dockerfile":"8893449143cf73cabcbcd15cc572f714698318d9e1d524bc814987907038fd97","src/main.py":"d8848f550d930705f8a510523eef9140c3405978bff54eed10869c1548b3f61d","src/control.py":"9941306e56073af2a05fa6575db001e9caaaab581826d701f1f4eb92a9c53ff1","src/web/app.js":"daac6eca387f74b419f29a8aa2faa39d27e8e3132a6b6c956ec853099cb39402","src/web/index.html":"b13fcbbbb6e8af4f165b82ecf11efef91776159bf0c9c4b4eccd8a99a23e704d","src/web/style.css":"8c9151ede95e9a6a8650960f44ece2e130f01d5316d0e96d2c41aa33832eaed1","src/kids_review.py":"731f92765ea533e7202bc37881bb0a6e3164e207311d408416362e819d11ad9d"}
+                  assert {n:hashlib.sha256(b).hexdigest() for n,b in live.items()}==expected,"Live files changed since read-only preflight"
                   merged={}
                   with tempfile.TemporaryDirectory() as td:
                       p=Path(td)/"live"
