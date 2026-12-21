@@ -138,7 +138,7 @@ jobs:
                   def collect_file(name,index):
                       one="SOURCE"+str(index)
                       two="END"+str(index)
-                      send("test -f /local_apps/photoframe_app/"+name+" && test ! -L /local_apps/photoframe_app/"+name+" && printf '\\nPF%s\\n' "+one+" && base64 /local_apps/photoframe_app/"+name+" | tr -d '\\n' && printf '\\nPF%s\\n' "+two)
+                      send("test -f /local_apps/photoframe_app/"+name+" && test ! -L /local_apps/photoframe_app/"+name+" && printf '\\nPF%s\\n' "+one+" && base64 /local_apps/photoframe_app/"+name+" | sed 's/^/Q"+tag+"Q/' && printf '\\nPF%s\\n' "+two)
                       begin=("PF"+tag+one).encode()
                       end=("PF"+tag+two).encode()
                       buf=b""
@@ -152,7 +152,9 @@ jobs:
                           if b>=0 and e>=0:
                               data=buf[b+len(begin):e]
                               data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
-                              data=re.sub(rb"\s+",b"",data)
+                              lines=re.findall(rb"(?m)^Q"+tag.encode()+rb"Q([A-Za-z0-9+/=]{4,120})\r?$",data)
+                              assert lines,"No framed source lines received"
+                              data=b"".join(lines)
                               try: return base64.b64decode(data,validate=True)
                               except ValueError:
                                   print("SOURCE_TRANSFER_FORMAT",name,"size",len(data),"invalid",len(re.sub(rb"[A-Za-z0-9+/=]",b"",data)),flush=True)
