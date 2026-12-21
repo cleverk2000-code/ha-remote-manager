@@ -193,12 +193,19 @@ jobs:
                           elif desired==baseline: merged[f]=actual
                           else:
                               p.write_bytes(actual)
-                              out=subprocess.run(["git","merge-file","-p",str(p),str(base/f),str(target/f)],capture_output=True)
+                              out=subprocess.run(["git","merge-file","-p","--diff3","-L","live","-L","old","-L","new",str(p),str(base/f),str(target/f)],capture_output=True)
+                              merged_bytes=out.stdout
                               if out.returncode:
-                                  print("LIVE_SOURCE_CONFLICT",f,flush=True)
-                                  raise RuntimeError("Live source overlaps requested change; kept original")
+                                  expected_conflict="<<<<<<< live\n            bools=(\"dither\",\"ai_crop\",\"gpt_text_position\",\"sync_enabled\",\"cloud_art\",\"cloud_words\",\"cloud_kids\")\n||||||| old\n            bools=(\"dither\",\"ai_crop\",\"gpt_text_position\",\"sync_enabled\",\"cloud_art\",\"cloud_words\",\"cloud_kids\",\"weather_public_seoul\")\n=======\n            bools=(\"dot_art_enabled\",\"digest_enabled\",\"dither\",\"ai_crop\",\"gpt_text_position\",\"sync_enabled\",\"cloud_art\",\"cloud_words\",\"cloud_kids\",\"weather_public_seoul\")\n>>>>>>> new\n".encode()
+                                  if f=="src/main.py" and out.returncode==1 and merged_bytes.count(expected_conflict)==1:
+                                      merged_bytes=merged_bytes.replace(expected_conflict,"            bools=(\"dot_art_enabled\",\"digest_enabled\",\"dither\",\"ai_crop\",\"gpt_text_position\",\"sync_enabled\",\"cloud_art\",\"cloud_words\",\"cloud_kids\")\n".encode(),1)
+                                      assert b"<<<<<<< live" not in merged_bytes
+                                      print("LIVE_SOURCE_RESOLVED_SUMMARY_FLAGS",flush=True)
+                                  else:
+                                      print("LIVE_SOURCE_CONFLICT",f,flush=True)
+                                      raise RuntimeError("Live source overlaps requested change; kept original")
                               print("LIVE_SOURCE_MERGED",f,flush=True)
-                              merged[f]=out.stdout
+                              merged[f]=merged_bytes
                   for f in ADDED: merged[f]=(target/f).read_bytes()
                   assert b'0.1.31' in merged["config.yaml"]
                   for f,a in merged.items(): (target/f).write_bytes(a)
