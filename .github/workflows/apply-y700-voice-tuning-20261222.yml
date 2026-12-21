@@ -110,8 +110,10 @@ jobs:
                 throw Error("ADB terminal response timed out");
               }
               sh=(line,ms)=>command(prefix+quote(line),ms);
-              const serial=await sh("getprop ro.serialno");
-              assert(serial.split("\n").some(x=>x.trim()==="__HA_Y700_SERIAL_RAW__"),"Wrong tablet transport");
+              const serial=await sh("printf 'VIN:%s:\\n' \"$(getprop ro.serialno)\"");
+              const match=serial.includes("VIN:__HA_Y700_SERIAL_RAW__:");
+              console.log("Y700_SHELL_MATCH",JSON.stringify({matched:match,framed:/VIN:[A-Za-z0-9_-]{4,64}:/.test(serial),notFound:/no devices|device.*not found|device offline/i.test(serial),adbMissing:/adb: (?:not found|command not found)/i.test(serial)}));
+              assert(match,"Paired tablet shell was not confirmed");
               const awake=async()=>/mWakefulness=Awake|mInteractive=true|Display Power: state=ON/.test((await sh("dumpsys power | grep -E 'mWakefulness=|mInteractive=|Display Power: state='")).split("\n").filter(x=>!x.includes("grep")).join("\n"));
               const focus=async()=>((await sh("dumpsys window | grep -F mCurrentFocus=")).split("\n").filter(x=>x.includes("mCurrentFocus=")&&!x.includes("grep")).pop()||"");
               originalAwake=await awake();originalFocus=await focus();
