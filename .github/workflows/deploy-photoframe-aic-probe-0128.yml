@@ -55,7 +55,7 @@ jobs:
         run: |
           python -u - <<'PY'
           """Install the verified notice layout using the existing PhotoFrame add-on only."""
-          import base64, gzip, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
+          import traceback, base64, gzip, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
           from urllib.parse import urlsplit
           from pathlib import Path
           import websocket
@@ -143,15 +143,21 @@ jobs:
                       if payload is not None:
                           headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
                       req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
-                      with op.open(req,timeout=50) as response:
-                          assert response.status==200
-                          return response.read(1500000)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
                   before=supervisor("/addons/"+SLUG+"/info")
                   version=before.get("version")
                   print("BEFORE_VERSION",version if version in ALLOWED+(TARGET,) else "unexpected","STATE",before.get("state"),flush=True)
                   assert version in ALLOWED and before.get("state")=="started","Unexpected production version/state; no changes"
                   oldpath,oldcookie=connect_ingress(SLUG,before)
                   old=json.loads(admin(oldpath,oldcookie,"api/state"))
+                  print("PRODUCTION_SETTINGS_READ",flush=True)
                   oldenabled=old.get("seeed",{}).get("enabled") is True
                   assert old["settings"].get("art_provider")=="gpt","Existing art provider is not GPT"
                   info=supervisor("/addons/core_ssh/info")
@@ -184,6 +190,7 @@ jobs:
                       raise RuntimeError("Terminal did not return expected result")
                   send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \""+version+"\"$' \"$dst/config.yaml\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-aic28.XXXXXXXX) && printf '\\nPF%s\\n' READY")
                   wait("PFREADY")
+                  print("TERMINAL_STAGING_READY",flush=True)
                   def read_existing(filename,number):
                       assert filename in FILES
                       start="READBEGIN"+str(number)
@@ -275,6 +282,6 @@ jobs:
           if __name__=="__main__":
               try: main()
               except Exception as exc:
-                  print("FAILED",type(exc).__name__,str(exc) if isinstance(exc,(AssertionError,RuntimeError)) else "",flush=True)
+                  print("FAILED",type(exc).__name__,str(exc) if isinstance(exc,(AssertionError,RuntimeError)) else "",[(t.name,t.lineno) for t in traceback.extract_tb(exc.__traceback__) if t.filename=="<stdin>"],flush=True)
                   sys.exit(1)
           PY
