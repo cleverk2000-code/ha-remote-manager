@@ -114,7 +114,7 @@ jobs:
                           if isinstance(v,str):v=v.encode()
                           if v[:1]==b"0":buf=(buf+v[1:])[-8000:]
                           clean=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).replace(b"\r",b"")
-                      m=match.search(clean)
+                          m=match.search(clean)
                           if m:
                               print("AIC_HA_EVIDENCE",label,"http",m[1].decode(),"mime",m[2].decode(),"cf_challenge",m[3].decode(),"cf_edge",m[4].decode(),"retry_after",m[5].decode(),"challenge_page",m[6].decode(),"has_data",m[7].decode(),flush=True)
                               time.sleep(1.2)
