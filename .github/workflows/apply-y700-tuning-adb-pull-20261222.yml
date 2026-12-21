@@ -1,0 +1,284 @@
+name: Verify Y700 tuning using direct ADB file transfer
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply-y700-tuning-adb-pull-20261222.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - run: npm install --no-save playwright@1.57.0 && (test -x /usr/bin/google-chrome || npx playwright install chromium)
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          umask 077
+          __ha_script="$(mktemp)"
+          trap 'rm -f "$__ha_script"' EXIT
+          cat > "$__ha_script" <<'HA_PRIVATE_SCRIPT_EOF'
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          import websocket
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(service,data):
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(data).encode(),method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=30) as response:
+                  result=json.load(response)
+              return result.get("service_response",result)
+          try:
+              d=call("status",{})
+              print("Y700_STATUS_MATCH",d.get("hardware_serial")=="__HA_Y700_SERIAL_RAW__" and d.get("model")=="TB320FC",flush=True)
+          except Exception as e:
+              print("ATLAS_STATUS_UNAVAILABLE",type(e).__name__,flush=True)
+          assert d.get("hardware_serial")=="__HA_Y700_SERIAL_RAW__" and d.get("model")=="TB320FC"
+          assert re.fullmatch(r"\s*versionName=2\.7\.37\s*",d.get("slideshow","")),"Unexpected app version; no settings changed"
+          serial=d["serial"]
+          assert re.fullmatch(r"(?:__HA_LAN_ADDR_3_DOT1__:[0-9]{1,5}|adb-__HA_Y700_SERIAL_RAW__[\w.-]+|__HA_Y700_SERIAL_RAW__)",serial)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}))
+          assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1
+              w.send(json.dumps(dict(id=seq,type=kind,**args)))
+              while True:
+                  r=json.loads(w.recv())
+                  if r.get("id")==seq:
+                      if not r.get("success"):raise RuntimeError(kind+" failed")
+                      return r.get("result")
+          info=ws("supervisor/api",endpoint="/addons/e22a62a5_adb_server/info",method="get",timeout=30)
+          info=info.get("data",info)
+          assert info["state"]=="started" and info["ingress"]
+          try:session=ws("hassio/ingress/session",slug="e22a62a5_adb_server")["session"]
+          except RuntimeError:
+              r=ws("supervisor/api",endpoint="/ingress/session",method="post",data={},timeout=30)
+              session=r.get("data",r)["session"]
+          with open("/tmp/y700-youtube-ingress.json","w") as f:json.dump({"origin":"https://"+u.netloc,"path":info["ingress_entry"]+"/","cookie":session,"serial":serial},f)
+          os.chmod("/tmp/y700-youtube-ingress.json",0o600)
+          w.close()
+          PY
+          cat > /tmp/voice-tuning-on-addon.sh <<'VOICE_ADDON_SCRIPT'
+          #!/bin/sh
+          set -eu
+          d="$(mktemp -d /tmp/yv-local.XXXXXX)"
+          screen=""
+          prior=""
+          opened=0
+          serial="$1"
+          pkg=local.y700.googlevoice
+          act="$pkg/local.y700.sensevoice.DirectVoiceActivity"
+          remote=/sdcard/.y700ui-voice-request.xml
+          adb_y(){ adb -s "$serial" "$@"; }
+          sh_y(){ adb_y shell "$@"; }
+          focus(){ sh_y dumpsys window 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' || true; }
+          awake(){ sh_y dumpsys power 2>/dev/null | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON'; }
+          cleanup(){
+            adb_y shell rm -f "$remote" >/dev/null 2>&1 || true
+            if [ "$opened" = 1 ]; then
+              case "$prior" in
+                *DirectVoiceActivity*) : ;;
+                *) if focus | grep -q DirectVoiceActivity; then sh_y input keyevent KEYCODE_BACK >/dev/null 2>&1 || true; fi ;;
+              esac
+              if [ "$screen" = off ]; then sh_y input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true; fi
+            fi
+            rm -rf "$d"
+          }
+          trap cleanup EXIT
+          test "$(sh_y getprop ro.serialno | tr -d '\r\n')" = "__HA_Y700_SERIAL_RAW__"
+          test "$(sh_y getprop ro.product.model | tr -d '\r\n')" = "TB320FC"
+          printf '%s\n' 'VOICE_ADB_DEVICE_CONFIRMED'
+          if awake; then screen=on; else screen=off; fi
+          prior="$(focus)"
+          open(){
+            if ! awake; then sh_y input keyevent KEYCODE_WAKEUP >/dev/null; fi
+            sh_y wm dismiss-keyguard >/dev/null 2>&1 || true
+            sh_y am start -W -n "$act" >"$d/start" 2>&1
+            opened=1
+            grep -Eq 'Status: ok|Warning: Activity not started' "$d/start" || return 1
+          }
+          snapshot(){
+            for retry in 1 2; do
+              if sh_y uiautomator dump "$remote" >"$d/dump" 2>&1 &&
+                 adb_y pull "$remote" "$d/ui.xml" >"$d/pull" 2>&1 &&
+                 grep -q '</hierarchy>' "$d/ui.xml"; then
+                printf 'VOICE_XML_LOCAL_BYTES %s\n' "$(wc -c <"$d/ui.xml")" >&2
+                return 0
+              fi
+              sleep 0.4
+            done
+            printf '%s\n' 'VOICE_UI_DUMP_OR_PULL_FAILED' >&2
+            return 1
+          }
+          node(){
+            awk -v wanted="$1" -v pkg="$pkg" '
+            BEGIN{RS="<node"}
+            function attr(k,   p,a){p=k "=\"[^\"]*\""; if(match($0,p)){a=substr($0,RSTART+length(k)+2,RLENGTH-length(k)-3);return a}return ""}
+            function coords(str,a){gsub(/[\[\],]+/," ",str);gsub(/^ +| +$/,"",str);return split(str,a,/ +/)}
+            attr("package")!=pkg{next}
+            attr("class")=="android.widget.ScrollView"&&wanted=="SCROLL"{
+              if(coords(attr("bounds"),p)==4&&p[4]>p[2])print p[1],p[2],p[3],p[4];exit
+            }
+            {
+              text=attr("text")
+              if(index(text,wanted)==1&&wanted!="SCROLL"){
+                tail=substr(text,length(wanted)+1)
+                if(match(tail,/[+-]?[0-9]+/)){
+                  value=substr(tail,RSTART,RLENGTH)+0
+                  if(coords(attr("bounds"),p)==4){bottom=p[4];armed=1}
+                }
+                next
+              }
+              if(armed&&attr("class")=="android.widget.SeekBar"){
+                if(coords(attr("bounds"),q)==4&&q[4]-q[2]>10&&q[2]>=bottom-6&&q[2]-bottom<180)
+                  print value,q[1],q[2],q[3],q[4]
+                exit
+              }
+            }' "$d/ui.xml"
+          }
+          locate(){
+            for it in 1 2 3 4 5 6 7; do
+              snapshot || return 1
+              row="$(node "$1")"
+              if [ -n "$row" ]; then printf '%s\n' "$row";return 0;fi
+              rect="$(node SCROLL)"
+              if [ -z "$rect" ]; then printf '%s\n' 'VOICE_SETTINGS_NOT_VISIBLE' >&2;return 1;fi
+              set -- $rect
+              x=$((($1+$3)/2)); height=$(($4-$2))
+              sh_y input swipe "$x" "$(($2+height*77/100))" "$x" "$(($2+height*38/100))" 370 >/dev/null
+            done
+            return 1
+          }
+          tune(){
+            label="$1"; want="$2"; num="$3"; den="$4"; kind="$5"
+            row="$(locate "$label")" || return 1
+            set -- $row
+            v="$1"; l="$2"; t="$3"; r="$4"; b="$5"
+            printf 'VOICE_BEFORE %s %s\n' "$kind" "$v"
+            if [ "$v" -ne "$want" ]; then
+              low=$((l+1)); high=$((r-2)); y=$(((t+b)/2))
+              x=$((low+(high-low)*num/den))
+              for attempt in 1 2 3 4 5 6 7 8 9 10 11; do
+                sh_y input tap "$x" "$y" >/dev/null
+                snapshot || return 1
+                row="$(node "$label")"; test -n "$row"
+                set -- $row
+                v="$1"
+                if [ "$v" -eq "$want" ]; then break;fi
+                if [ "$v" -lt "$want" ]; then low=$((x+1)); else high=$((x-1)); fi
+                if [ "$low" -gt "$high" ]; then break;fi
+                x=$(((low+high)/2))
+              done
+            fi
+            printf 'VOICE_READBACK %s %s\n' "$kind" "$v"
+            test "$v" -eq "$want"
+          }
+          open
+          tune "호출어 민감도" 100 1 1 sensitivity
+          tune "호출어 마이크 게인" 5 11 18 gain
+          sh_y input keyevent KEYCODE_BACK >/dev/null
+          open
+          row="$(locate "호출어 민감도")"; set -- $row; test "$1" -eq 100
+          row="$(locate "호출어 마이크 게인")"; set -- $row; test "$1" -eq 5
+          printf '%s\n' 'VOICE_TUNING_PERSISTED 100 +5'
+          VOICE_ADDON_SCRIPT
+          cat > /tmp/y700-camera-diag.cjs <<'JS'
+          const {chromium}=require(process.cwd()+"/node_modules/playwright");
+          const fs=require("node:fs"), assert=require("node:assert/strict");
+          const definition=fs.readFileSync("/tmp/voice-tuning-on-addon.sh");
+          const p="/tmp/y700-youtube-ingress.json";
+          (async()=>{
+            const conf=JSON.parse(fs.readFileSync(p));
+            assert(/^[a-zA-Z0-9_.:-]+$/.test(conf.serial));
+            const browser=await chromium.launch({headless:true,args:["--no-sandbox"],...(fs.existsSync("/usr/bin/google-chrome")?{executablePath:"/usr/bin/google-chrome"}:{})});
+            try{
+              const cx=await browser.newContext({viewport:{width:1520,height:1080}});
+              await cx.addCookies([{name:"ingress_session",value:conf.cookie,url:conf.origin,secure:true,httpOnly:true,sameSite:"Lax"}]);
+              const page=await cx.newPage();let data="",raw="";
+              const dec=new TextDecoder();
+              page.on("websocket",w=>w.on("framereceived",f=>{
+                const t=Buffer.isBuffer(f.payload)?f.payload:Buffer.from(f.payload);
+                raw=(raw+t.toString("utf8")).slice(-900000);
+                if(t[0]===48)data=(data+dec.decode(t.subarray(1),{stream:true})).slice(-900000);
+              }));
+              assert.equal((await page.goto(conf.origin+conf.path,{waitUntil:"domcontentloaded",timeout:35000})).status(),200);
+              const input=page.locator(".xterm-helper-textarea").first();
+              await input.waitFor({state:"attached",timeout:23000});await input.focus();await page.waitForTimeout(1300);
+              const put=async line=>{await input.focus();await page.keyboard.insertText(line);await page.keyboard.press("Enter");};
+              const blob=definition.toString("base64");
+              await put("umask 077; x=$(mktemp -d /tmp/yv-transfer.XXXXXX); printf '%s%s\\n' YV READY");
+              await page.waitForTimeout(850);
+              assert((data+raw).includes("YVREADY"),"Terminal transfer initialization not confirmed");
+              for(let i=0;i<blob.length;i+=430){
+                await put("printf '%s' '"+blob.slice(i,i+430)+"' >> \"$x/body.b64\"");
+                await page.waitForTimeout(130);
+              }
+              data="";raw="";
+              await put("base64 -d \"$x/body.b64\" > \"$x/run.sh\"; if test \"$(wc -c < \"$x/run.sh\")\" = "+definition.length+"; then sh \"$x/run.sh\" "+conf.serial+"; z=$?; else z=99; fi; rm -f \"$x/body.b64\" \"$x/run.sh\"; rmdir \"$x\"; printf '\\n%s%s %s\\n' YV DONE \"$z\"");
+              const end=Date.now()+220000;
+              const clean=s=>s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+              while(Date.now()<end){
+                await page.waitForTimeout(500);
+                for(const text of [clean(data),clean(raw)]){
+                  const done=text.match(/YVDONE\s+(\d+)/);
+                  if(!done)continue;
+                  const safe=text.split("\n").map(x=>x.trim().replace(/^0(?=VOICE_)/,"")).filter(x=>/^(?:VOICE_(?:ADB_DEVICE_CONFIRMED|XML_LOCAL_BYTES|UI_DUMP_OR_PULL_FAILED|SETTINGS_NOT_VISIBLE|BEFORE|READBACK|TUNING_PERSISTED))(?:\s+[-+a-z0-9 ]+)?$/i.test(x));
+                  for(const x of [...new Set(safe)])console.log(x);
+                  assert.equal(Number(done[1]),0,"Verified tuning script returned a failure");
+                  assert(safe.includes("VOICE_TUNING_PERSISTED 100 +5"),"Settings were not confirmed after reopening");
+                  return;
+                }
+              }
+              throw Error("Paired-device tuning did not finish");
+            }finally{await browser.close();fs.rmSync(p,{force:true});}
+          })().catch(e=>{console.error("VOICE_APPLY_FAILED",e.message);process.exitCode=1});
+          JS
+          node /tmp/y700-camera-diag.cjs
+
+          HA_PRIVATE_SCRIPT_EOF
+          python3 - "$__ha_script" <<'HA_PRIVATE_RENDER_EOF'
+          import ipaddress, json, os, pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          source = p.read_text(encoding="utf-8")
+          try:
+              config = json.loads(os.environ.get("HA_LAN_CONFIG", ""))
+              if not isinstance(config, dict):
+                  raise ValueError()
+              pattern = re.compile(r"__HA_(LAN_ADDR_[0-9]+|Y700_SERIAL)_(RAW|DOT[1-4])__")
+              def render(m):
+                  key, fmt = m.groups()
+                  value = config[key]
+                  if not isinstance(value, str):
+                      raise ValueError()
+                  if key == "Y700_SERIAL":
+                      if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", value) or fmt != "RAW":
+                          raise ValueError()
+                  else:
+                      value = str(ipaddress.IPv4Address(value))
+                  result = value if fmt == "RAW" else value.replace(".", chr(92) * int(fmt[-1]) + ".")
+                  print("::add-mask::" + value, flush=True)
+                  if result != value:
+                      print("::add-mask::" + result, flush=True)
+                  return result
+              rendered = pattern.sub(render, source)
+              if pattern.search(rendered):
+                  raise ValueError()
+          except (ValueError, KeyError, TypeError, AttributeError):
+              raise SystemExit("Missing or invalid HA_LAN_CONFIG repository secret; configure it before running this workflow.") from None
+          p.write_text(rendered, encoding="utf-8")
+          HA_PRIVATE_RENDER_EOF
+          bash --noprofile --norc -e -o pipefail "$__ha_script"
