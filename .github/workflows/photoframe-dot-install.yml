@@ -29,7 +29,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: |
-          python -m pip install websocket-client==1.8.0 Pillow==13.0.0 cryptography==51.0.1
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk git openssh-client
+          python -m pip install websocket-client==1.8.0 -r verified-photoframe/photoframe_app/requirements.txt
       - name: Merge the tested update with the live source and install
         env:
           HA_URL: ${{ secrets.HA_URL }}
@@ -229,7 +231,11 @@ jobs:
                   assert failures(prior)==failures(merged_regression) and b"ERROR:" not in merged_regression.stderr,"Existing artwork fallback behavior changed"
                   assert all(x in merged["src/main.py"] for x in (b"dot_jobs_status",b"request_dot",b"kick_dot_worker"))
                   check=run_tests(target,["test_kids_run","test_dot_relay","test_weather_metrics","test_cloud_diagnostics"])
-                  assert check.returncode==0,"Merged candidate queue, relay or settings test failed"
+                  if check.returncode:
+                      for ln in check.stderr.splitlines():
+                          if re.fullmatch(rb"(?:FAIL|ERROR): [A-Za-z0-9_. ()]+|(?:AssertionError|ModuleNotFoundError|ImportError|ValueError|FileNotFoundError|RuntimeError): [A-Za-z0-9_. ()-]{1,110}",ln):
+                              print("SAFE_TEST_DIAGNOSTIC",ln.decode(),flush=True)
+                      raise AssertionError("Merged candidate queue, relay or settings test failed")
                   for check in ("tests/test_art_links.js","tests/test_schedule_ui.js"):
                       subprocess.run(["node",check],cwd=target.parent,check=True,capture_output=True)
                   print("MERGED_TESTS_PASSED","TARGETED_24","KEEP_EXISTING_FALLBACK",len(failures(prior)),flush=True)
