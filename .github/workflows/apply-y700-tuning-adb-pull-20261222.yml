@@ -151,9 +151,10 @@ jobs:
             }' "$d/ui.xml"
           }
           locate(){
+            goal_label="$1"
             for it in 1 2 3 4 5 6 7; do
               snapshot || return 1
-              row="$(node "$1")"
+              row="$(node "$goal_label")"
               if [ -n "$row" ]; then printf '%s\n' "$row";return 0;fi
               rect="$(node SCROLL)"
               if [ -z "$rect" ]; then printf '%s\n' 'VOICE_SETTINGS_NOT_VISIBLE' >&2;return 1;fi
