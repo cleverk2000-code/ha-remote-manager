@@ -1,0 +1,120 @@
+name: Check vacuum room-first scripts read only
+on:
+  push:
+    branches: [photoframe-dot-link-bridge]
+    paths: ['.github/workflows/check-vacuum-room-first.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,websocket,time,base64
+          from urllib.parse import urlsplit
+          uri=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and uri.scheme=="https" and uri.hostname and not(uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/")
+          origin="https://"+uri.netloc
+          wsorigin="wss://"+uri.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(suffix,cookie=None):
+              h={"Cookie":cookie} if cookie else {"Authorization":"Bearer "+token}
+              with op.open(urllib.request.Request(origin+suffix,headers=h),timeout=12) as res:return res.read(4000000)
+          with websocket.create_connection(wsorigin+"/api/websocket",timeout=18,redirect_limit=0) as s:
+              assert json.loads(s.recv()).get("type")=="auth_required"
+              s.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(s.recv()).get("type")=="auth_ok"
+              index=0
+              def ws(typ,**body):
+                  global index
+                  index+=1
+                  s.send(json.dumps({"id":index,"type":typ,**body}))
+                  v=json.loads(s.recv())
+                  assert v.get("id")==index and v.get("success"),"HA read failed: "+typ
+                  return v["result"]
+              rows=ws("config/entity_registry/list")
+              def text(row):
+                  return " ".join(str(row.get(k) or "") for k in ("entity_id","name","original_name","aliases")).casefold()
+              def state(eid):
+                  try:return json.loads(get("/api/states/"+eid))
+                  except urllib.error.HTTPError as exc:
+                      if exc.code==404:return None
+                      raise
+              def info(rows):
+                  out={"registered":len(rows),"disabled":sum(bool(r.get("disabled_by")) for r in rows),"hidden":sum(bool(r.get("hidden_by")) for r in rows),"loaded":0}
+                  for r in rows:
+                      if not r.get("disabled_by"):
+                          out["loaded"]+=int(state(r["entity_id"]) is not None)
+                  return out
+              def name_type(value):
+                  norm=re.sub(r"[\s_-]","",value)
+                  first=bool(re.search(r"먼저|우선|first|meonjeo|useon",norm))
+                  clean=bool(re.search(r"청소|로청|vacuum|dreame|cheongso|clean|saeroceong|shortcut|단축",norm))
+                  room=bool(re.search(r"하늘이?방|늘이방|haneul|neulibang",norm))
+                  master=bool(re.search(r"안방|masterbedroom|anbang",norm))
+                  return room,master,first,clean
+              def matches(r,n):
+                  room,master,first,clean=name_type(text(r))
+                  return (room,master)[n] and (first or clean)
+              for domain,label in [("script.","SCRIPT"),("automation.","AUTOMATION"),("button.","BUTTON")]:
+                  for i,area in enumerate(("CHILD","MASTER")):
+                      pool=[r for r in rows if r["entity_id"].startswith(domain) and matches(r,i)]
+                      primary=[r for r in pool if name_type(text(r))[2]]
+                      print("HA_"+label+"_"+area,json.dumps({"room_clean_or_first":info(pool),"explicit_first":info(primary)}))
+              for r in rows:
+                  if r["entity_id"].startswith("vacuum.") and re.search(r"saeroceong|새로청|dreame",text(r)+" "+str(r.get("platform",""))):
+                      st=state(r["entity_id"]) or {}
+                      atr=st.get("attributes") or {}
+                      summary={}
+                      for k,v in atr.items():
+                          if "shortcut" in k.lower():
+                              summary[k]=len(v) if isinstance(v,(dict,list)) else None
+                      print("HA_DREAME_SHORTCUT_COUNTS",json.dumps(summary))
+              r=next((x for x in rows if x["entity_id"]=="button.saeroceongi_reload_shortcuts"),None)
+              print("HA_RELOAD_SHORTCUT_BUTTON",json.dumps(info([r] if r else [])))
+              try:
+                  result=ws("supervisor/api",endpoint="/addons/core_ssh/info",method="get",timeout=20)
+                  addon=result.get("data",result)
+                  assert addon.get("state")=="started" and addon.get("ingress")
+                  ingress=addon["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ingress)
+                  try:key=ws("hassio/ingress/session",slug="core_ssh")["session"]
+                  except AssertionError:
+                      ans=ws("supervisor/api",endpoint="/ingress/session",method="post",timeout=20)
+                      key=ans.get("data",ans)["session"]
+                  assert re.fullmatch(r"[A-Za-z0-9_.~-]+",key)
+                  cookie="ingress_session="+key
+                  ttyauth=json.loads(get(ingress+"token",cookie)).get("token","")
+                  idtag="VCHK"+os.environ["GITHUB_RUN_ID"]
+                  cmd="; ".join([
+                    "p=/config/scripts.yaml",
+                    "if test -r \"$p\"; then printf '\\n"+idtag+"%s ' 'SCRIPTS'; else printf '\\n"+idtag+"%s ' 'UNREADABLE'; fi",
+                    "grep -E -c 'alias:' \"$p\" 2>/dev/null || true",
+                    "LC_ALL=C grep -Ei 'alias:|description:' \"$p\" 2>/dev/null | grep -Ei -c \"$(printf %s '"+base64.b64encode("하늘이방|늘이방|안방|haneul|anbang|neulibang".encode()).decode()+"' | base64 -d)\" || true",
+                    "LC_ALL=C grep -Ei 'alias:|description:' \"$p\" 2>/dev/null | grep -Ei \"$(printf %s '"+base64.b64encode("하늘이방|늘이방|안방|haneul|anbang|neulibang".encode()).decode()+"' | base64 -d)\" | grep -Ei -c \"$(printf %s '"+base64.b64encode("먼저|우선|first|meonjeo|useon|청소|cheongso|vacuum".encode()).decode()+"' | base64 -d)\" || true",
+                    "printf '\\n"+idtag+"%s\\n' 'DONE'"])
+                  assert len(cmd)<1000 and cmd.isascii()
+                  with websocket.create_connection(wsorigin+ingress+"ws",timeout=15,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"]) as term:
+                      term.send_binary(json.dumps({"AuthToken":ttyauth,"columns":180,"rows":24}).encode())
+                      term.send_binary(b"0"+cmd.encode()+b"\r")
+                      raw=b""
+                      until=time.monotonic()+12
+                      while time.monotonic()<until:
+                          chunk=term.recv()
+                          if isinstance(chunk,str):chunk=chunk.encode()
+                          if chunk and chunk[:1]==b"0":raw=(raw+chunk[1:])[-20000:]
+                          if (idtag+"DONE").encode() in raw:break
+                      m=re.search((idtag+r"SCRIPTS\s+(\d+)\s+(\d+)\s+(\d+)").encode(),raw)
+                      print("HA_SCRIPT_YAML_ALIAS_COUNTS",json.dumps([int(x) for x in m.groups()] if m else None))
+              except Exception:
+                  print("HA_SCRIPT_YAML_ALIAS_COUNTS unavailable")
+          PY
