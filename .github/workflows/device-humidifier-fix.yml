@@ -1,0 +1,57 @@
+name: Inspect device card configuration
+on:
+  push:
+    branches: [fix-device-humidifier-cards]
+    paths: [".github/workflows/device-humidifier-fix.yml"]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip -q install websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, sys
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          assert u.scheme=="https" and u.hostname and u.path in ("","/") and not any((u.username,u.password,u.query,u.fragment))
+          s=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=24,redirect_limit=0)
+          assert json.loads(s.recv())["type"]=="auth_required"
+          s.send(json.dumps({"type":"auth","access_token":os.environ["HA_TOKEN"].strip()}))
+          assert json.loads(s.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(t,**kw):
+           global seq
+           seq+=1
+           s.send(json.dumps(dict(type=t,id=seq,**kw)))
+           v=json.loads(s.recv())
+           if v.get("id")!=seq or not v.get("success"): raise RuntimeError("HA command failed: "+t)
+           return v["result"]
+          def main():
+           c=ws("dwains_more/configuration/get")
+           assert c["installed_version"]=="3.12.8"
+           b=c.get("devices_card",{}).get("humidifier")
+           cs=c.get("device_cards",{}).get("humidifier",{})
+           es=c.get("entities",{})
+           er={e["entity_id"]:e for e in ws("config/entity_registry/list") if e["entity_id"].startswith("humidifier.")}
+           states={e["entity_id"]:e for e in ws("get_states") if e["entity_id"] in er}
+           def kind(x):
+            t=(x or {}).get("type")
+            return t if t in ("custom:ddmore-dwains-blueprint-card","custom:mini-humidifier","tile",None) else "other"
+           print("DOMAIN_OVERRIDE",kind(b),"HAS_BLUEPRINT_POINTER",bool((b or {}).get("blueprint")),"HAS_ENTITY",bool((b or {}).get("entity")))
+           print("DEVICE_PAGE_ADDITIONAL_CARDS",len(cs),[kind(x) for x in cs.values()])
+           print("REGISTRY",len(er),"STATEFUL",len(states))
+           print("DEVICE_SETTINGS",[dict(state=k in states, registry_disabled=bool(er[k].get("disabled_by")), registry_hidden=bool(er[k].get("hidden_by")), card=kind(c.get("entity_cards",{}).get(k)), **{x:bool(es.get(k,{}).get(x)) for x in ("custom_card","hidden","disabled","excluded","hidden_in_area")}) for k in er])
+           print("ROOM_MINI_CARD_COUNT",sum(x.get("type")=="custom:mini-humidifier" for m in c.get("area_cards",{}).values() for x in m.values()))
+          try: main()
+          except Exception as e:
+           print("DIAGNOSTIC_ERROR",type(e).__name__)
+           sys.exit(1)
+          finally: s.close()
+          PY
