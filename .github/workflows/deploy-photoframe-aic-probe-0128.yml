@@ -55,7 +55,7 @@ jobs:
         run: |
           python -u - <<'PY'
           """Install the verified notice layout using the existing PhotoFrame add-on only."""
-          import base64, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
+          import base64, gzip, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
           from urllib.parse import urlsplit
           from pathlib import Path
           import websocket
@@ -188,7 +188,7 @@ jobs:
                       assert filename in FILES
                       start="READBEGIN"+str(number)
                       end="READEND"+str(number)
-                      send("printf '\\nPF%s\\n' "+start+"; base64 \"$dst/"+filename+"\"; printf '\\nPF%s\\n' "+end)
+                      send("printf '\\nPF%s\\n' "+start+"; gzip -c \"$dst/"+filename+"\" | base64; printf '\\nPF%s\\n' "+end)
                       key1=("PF"+tag+start).encode()
                       key2=("PF"+tag+end).encode()
                       buf=b""
