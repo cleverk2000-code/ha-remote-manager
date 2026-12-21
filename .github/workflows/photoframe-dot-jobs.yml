@@ -1,0 +1,125 @@
+name: PhotoFrame Dot request handoff
+on:
+  workflow_dispatch:
+  push:
+    branches: [photoframe-dot-link-bridge]
+    paths: ['photoframe-dot-jobs/trigger.json']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-kids-digest
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore restricted project inputs
+        env:
+          HA_PRIVATE_READ_TOKEN: ${{ secrets.HA_PRIVATE_READ_TOKEN_V2 }}
+        run: |
+          python3 .github/scripts/restore-private-inputs.py 'cleverk2000-code/photoframe-data' 'ha-manager-data-20261218' 'photoframe-dot-jobs/request.json'
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json, os, re, sys, urllib.request, urllib.error, websocket, hashlib, struct, time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          def main():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              try:
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started"
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      sess=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:
+                      sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                  op=urllib.request.build_opener(NoRedirect())
+                  req=urllib.request.Request(origin+ep+"api/state",headers={"Cookie":"ingress_session="+sess})
+                  with op.open(req,timeout=20) as response:
+                      d=json.load(response)
+                  def app(path,data=None,raw=False):
+                      headers={"Cookie":"ingress_session="+sess}
+                      if data is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":d["session"]})
+                      request=urllib.request.Request(origin+ep+path,headers=headers,data=None if data is None else json.dumps(data,separators=(",",":")).encode())
+                      with op.open(request,timeout=30) as response:
+                          result=response.read(3_000_001)
+                      assert len(result)<=3_000_000
+                      return result if raw else json.loads(result)
+                  assert info.get("version")=="0.1.31","Dot request support not installed"
+                  packet=Path("photoframe-dot-jobs/request.json").read_bytes()
+                  assert len(packet)<=1024
+                  data=json.loads(packet)
+                  assert isinstance(data,dict)
+                  act=data.get("action")
+                  if act=="status" and set(data)=={"action"}:
+                      result=app("api/dot-jobs")
+                      print("DOT_REQUEST_STATUS",json.dumps({"linked":result["linked"]}),flush=True)
+                      return
+                  if act=="public_key":
+                      assert set(data)=={"action"}
+                  elif act=="configure":
+                      assert data=={"action":"configure","repository":"cleverk2000-code/photoframe-dot-signal","branch":"photoframe-dot-wake"}
+                  elif act=="claim":
+                      assert set(data)=={"action","id"} and re.fullmatch("[a-f0-9]{32}",data["id"])
+                  elif act=="finish":
+                      assert set(data)=={"action","id","status"} and re.fullmatch("[a-f0-9]{32}",data["id"]) and data["status"] in ("done","no_updates","failed")
+                  else: raise ValueError("Unsupported action")
+                  result=app("api/dot-jobs",data)
+                  if act=="public_key":
+                      pk=result["public_key"]
+                      assert re.fullmatch(r"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/=]+(?: [A-Za-z0-9_-]+)?",pk)
+                      print("DOT_REQUEST_PUBLIC_KEY",json.dumps(pk),flush=True)
+                  else:
+                      safe={k:v for k,v in result.items() if (
+                          k=="kind" and v in ("kids","art","probe") or
+                          k=="status" and v in ("queued","signalled","running","done","no_updates","failed","ignored","already_linked") or
+                          k=="id" and isinstance(v,str) and re.fullmatch("[a-f0-9]{32}",v)
+                      )}
+                      print("DOT_REQUEST_SAFE",json.dumps(safe),flush=True)
+              finally:
+                  sock.close()
+          try:
+              main()
+          except urllib.error.HTTPError as e:
+              print("DOT_REQUEST_HTTP_ERROR",e.code,flush=True)
+              raise SystemExit(1)
+          except (RuntimeError,ValueError,AssertionError,urllib.error.URLError) as e:
+              print("DOT_REQUEST_ERROR",type(e).__name__,flush=True)
+              raise SystemExit(1)
+          PY
