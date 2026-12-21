@@ -105,7 +105,7 @@ jobs:
                       if payload is not None:
                           line+=" -H 'Content-Type: application/json' --data "+shlex.quote(json.dumps(payload,separators=(",",":")))
                       send(line)
-                      match=re.compile(rb"AIC_RESULT +label.encode()+rb" (\d{3}) (json|html|jpeg|other) (yes|no) (yes|no) (yes|no) (yes|no) (yes|no)(?=[\x00-\x20]|$)")
+                      match=re.compile(rb"AIC_RESULT "+label.encode()+rb" (\d{3}) (json|html|jpeg|other) (yes|no) (yes|no) (yes|no) (yes|no) (yes|no)(?=[\x00-\x20]|$)")
                       buf=b""
                       deadline=time.monotonic()+12
                       while time.monotonic()<deadline:
@@ -120,7 +120,7 @@ jobs:
                               time.sleep(1.2)
                               return
                       print("AIC_HA_TERMINAL_FORMAT",label,"bytes",len(buf),"result_word",b"AIC_RESULT" in buf,"has_http_digits",bool(re.search(rb"\b(?:000|200|301|302|403|429)\b",buf)),"missing_command",b"command not found" in buf,flush=True)
-                  raise RuntimeError("No classified response")
+                      raise RuntimeError("No classified response")
                   b="https://api.artic.edu/api/v1/"
                   run("detail_GET",b+"artworks/28560?fields=id,title,image_id")
                   run("public_GET",b+"artworks/search?query%5Bterm%5D%5Bis_public_domain%5D=true&limit=1&fields=id,title,image_id")
