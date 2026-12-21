@@ -8,7 +8,7 @@ permissions:
 jobs:
   install:
     runs-on: ubuntu-latest
-    timeout-minutes: 44
+    timeout-minutes: 55
     steps:
       - name: Install the verified digest without waking the screen
         env:
@@ -36,10 +36,6 @@ jobs:
               def version(status):
                   m=re.fullmatch(r"\s*versionName=(\d+\.\d+\.\d+)\s*",status.get("slideshow",""))
                   return m.group(1) if m else "unknown"
-              before=call("status"); initial=version(before)
-              print("Y700_BEFORE",initial,flush=True)
-              assert before.get("hardware_serial") and initial in {"2.7.31",VERSION},"Unexpected installed package; no write"
-              assert before.get("model"),"No device model"
               expected_name="Y700-GoogleVoice-"+VERSION+".apk"
               headers={"Authorization":"Bearer "+os.environ["RELEASE_READ"],"Accept":"application/vnd.github+json"}
               digest=None
@@ -58,10 +54,21 @@ jobs:
                       time.sleep(30)
               assert digest,"No verified signed APK before timeout"
               print("SIGNED_RELEASE_TARGET_VERIFIED",VERSION,flush=True)
-              recent=call("status")
-              assert recent.get("hardware_serial")==before["hardware_serial"],"Unexpected hardware identity"
-              assert version(recent) in ("2.7.31",VERSION),"Different build installed while waiting"
-              if version(recent)!=VERSION:
+              before=None
+              for attempt in range(31):
+                  try:
+                      before=call("status",timeout=20)
+                  except (TimeoutError,urllib.error.URLError) as e:
+                      if isinstance(e,urllib.error.HTTPError) and e.code in (401,403,404):raise
+                      if attempt==0: print("WAITING_FOR_PAIRED_Y700",flush=True)
+                      if attempt<30:time.sleep(30)
+                      continue
+                  break
+              assert before and before.get("hardware_serial"),"Y700 did not reconnect; no install performed"
+              initial=version(before)
+              print("Y700_BEFORE",initial,flush=True)
+              assert initial in {"2.7.31",VERSION} and before.get("model"),"Unexpected installed package or device; no write"
+              if initial!=VERSION:
                   try:
                       installed=call("install_apk",{"version":VERSION,"confirm":True},timeout=160)
                       assert installed.get("installed") is True and installed.get("version_requested")==VERSION
