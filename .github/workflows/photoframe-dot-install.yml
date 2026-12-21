@@ -141,7 +141,7 @@ jobs:
                           one="SOURCE"+str(index)+"Q"+str(part)+"X"
                           two="END"+str(index)+"Q"+str(part)+"X"
                           filepath="/local_apps/photoframe_app/"+name
-                          send("test -f "+filepath+" && test ! -L "+filepath+" && printf '\\nPF%s\\n' "+one+" && dd if="+filepath+" bs=1024 skip="+str(part)+" count=1 2>/dev/null | od -An -v -tx1 | sed 's/^/Q"+tag+"Q/' && printf '\\nPF%s\\n' "+two)
+                          send("test -f "+filepath+" && test ! -L "+filepath+" && printf '\\nPF%s\\n' "+one+" && dd if="+filepath+" bs=1024 skip="+str(part)+" count=1 2>/dev/null | od -A n -v -t x1 | sed 's/^/Q"+tag+"Q/;s/$/;/' && printf '\\nPF%s\\n' "+two)
                           end=("PF"+tag+two).encode()
                           begin=("PF"+tag+one).encode()
                           buf=b""
@@ -155,12 +155,14 @@ jobs:
                               if b>=0 and e>=0:
                                   data=buf[b+len(begin):e]
                                   data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
-                                  rows=re.findall(rb"(?m)^Q"+tag.encode()+rb"Q((?: [a-f0-9]{2}){1,16})[ \t\r]*$",data)
+                                  rows=re.findall(rb"Q"+tag.encode()+rb"Q([ \t0-9a-fA-F]+);",data)
                                   try: value=bytes.fromhex(b" ".join(rows).decode())
                                   except ValueError: raise RuntimeError("Unexpected source frame")
                                   assert len(value)<=1024,"Oversized source chunk"
                                   parts.append(value)
-                                  if len(value)<1024:return b"".join(parts)
+                                  if len(value)<1024:
+                                      print("SOURCE_BLOCKS_READ",name,part+1,sum(map(len,parts)),flush=True)
+                                      return b"".join(parts)
                                   break
                           else: raise RuntimeError("Scoped source chunk timed out")
                       raise RuntimeError("Scoped source exceeds its size limit")
