@@ -1,0 +1,249 @@
+name: Install verified PhotoFrame Dot controls without changing existing schedules
+on:
+  push:
+    branches: [photoframe-dot-link-bridge]
+    paths: ['.github/workflows/photoframe-dot-install.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 27ea4dd638215d649e3ba356e6d189b50ef989a7
+          path: base-photoframe
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 7cb7a00d63fd399024aa4e5aacf9894305b82f7e
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install websocket-client==1.8.0 Pillow==13.0.0 cryptography==51.0.1
+      - name: Merge the tested update with the live source and install
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import base64, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request, urllib.error, websocket
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from PIL import Image
+          TARGET="0.1.31"
+          ALLOWED=("0.1.29",)
+          SLUG="local_photoframe"
+          FILES=("config.yaml","Dockerfile","src/main.py","src/control.py","src/web/app.js","src/web/index.html","src/web/style.css","src/kids_review.py")
+          ADDED=("src/dot_queue.py","src/dot_relay.py")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  before=supervisor("/addons/"+SLUG+"/info")
+                  version=before.get("version")
+                  print("BEFORE_VERSION",version if version in ALLOWED+(TARGET,) else "unexpected","STATE",before.get("state"),flush=True)
+                  assert version in ALLOWED and before.get("state")=="started","Unexpected production version/state; no changes"
+                  oldpath,oldcookie=connect_ingress(SLUG,before)
+                  old=json.loads(admin(oldpath,oldcookie,"api/state"))
+                  print("PRODUCTION_SETTINGS_READ",flush=True)
+                  oldenabled=old.get("seeed",{}).get("enabled") is True
+                  assert old["settings"].get("kids_summary_provider")=="gpt"
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  tag="X"+os.environ["GITHUB_RUN_ID"]+"X"
+                  def send(line):
+                      line=line.replace(r"\nPF%s\n",r"\nPF"+tag+r"%s\n")
+                      assert len(line)<=900 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0"+line.encode("ascii")+b"\r")
+                  def wait(mark,timeout=35):
+                      needle=("PF"+tag+mark[2:]).encode()
+                      error=("PF"+tag+"ERROR_PATCH").encode()
+                      detail=re.compile(rb"PF"+tag.encode()+rb"ANCHOR_([0-9])_([0-9]{1,3})")
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if not raw: break
+                          if raw[:1]==b"0":
+                              buf=(buf+raw[1:])[-8192:]
+                              miss=detail.search(buf)
+                              if miss:
+                                  raise RuntimeError("Source mismatch file="+miss[1].decode()+" marker="+miss[2].decode())
+                              if error in buf:
+                                  raise RuntimeError("One exact live source anchor did not match; no source update made")
+                              if needle in buf: return
+                      raise RuntimeError("Terminal did not return expected result")
+                  def collect_file(name,index):
+                      one="SOURCE"+str(index)
+                      two="END"+str(index)
+                      send("test -f /local_apps/photoframe_app/"+name+" && test ! -L /local_apps/photoframe_app/"+name+" && printf '\\nPF%s\\n' "+one+" && base64 /local_apps/photoframe_app/"+name+" | tr -d '\\n' && printf '\\nPF%s\\n' "+two)
+                      begin=("PF"+tag+one).encode()
+                      end=("PF"+tag+two).encode()
+                      buf=b""
+                      cutoff=time.monotonic()+35
+                      while time.monotonic()<cutoff and len(buf)<650000:
+                          term.settimeout(max(.5,cutoff-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str):raw=raw.encode()
+                          if raw[:1]==b"0":buf+=raw[1:]
+                          b=buf.find(begin);e=buf.find(end,b+len(begin)) if b>=0 else -1
+                          if b>=0 and e>=0:
+                              data=buf[b+len(begin):e].strip()
+                              return base64.b64decode(data,validate=True)
+                      raise RuntimeError("Scoped live file read timed out")
+                  base=Path("base-photoframe/photoframe_app")
+                  target=Path("verified-photoframe/photoframe_app")
+                  live={f:collect_file(f,i) for i,f in enumerate(FILES)}
+                  merged={}
+                  with tempfile.TemporaryDirectory() as td:
+                      p=Path(td)/"live"
+                      for i,f in enumerate(FILES):
+                          actual=live[f]
+                          baseline=(base/f).read_bytes()
+                          desired=(target/f).read_bytes()
+                          if actual==baseline: merged[f]=desired
+                          elif desired==baseline: merged[f]=actual
+                          else:
+                              p.write_bytes(actual)
+                              out=subprocess.run(["git","merge-file","-p",str(p),str(base/f),str(target/f)],capture_output=True)
+                              if out.returncode:
+                                  print("LIVE_SOURCE_CONFLICT",f,flush=True)
+                                  raise RuntimeError("Live source overlaps requested change; kept original")
+                              print("LIVE_SOURCE_MERGED",f,flush=True)
+                              merged[f]=out.stdout
+                  for f in ADDED: merged[f]=(target/f).read_bytes()
+                  assert b'0.1.31' in merged["config.yaml"]
+                  for f,a in merged.items(): (target/f).write_bytes(a)
+                  assert b"from dot_relay import" in merged["src/main.py"]
+                  for f in ("src/main.py","src/control.py",*ADDED):
+                      compile(merged[f],f,"exec")
+                  subprocess.run(["node","--check",str(target/"src/web/app.js")],check=True,capture_output=True)
+                  child_env={**os.environ,"PYTHONPATH":str((target/"src").resolve())}
+                  child_env.pop("HA_TOKEN",None);child_env.pop("HA_URL",None)
+                  check=subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-q"],cwd=target.parent,env=child_env,capture_output=True,timeout=240)
+                  if check.returncode:
+                      print("MERGED_TEST_FAILURE",flush=True)
+                      raise RuntimeError("Merged candidate did not pass tests")
+                  print("MERGED_TESTS_PASSED",flush=True)
+                  def sums(mapping):return b"".join((hashlib.sha256(raw).hexdigest()+"  "+name+"\n").encode() for name,raw in mapping.items())
+                  blob=io.BytesIO()
+                  changes={f:raw for f,raw in merged.items() if raw!=live.get(f)}
+                  with tarfile.open(fileobj=blob,mode="w:gz") as tar:
+                      for n,a in {**{"payload/"+k:v for k,v in changes.items()},"base.sha256":sums(live),"updated.sha256":sums(merged)}.items():
+                          m=tarfile.TarInfo(n);m.size=len(a);m.mode=0o644;tar.addfile(m,io.BytesIO(a))
+                  pkg=blob.getvalue()
+                  send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-dot31.XXXXXXXX) && printf '\\nPF%s\\n' READY")
+                  wait("PFREADY")
+                  encoded=base64.b64encode(pkg).decode()
+                  for offset in range(0,len(encoded),640):
+                      marker="PFCHUNK"+str(offset)
+                      send("test -n \"$stage\" && printf '%s' '"+encoded[offset:offset+640]+"' >> \"$stage/package.b64\" && printf '\\nPF%s\\n' "+marker[2:])
+                      wait(marker)
+                  send("test -n \"$stage\" && base64 -d \"$stage/package.b64\" > \"$stage/p.tgz\" && printf '%s  %s\\n' '"+hashlib.sha256(pkg).hexdigest()+"' \"$stage/p.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/p.tgz\" -C \"$stage\" && mkdir \"$stage/new\" && cp -a \"$dst/.\" \"$stage/new/\" && cp -a \"$stage/payload/.\" \"$stage/new/\" && (cd \"$stage/new\" && sha256sum -c \"$stage/updated.sha256\" >/dev/null) && printf '\\nPF%s\\n' STAGED")
+                  wait("PFSTAGED",90)
+                  old_files=" ".join(f for f in changes if f in live)
+                  backup="/config/.photoframe-before-dot31-"+os.environ["GITHUB_RUN_ID"]+".tgz"
+                  send("test -n \"$stage\" && (cd \"$dst\" && sha256sum -c \"$stage/base.sha256\" >/dev/null && test ! -e src/dot_queue.py && test ! -e src/dot_relay.py) && (umask 077; set -C; tar -czf - -C \"$dst\" "+old_files+" > '"+backup+"') && chmod 755 \"$stage/new\" && mv \"$dst\" \"$stage/old\" && (mv \"$stage/new\" \"$dst\" || { mv \"$stage/old\" \"$dst\"; false; }) && printf '\\nPF%s\\n' SWAPPED")
+                  wait("PFSWAPPED",90)
+                  try:
+                      supervisor("/store/reload","post",100)
+                      assert supervisor("/store/addons/"+SLUG).get("version_latest")==TARGET,"New version not detected"
+                      supervisor("/store/addons/"+SLUG+"/update","post",600)
+                  except Exception:
+                      probe=supervisor("/addons/"+SLUG+"/info")
+                      if probe.get("version")==version and probe.get("state")=="started":
+                          send("test -d \"$stage/old\" && (cd \"$dst\" && sha256sum -c \"$stage/updated.sha256\" >/dev/null) && mv \"$dst\" \"$stage/failing\" && (mv \"$stage/old\" \"$dst\" || { mv \"$stage/failing\" \"$dst\"; false; }) && printf '\\nPF%s\\n' RESTORED")
+                          wait("PFRESTORED",90)
+                          supervisor("/store/reload","post",100)
+                          print("SOURCE_RESTORED_OLD_ADDON_RUNNING",flush=True)
+                      raise
+                  after=supervisor("/addons/"+SLUG+"/info")
+                  assert after.get("version")==TARGET and after.get("network")==before.get("network"),"Version or network verification failed"
+                  if after.get("state")!="started":supervisor("/addons/"+SLUG+"/start","post",90)
+                  after=supervisor("/addons/"+SLUG+"/info")
+                  apppath,appcookie=connect_ingress(SLUG,after)
+                  state=json.loads(admin(apppath,appcookie,"api/state"))
+                  for key in ("schedule","child_map","archive","sync_enabled","sync_time","sync_button","sync_sensor","words_provider","art_provider","kids_summary_provider"):
+                      assert state["settings"].get(key)==old["settings"].get(key),"Existing settings changed"
+                  assert state["seeed"].get("device_id")==old["seeed"].get("device_id") and (state["seeed"].get("enabled") is True)==oldenabled
+                  html=admin(apppath,appcookie,"").decode()
+                  js=admin(apppath,appcookie,"app.js").decode()
+                  assert all(x in html for x in ("digestNow","digest_time","dotArtNow","dot_art_time")) and 'post("dot-jobs"' in js
+                  link=json.loads(admin(apppath,appcookie,"api/dot-jobs"))
+                  assert link["linked"] is False,"Unexpected relay activation"
+                  with Image.open(io.BytesIO(admin(apppath,appcookie,"api/preview.png"))) as png:
+                      assert png.format=="PNG" and png.size==(800,480)
+                      png.verify()
+                  print("PHOTOFRAME_INSTALLED_VERIFIED",TARGET,"SETTINGS_UNCHANGED","LINK_PENDING",flush=True)
+                  send("test -n \"$stage\" && case \"$stage\" in /local_apps/.pf-dot31.*) rm -rf -- \"$stage\" && printf '\\nPF%s\\n' CLEAN;; esac")
+                  wait("PFCLEAN")
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as e:
+              print("INSTALL_FAILED",type(e).__name__,str(e) if isinstance(e,(AssertionError,RuntimeError)) else "",flush=True)
+              sys.exit(1)
+          PY
