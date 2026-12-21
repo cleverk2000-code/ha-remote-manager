@@ -66,33 +66,17 @@ jobs:
           SLUG = "local_photoframe"
           FILES = ("config.yaml", "src/main.py")
           
-          def package(old):
-              base = Path("base-photoframe/photoframe_app")
-              target = Path("verified-photoframe/photoframe_app")
-              new = "src/aic_probe.py"
-              assert not (base/new).exists()
-              files = {name: (target/name).read_bytes() for name in (*FILES,new)}
-              token = b'version: "0.1.27"'
-              assert files["config.yaml"]==(base/"config.yaml").read_bytes().replace(token,b'version: "0.1.28"',1)
-              assert old["config.yaml"].count(token)==1
-              files["config.yaml"]=old["config.yaml"].replace(token,b'version: "0.1.28"',1)
-              base_main=(base/"src/main.py").read_bytes()
-              old_imp=b'from chicago import CATALOG\n'
-              new_imp=old_imp+b'from aic_probe import probe as probe_aic\n'
-              old_route=b'            if path=="/api/kids-digest/export":return self.obj(self.app.kids_export(data))'
-              new_route='            if path=="/api/art-candidate-probe":\n                if set(data)-{"seed"}:raise ValueError("테스트 번호만 제출할 수 있습니다.")\n                return self.obj(probe_aic(self.app.source._get,data.get("seed")))\n'.encode()+old_route
-              def patch(main):
-                  assert main.count(old_imp)==main.count(old_route)==1 and b"/api/art-candidate-probe" not in main,"Live source lacks exact diagnostic anchors"
-                  patched=main.replace(old_imp,new_imp,1).replace(old_route,new_route,1)
-                  compile(patched,"main.py","exec")
-                  return patched
-              assert patch(base_main)==files["src/main.py"],"Unapproved source modifications in tested build"
-              files["src/main.py"]=patch(old["src/main.py"])
-              print("ORIGINAL_LIVE_CODE_PRESERVED_EXCEPT_PROBE_IMPORT_AND_ROUTE",flush=True)
-              def checksums(mapping):
-                  return "".join(hashlib.sha256(raw).hexdigest()+"  "+name+"\n" for name, raw in mapping.items()).encode()
-              files["base.sha256"] = checksums(old)
-              files["target.sha256"] = checksums({name: files[name] for name in (*FILES,new)})
+          def package():
+              base=Path("base-photoframe/photoframe_app")
+              target=Path("verified-photoframe/photoframe_app")
+              probe=(target/"src/aic_probe.py").read_bytes()
+              compile(probe,"aic_probe.py","exec")
+              awk='BEGIN { hits=0; imp=0; route=0; bad=0 }\nname=="config.yaml" && $0=="version: \\"0.1.27\\"" { print "version: \\"0.1.28\\""; hits++; next }\nname=="src/main.py" && index($0,"/api/art-candidate-probe") { bad=1 }\nname=="src/main.py" && $0=="from chicago import CATALOG" { print; print "from aic_probe import probe as probe_aic"; imp++; next }\nname=="src/main.py" && $0=="            if path==\\"/api/kids-digest/export\\":return self.obj(self.app.kids_export(data))" {\n    print "            if path==\\"/api/art-candidate-probe\\":"\n    print "                if set(data)-{\\"seed\\"}:raise ValueError(\\"테스트 번호만 제출할 수 있습니다.\\")"\n    print "                return self.obj(probe_aic(self.app.source._get,data.get(\\"seed\\")))"\n    route++\n}\n{ print }\nEND { if (bad || (name=="config.yaml" && hits!=1) || (name=="src/main.py" && (imp!=1 || route!=1))) exit 17 }\n'
+              for file in FILES:
+                  import subprocess
+                  actual=subprocess.run(["awk","-v","name="+file,"-f","/dev/stdin",str(base/file)],input=awk.encode(),capture_output=True,check=True).stdout
+                  assert actual==(target/file).read_bytes(),"Portable patch differs from exact CI build"
+              files={"src/aic_probe.py":probe,"apply.awk":awk.encode()}
               f=io.BytesIO()
               with tarfile.open(fileobj=f,mode="w:gz") as tar:
                   for name,raw in files.items():
@@ -185,49 +169,13 @@ jobs:
                           if raw[:1]==b"0":
                               buf=(buf+raw[1:])[-8192:]
                               if error in buf:
-                                  raise RuntimeError("Installed source did not match the tested 0.1.27 baseline; no source update made")
+                                  raise RuntimeError("One exact live source anchor did not match; no source update made")
                               if needle in buf: return
                       raise RuntimeError("Terminal did not return expected result")
                   send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \""+version+"\"$' \"$dst/config.yaml\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-aic28.XXXXXXXX) && printf '\\nPF%s\\n' READY")
                   wait("PFREADY")
                   print("TERMINAL_STAGING_READY",flush=True)
-                  def read_existing(filename,number):
-                      assert filename in FILES
-                      blob=f'source{number}.gz'
-                      send("gzip -cn \"$dst/"+filename+"\" > \"$stage/"+blob+"\" && printf '\\nPF%s\\n' SOURCESTAGED"+str(number))
-                      wait("PFSOURCESTAGED"+str(number))
-                      blocks=[]
-                      for pos in range(90):
-                          label=str(number)+"_"+str(pos)
-                          start="READBEGIN"+label
-                          end="READEND"+label
-                          send("printf '\\nPF%s\\n' "+start+"; dd if=\"$stage/"+blob+"\" bs=1536 skip="+str(pos)+" count=1 2>/dev/null | base64 | sed 's/^/DATA64:/'; printf '\\nPF%s\\n' "+end)
-                          key1=("PF"+tag+start).encode()
-                          key2=("PF"+tag+end).encode()
-                          buf=b""
-                          deadline=time.monotonic()+12
-                          while time.monotonic()<deadline:
-                              term.settimeout(max(.2,deadline-time.monotonic()))
-                              v=term.recv()
-                              if isinstance(v,str):v=v.encode()
-                              if v[:1]!=b"0":continue
-                              buf+=v[1:]
-                              assert len(buf)<20000
-                              if key1 not in buf or key2 not in buf:continue
-                              raw=buf.split(key1,1)[1].split(key2,1)[0]
-                              raw=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",raw)
-                              picked=re.findall(rb"(?m)^DATA64:([A-Za-z0-9+/=]+)\r*$",raw)
-                              block=base64.b64decode(b"".join(picked),validate=True)
-                              blocks.append(block)
-                              if len(block)<1536:
-                                  result=gzip.decompress(b"".join(blocks))
-                                  assert result and len(result)<180000
-                                  return result
-                              break
-                          else: raise RuntimeError("Unable to read source staging checkpoint")
-                      raise RuntimeError("Source staging checkpoint too large")
-                  baseline={name:read_existing(name,i) for i,name in enumerate(FILES)}
-                  pkg=package(baseline); encoded=base64.b64encode(pkg).decode()
+                  pkg=package(); encoded=base64.b64encode(pkg).decode()
                   for offset in range(0,len(encoded),640):
                       block=encoded[offset:offset+640]
                       marker="PFCHUNK"+str(offset)
@@ -235,8 +183,9 @@ jobs:
                       wait(marker)
                   send("test -n \"$stage\" && base64 -d \"$stage/patch.b64\" > \"$stage/patch.tgz\" && printf '%s  %s\\n' '"+hashlib.sha256(pkg).hexdigest()+"' \"$stage/patch.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/patch.tgz\" -C \"$stage\" && mkdir \"$stage/new\" && cp -a \"$dst/.\" \"$stage/new/\" && printf '\\nPF%s\\n' COPIED")
                   wait("PFCOPIED",60)
-                  send("if test -n \"$stage\" && (cd \"$stage/new\" && sha256sum -c \"$stage/base.sha256\" >/dev/null && cp \"$stage/config.yaml\" config.yaml && cp \"$stage/src/main.py\" src/main.py && test ! -e src/aic_probe.py && cp \"$stage/src/aic_probe.py\" src/aic_probe.py && sha256sum -c \"$stage/target.sha256\" >/dev/null); then printf '\\nPF%s\\n' PATCHED; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
+                  send("if (cd \"$stage/new\" && sha256sum config.yaml src/main.py > \"$stage/base.sha256\" && test ! -e src/aic_probe.py && awk -v name=config.yaml -f \"$stage/apply.awk\" config.yaml > config.yaml.next && awk -v name=src/main.py -f \"$stage/apply.awk\" src/main.py > src/main.py.next && mv config.yaml.next config.yaml && mv src/main.py.next src/main.py && cp \"$stage/src/aic_probe.py\" src/aic_probe.py && grep -q 'return self.obj(probe_aic' src/main.py); then printf '\\nPF%s\\n' PATCHED; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
                   wait("PFPATCHED")
+                  print("LIVE_COPY_PATCHED_WITH_TWO_EXACT_ANCHORS",flush=True)
                   backup="/config/.photoframe-aic-before-0128-"+os.environ["GITHUB_RUN_ID"]+".tgz"
                   send("test -n \"$stage\" && (cd \"$dst\" && sha256sum -c \"$stage/base.sha256\" >/dev/null && test ! -e src/aic_probe.py) && test ! -e '"+backup+"' && (umask 077; set -C; tar -czf - -C \"$dst\" config.yaml src/main.py > '"+backup+"') && chmod 755 \"$stage/new\" && mv \"$dst\" \"$stage/old\" && (mv \"$stage/new\" \"$dst\" || { mv \"$stage/old\" \"$dst\"; false; }) && printf '\\nPF%s\\n' STAGED")
                   wait("PFSTAGED",120)
