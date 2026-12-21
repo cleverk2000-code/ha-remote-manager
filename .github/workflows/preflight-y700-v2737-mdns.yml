@@ -1,0 +1,43 @@
+name: Verify existing Y700 device transport only
+on:
+  push:
+    branches: [install-y700-v2736-mdns]
+    paths: [".github/workflows/preflight-y700-v2737-mdns.yml"]
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Read paired tablet status
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          VERSION="2.7.36"
+          TARGET="2d75868965eda92fa794c07507b4bf2b337f3cff"
+          DIGEST="sha256:2552ded6092f2d6f5abfabf398b73b5d5d1d112ac1d58e7af278bd6d35cf489e"
+          REPO="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def go():
+           u=urlsplit(os.environ["HA_URL"].strip())
+           assert u.scheme=="https" and u.hostname and u.path in ("","/") and not (u.username or u.password or u.query or u.fragment)
+           tok=os.environ["HA_TOKEN"].strip();assert tok
+           base="https://"+u.netloc+"/api/services/y700adb/"
+           def call(service,payload=None,timeout=22):
+            req=urllib.request.Request(base+service+"?return_response",data=json.dumps(payload or {}).encode(),headers={"Authorization":"Bearer "+tok,"Content-Type":"application/json"},method="POST")
+            with opener.open(req,timeout=timeout) as f: return json.load(f)["service_response"]
+           try:
+            before=call("status")
+            m=re.fullmatch(r"\s*versionName=(\d+\.\d+\.\d+)\s*",before.get("slideshow",""))
+            print("Y700_PREFLIGHT",bool(before.get("hardware_serial") and before.get("model")),m.group(1) if m else "unknown", "mdns_tls" if "_adb-tls-connect" in before.get("serial","") else "other",flush=True)
+           except urllib.error.URLError as e:
+            print("Y700_PREFLIGHT_UNAVAILABLE",getattr(e,"code",None),flush=True)
+          go()
+          PY
