@@ -118,9 +118,9 @@ jobs:
                       raise RuntimeError("Terminal result timed out")
                   check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
                   assert "BASHOK" in check,"Existing Terminal lacks Bash"
-                  url="https://api.github.com/repos/cleverk2000-code/ha-remote-manager/git/blobs/e8f6a12540a0c583c8138852cb96dba92961d568"
+                  url="https://api.github.com/repos/cleverk2000-code/ha-remote-manager/git/blobs/c5cd389fe003fa6429b188dec7158428f8a3acca"
                   with op.open(urllib.request.Request(url,headers={"Accept":"application/vnd.github+json"}),timeout=20) as data:src=base64.b64decode(json.load(data)["content"])
-                  assert hashlib.sha1(("blob "+str(len(src))+"\0").encode()+src).hexdigest()=="e8f6a12540a0c583c8138852cb96dba92961d568"
+                  assert hashlib.sha1(("blob "+str(len(src))+"\0").encode()+src).hexdigest()=="c5cd389fe003fa6429b188dec7158428f8a3acca"
                   enc=base64.b64encode(src).decode()
                   ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
                   assert "FILEREADY" in ret,"Could not stage scoped settings script"
