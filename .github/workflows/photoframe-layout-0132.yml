@@ -186,27 +186,36 @@ jobs:
                           raise RuntimeError("Live renderer differs in a requested layout block; no source updated")
                       merged["src/render.py"]=p.read_bytes()
                   main=live["src/main.py"]
-                  def replace_once(data,old,new):
-                      assert data.count(old)==1,"Verified live source anchor mismatch"
-                      return data.replace(old,new,1)
-                  main=replace_once(main,b'                if not legacy_art:self.frames["panel"]=(self.path/"panel.png").read_bytes()\n',
-                      b'                if not legacy_art:self.frames["panel"]=(self.path/"panel.png").read_bytes()\n'
-                      b'                self._preserve_installed_panel=self.state.get("published_mode")=="info" and bool(self.frames.get("panel"))\n')
-                  # Keep startup pixels if curation uses the early draw branch; allow later explicit refreshes.
-                  main=replace_once(main,b'            if fingerprint!=getattr(self,"last_fingerprint",None) or "force" in inbox:',
-                      b'            if getattr(self,"_preserve_installed_panel",False) and current=="info" and not (not boot and "force" in inbox):\n'
+                  a=main.index(b"    def tick(")
+                  m=re.search(rb"^    def |^class ",main[a+len(b"    def tick("):],re.M)
+                  assert m is not None,"tick boundary missing"
+                  b=a+len(b"    def tick(")+m.start()
+                  tick=main[a:b]
+                  def edit(pat, replacement, label, optional=False):
+                      global_unused=None
+                      hits=list(re.finditer(pat,tick,re.M))
+                      print("BOOT_GUARD_ANCHOR",label,len(hits),flush=True)
+                      assert len(hits)==1 or (optional and not hits),"Unexpected tick anchor: "+label
+                      if not hits:return tick
+                      m=hits[0]
+                      return tick[:m.start()]+replacement(m)+tick[m.end():]
+                  tick=edit(rb'^            n\s*=\s*self\.local_now\(\)[^\n]*\n',
+                      lambda m:m[0]+b'            if boot:\n'
+                      b'                self._preserve_installed_panel=self.state.get("published_mode")=="info" and bool(self.frames.get("panel"))\n',"boot_start")
+                  tick=edit(rb'^            if (?:self\.release_curation\(n,\s*cfg\)):\n',
+                      lambda m:m[0]+b'                if boot and getattr(self,"_preserve_installed_panel",False):return\n'
+                      b'                self._preserve_installed_panel=False\n',"curation",optional=True)
+                  tick=edit(rb'^            if inbox\s*==\s*\{["\']kids-summary["\']\} and not boot:\n',
+                      lambda m:m[0]+b'                self._preserve_installed_panel=False\n',"kids_summary",optional=True)
+                  tick=edit(rb'^            if [^\n]*fingerprint[^\n]*last_fingerprint[^\n]*:\n',
+                      lambda m:b'            if getattr(self,"_preserve_installed_panel",False) and current=="info" and not (not boot and "force" in inbox):\n'
                       b'                self.last_fingerprint=fingerprint\n'
-                      b'            self._preserve_installed_panel=False\n'
-                      b'            if fingerprint!=getattr(self,"last_fingerprint",None) or "force" in inbox:')
-                  main=replace_once(main,b'            if self.release_curation(n,cfg):\n',
-                      b'            if self.release_curation(n,cfg):\n'
-                      b'                if boot and getattr(self,"_preserve_installed_panel",False):return\n'
-                      b'                self._preserve_installed_panel=False\n')
-                  main=replace_once(main,b'            if inbox=={"kids-summary"} and not boot:\n',
-                      b'            if inbox=={"kids-summary"} and not boot:\n'
-                      b'                self._preserve_installed_panel=False\n')
-                  merged["src/main.py"]=main
-                  merged["config.yaml"]=replace_once(live["config.yaml"],b'version: "0.1.31"',b'version: "0.1.32"')
+                      b'            self._preserve_installed_panel=False\n'+m[0],"fingerprint")
+                  assert b"current=" in tick.replace(b" ",b"") and b"fingerprint=" in tick.replace(b" ",b""),"Expected scheduler variables missing"
+                  merged["src/main.py"]=main[:a]+tick+main[b:]
+                  version_line=re.compile(rb'^(version:[ \t]*["\']?)0\.1\.31(["\']?[ \t]*)$',re.M)
+                  merged["config.yaml"],hits=version_line.subn(rb'\g<1>0.1.32\g<2>',live["config.yaml"])
+                  assert hits==1,"Baseline 0.1.31 config version missing"
                   for f in ("src/render.py","src/main.py"):compile(merged[f],f,"exec")
                   with tempfile.TemporaryDirectory() as td:
                       p=Path(td)
