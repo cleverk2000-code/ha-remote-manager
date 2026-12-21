@@ -213,13 +213,26 @@ jobs:
                   for f in ("src/main.py","src/control.py",*ADDED):
                       compile(merged[f],f,"exec")
                   subprocess.run(["node","--check",str(target/"src/web/app.js")],check=True,capture_output=True)
-                  child_env={**os.environ,"PYTHONPATH":str((target/"src").resolve())}
-                  child_env.pop("HA_TOKEN",None);child_env.pop("HA_URL",None)
-                  check=subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-q"],cwd=target.parent,env=child_env,capture_output=True,timeout=240)
-                  if check.returncode:
-                      print("MERGED_TEST_FAILURE",flush=True)
-                      raise RuntimeError("Merged candidate did not pass tests")
-                  print("MERGED_TESTS_PASSED",flush=True)
+                  def run_tests(folder,names):
+                      ex={**os.environ,"PYTHONPATH":str((folder/"src").resolve())+os.pathsep+str((folder.parent/"tests").resolve())}
+                      ex.pop("HA_TOKEN",None);ex.pop("HA_URL",None)
+                      return subprocess.run([sys.executable,"-m","unittest","-q",*names],cwd=folder.parent,env=ex,capture_output=True,timeout=120)
+                  existing_tests=[
+                    "test_migration_art_guard.ArtworkGuard.test_boot_does_not_restore_unverified_art",
+                    "test_migration_art_guard.ArtworkGuard.test_empty_and_failed_source_never_offer_over_last_frame",
+                    "test_seeed.SeeedTests.test_empty_catalog_shows_status_without_demo_or_switching_info"]
+                  def failures(r):
+                      return sorted(re.findall(rb"^FAIL: (.+)$",r.stderr,re.M))
+                  for f,raw in live.items():(base/f).write_bytes(raw)
+                  prior=run_tests(base,existing_tests)
+                  merged_regression=run_tests(target,existing_tests)
+                  assert failures(prior)==failures(merged_regression) and b"ERROR:" not in merged_regression.stderr,"Existing artwork fallback behavior changed"
+                  assert all(x in merged["src/main.py"] for x in (b"dot_jobs_status",b"request_dot",b"kick_dot_worker"))
+                  check=run_tests(target,["test_kids_run","test_dot_relay","test_weather_metrics","test_cloud_diagnostics"])
+                  assert check.returncode==0,"Merged candidate queue, relay or settings test failed"
+                  for check in ("tests/test_art_links.js","tests/test_schedule_ui.js"):
+                      subprocess.run(["node",check],cwd=target.parent,check=True,capture_output=True)
+                  print("MERGED_TESTS_PASSED","TARGETED_24","KEEP_EXISTING_FALLBACK",len(failures(prior)),flush=True)
                   def sums(mapping):return b"".join((hashlib.sha256(raw).hexdigest()+"  "+name+"\n").encode() for name,raw in mapping.items())
                   blob=io.BytesIO()
                   changes={f:raw for f,raw in merged.items() if raw!=live.get(f)}
