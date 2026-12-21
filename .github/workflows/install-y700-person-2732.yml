@@ -19,8 +19,8 @@ jobs:
           python - <<'PY'
           import json,os,re,sys,time,urllib.request,urllib.error
           from urllib.parse import urlsplit
-          VERSION="2.7.32"
-          TARGET="fc1b29845ce29f0b3f3574c1a43a148fbd513735"
+          VERSION="2.7.33"
+          TARGET="d3de8982b6c9d3f0f128df36da726e43f80c5cbe"
           REPO="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk"
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,*args,**kwargs):return None
@@ -67,7 +67,7 @@ jobs:
               assert before and before.get("hardware_serial"),"Y700 did not reconnect; no install performed"
               initial=version(before)
               print("Y700_BEFORE",initial,flush=True)
-              assert initial in {"2.7.31",VERSION} and before.get("model"),"Unexpected installed package or device; no write"
+              assert initial in {"2.7.31","2.7.32",VERSION} and before.get("model"),"Unexpected installed package or device; no write"
               if initial!=VERSION:
                   try:
                       installed=call("install_apk",{"version":VERSION,"confirm":True},timeout=160)
