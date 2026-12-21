@@ -1,4 +1,4 @@
-name: Inspect device card configuration
+name: Restore built-in humidifier tiles
 on:
   push:
     branches: [fix-device-humidifier-cards]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  inspect:
+  repair:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -33,25 +33,46 @@ jobs:
            v=json.loads(s.recv())
            if v.get("id")!=seq or not v.get("success"): raise RuntimeError("HA command failed: "+t)
            return v["result"]
+          import copy
+          DOMAIN="humidifier"
+          CFG="dwains_more/configuration/get"
           def main():
-           c=ws("dwains_more/configuration/get")
+           c=ws(CFG)
            assert c["installed_version"]=="3.12.8"
-           b=c.get("devices_card",{}).get("humidifier")
-           cs=c.get("device_cards",{}).get("humidifier",{})
-           es=c.get("entities",{})
-           er={e["entity_id"]:e for e in ws("config/entity_registry/list") if e["entity_id"].startswith("humidifier.")}
-           states={e["entity_id"]:e for e in ws("get_states") if e["entity_id"] in er}
-           def kind(x):
-            t=(x or {}).get("type")
-            return t if t in ("custom:ddmore-dwains-blueprint-card","custom:mini-humidifier","tile",None) else "other"
-           print("DOMAIN_OVERRIDE",kind(b),"HAS_BLUEPRINT_POINTER",bool((b or {}).get("blueprint")),"HAS_ENTITY",bool((b or {}).get("entity")))
-           print("DEVICE_PAGE_ADDITIONAL_CARDS",len(cs),[kind(x) for x in cs.values()])
-           print("REGISTRY",len(er),"STATEFUL",len(states))
-           print("DEVICE_SETTINGS",[dict(state=k in states, registry_disabled=bool(er[k].get("disabled_by")), registry_hidden=bool(er[k].get("hidden_by")), card=kind(c.get("entity_cards",{}).get(k)), **{x:bool(es.get(k,{}).get(x)) for x in ("custom_card","hidden","disabled","excluded","hidden_in_area")}) for k in er])
-           print("ROOM_MINI_CARD_COUNT",sum(x.get("type")=="custom:mini-humidifier" for m in c.get("area_cards",{}).values() for x in m.values()))
+           d=c["devices_card"].get(DOMAIN)
+           if not d: raise RuntimeError("expected override is missing")
+           assert d.get("type")=="custom:ddmore-dwains-blueprint-card" and d.get("blueprint")
+           assert not c.get("device_cards",{}).get(DOMAIN)
+           reg={e["entity_id"]:e for e in ws("config/entity_registry/list") if e["entity_id"].startswith(DOMAIN+".")}
+           st={e["entity_id"] for e in ws("get_states") if e["entity_id"] in reg}
+           active={k for k,e in reg.items() if not e.get("hidden_by") and k in st and not any(c.get("entities",{}).get(k,{}).get(x) for x in ("disabled","hidden"))}
+           assert len(active)==4
+           assert not any(c.get("entities",{}).get(k,{}).get("custom_card") for k in active)
+           expect=copy.deepcopy(c)
+           del expect["devices_card"][DOMAIN]
+           assert ws(CFG)==c
+           attempted=False
+           try:
+            attempted=True
+            ws("dwains_more/remove_device_card",domain=DOMAIN)
+            a=ws(CFG)
+            assert a==expect, "unexpected config delta"
+            newreg={e["entity_id"]:e for e in ws("config/entity_registry/list") if e["entity_id"] in reg}
+            assert reg==newreg, "registry delta"
+            print("VERIFIED_HUMIDIFIER_DEFAULT_TILES",len(active),"ROOM_CARDS_BADGES_AND_REGISTRY_UNCHANGED","NO_HA_RESTART")
+           except Exception:
+            if attempted:
+             now=ws(CFG)
+             if now==expect:
+              ws("dwains_more/edit_device_card",domain=DOMAIN,cardData=json.dumps(d,ensure_ascii=False))
+              assert ws(CFG)==c
+              print("ROLLED_BACK_OVERRIDE")
+             else:
+              print("CONCURRENT_OR_UNEXPECTED_CONFIG_NO_OVERWRITE")
+            raise
           try: main()
           except Exception as e:
-           print("DIAGNOSTIC_ERROR",type(e).__name__)
+           print("REPAIR_ERROR",type(e).__name__)
            sys.exit(1)
           finally: s.close()
           PY
