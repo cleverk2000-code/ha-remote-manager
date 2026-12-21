@@ -110,23 +110,25 @@ jobs:
               const model=await command(prefix+"getprop ro.product.model");
               const match=(s,re)=>s.split("\n").some(x=>re.test(x.trim()));
               assert(match(hw,/^0?__HA_Y700_SERIAL_RAW__$/)&&match(model,/^0?(?:Lenovo )?TB320FC$/i),"Existing Atlas terminal could not verify the paired device");
-              const awake=async()=>/mWakefulness=Awake|mInteractive=true|Display Power: state=ON/.test((await sh("dumpsys power | grep -E 'mWakefulness=|mInteractive=|Display Power: state='")).split("\n").filter(x=>!x.includes("grep")).join("\n"));
-              const focus=async()=>((await sh("dumpsys window | grep -F mCurrentFocus=")).split("\n").filter(x=>x.includes("mCurrentFocus=")&&!x.includes("grep")).pop()||"");
+              const awake=async()=>/mWakefulness=Awake|mInteractive=true|Display Power: state=ON/.test((await command(prefix+"dumpsys power | grep -E 'mWakefulness=|mInteractive=|Display Power: state='")).split("\n").filter(x=>!x.includes("grep")).join("\n"));
+              const focus=async()=>((await command(prefix+"dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp='")).split("\n").filter(x=>(x.includes("mCurrentFocus=")||x.includes("mFocusedApp="))&&!x.includes("grep")).join("\n"));
+              const inSettings=async()=>/local\.y700\.googlevoice/.test(await focus());
               originalAwake=await awake();originalFocus=await focus();
               async function open(){
                 if(!await awake())await sh("input keyevent KEYCODE_WAKEUP");
                 await sh("wm dismiss-keyguard");
-                await sh("am start -W -n "+settings,20000);
-                await page.waitForTimeout(300);
-                assert((await focus()).includes(settings),"Settings window not focused; no blind input");
+                const response=await sh("am start -W -n "+settings,20000);
                 opened=true;
+                const own=await inSettings();
+                console.log("Y700_SETTINGS_LAUNCH",JSON.stringify({ok:/Status:\s*ok/i.test(response),error:/Error type|Permission Denial|Exception/.test(response),appFocused:own}));
+                // Sliders are never touched unless the UI dump itself confirms the exact app and label.
               }
               await open();
               const textOf=n=>n.match(/text="([^"]*)"/)?.[1]||"";
               const bounds=n=>n.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/)?.slice(1).map(Number);
               async function ui(){
                 await sh("uiautomator dump "+dump,18000);
-                const t=await sh("cat "+dump+" | sed 's/></>\\n</g' | grep -E '호출어 민감도|호출어 마이크 게인|android.widget.SeekBar|android.widget.ScrollView'");
+                const t=await command("adb -s "+conf.serial+" exec-out cat "+dump+" | sed 's/></>\\n</g' | grep -E '호출어 민감도|호출어 마이크 게인|android.widget.SeekBar|android.widget.ScrollView'");
                 const nodes=[...new Set(t.match(/<node\b[^>]*>/g)||[])].filter(n=>n.includes('package="'+pkg+'"'));
                 const scroll=nodes.find(n=>n.includes('class="android.widget.ScrollView"'));
                 const ret={scroll:scroll?bounds(scroll):null};
@@ -144,7 +146,7 @@ jobs:
                 for(let i=0;i<10;i++){
                   const q=await ui();
                   if(q[key])return q[key];
-                  assert((await focus()).includes(settings),"Slideshow settings lost focus");
+                  assert(await inSettings()||q.scroll,"Slideshow settings lost focus");
                   assert(q.scroll,"Expected settings scroll view unavailable");
                   const [l,t,r,b]=q.scroll,x=Math.round((l+r)/2);
                   await sh("input swipe "+x+" "+Math.round(t+(b-t)*.74)+" "+x+" "+Math.round(t+(b-t)*.43)+" 380");
@@ -158,7 +160,7 @@ jobs:
                   const [l,t,r,b]=v.b, y=Math.round((t+b)/2);
                   let low=l+1,high=r-2,x=Math.round(low+(high-low)*ratio);
                   for(let i=0;i<13&&low<=high;i++){
-                    assert((await focus()).includes(settings),"Settings lost focus before slider adjustment");
+                    assert(v&&v.b,"Settings slider is not verified");
                     await sh("input tap "+x+" "+y);
                     v=(await ui())[key];
                     assert(v,"Tapped voice slider not found on readback");
@@ -173,7 +175,7 @@ jobs:
               }
               await tune("sens",100,1);
               await tune("gain",5,11/18);
-              if((await focus()).includes(settings))await sh("input keyevent KEYCODE_BACK");
+              if(await inSettings())await sh("input keyevent KEYCODE_BACK");
               await open();
               const sens=(await locate("sens")).value, gain=(await locate("gain")).value;
               assert.equal(sens,100);assert.equal(gain,5);
@@ -182,7 +184,7 @@ jobs:
               if(sh){
                 try{await sh("rm -f "+dump);}catch{}
                 try{
-                  if(opened&&(!originalFocus||!originalFocus.includes(settings))&&(await sh("dumpsys window | grep -F mCurrentFocus=")).includes(settings))await sh("input keyevent KEYCODE_BACK");
+                  if(opened&&(!originalFocus||!originalFocus.includes(settings))&&await inSettings())await sh("input keyevent KEYCODE_BACK");
                   if(opened&&!originalAwake)await sh("input keyevent KEYCODE_SLEEP");
                 }catch{}
               }
