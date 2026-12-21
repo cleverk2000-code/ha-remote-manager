@@ -1,0 +1,81 @@
+name: Read PhotoFrame art rotation status
+on:
+  push:
+    branches: [read-photoframe-art-20261221]
+    paths: ['.github/workflows/read-photoframe-art-20261221.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install websocket-client==1.8.0
+      - name: Read current art schedule and upcoming curation without mutation
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+          
+          import time, datetime
+          import io
+          def main():
+              u=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert u.scheme=="https" and u.hostname and token and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+              assert json.loads(w.recv()).get("type")=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(w.recv()).get("type")=="auth_ok"
+              serial=0
+              def ws(typ, **params):
+                  nonlocal serial
+                  serial+=1
+                  w.send(json.dumps({"type":typ,"id":serial,**params}))
+                  r=json.loads(w.recv())
+                  assert r["id"]==serial and r["success"], "HA request failed"
+                  return r["result"]
+              slug="local_photoframe"
+              result=ws("supervisor/api",endpoint="/addons/"+slug+"/info",method="get")
+              info=result.get("data",result)
+              assert info["state"]=="started" and info["version"]=="0.1.27"
+              path=info["ingress_entry"].rstrip("/")+"/"
+              assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path)
+              try:
+                  session=ws("hassio/ingress/session",slug=slug)["session"]
+              except (AssertionError,KeyError):
+                  result=ws("supervisor/api",endpoint="/ingress/session",method="post")
+                  session=result.get("data",result)["session"]
+              op=urllib.request.build_opener(NoRedirect())
+              def app(route):
+                  with op.open(urllib.request.Request("https://"+u.netloc+path+route,headers={"Cookie":"ingress_session="+session}),timeout=12) as res:
+                      return res.read(2*1024*1024)
+              p=json.loads(app("api/curation-policy"))
+              s=json.loads(app("api/state"))
+              print("STATE_KEYS",sorted(s))
+              print("POLICY_KEYS",sorted(p))
+              fields={"mode","current_mode","effective_mode","scheduled_mode","published_mode","published_at","next_mode","today","date","art_date","artwork_date","current_date","local_date","next_change","next_switch","next_mode_change","status","state","provider","prepared_at","applied_at","last_success","last_success_at","date_key","latest_sync_at","checked_at","created_at","slot_count","artwork_count","count","current_index","index","hour","start","end","enabled","due","target_date","approved","next_at","last_seen","last_seen_at","asset_date","updated_at","synced_at","applied","words","art","days","start_time","end_time","art_today","art_tomorrow","last_error","last_result","error"}
+              def safe(v, depth=0):
+                  if isinstance(v,dict) and depth<3:
+                      return {k:safe(x,depth+1) for k,x in v.items() if k in fields}
+                  if isinstance(v,list): return {"count":len(v)}
+                  if v is None or isinstance(v,(bool,int)):return v
+                  if isinstance(v,str):
+                      if re.fullmatch(r"(?:[0-9TtZz:.+ -]{5,45}|[a-z_]{1,26})",v):return v
+                      return "<set>" if v else ""
+                  return {}
+              print("LIVE_ART_POLICY",json.dumps({k:safe(p.get(k)) for k in ("date","art_date","providers","stage","slots","sync","request")}))
+              print("LIVE_FRAME",json.dumps({k:safe(v) for k,v in s.items() if k in fields or re.search(r"art|schedule|publish|override|seeed|sync|mode|rotation|render",k,re.I)}))
+              print("FRAME_NESTED_KEYS",json.dumps({k:sorted(v) for k,v in s.items() if isinstance(v,dict) and re.search(r"art|schedule|publish|override|seeed|sync|mode|rotation|render",k,re.I)}))
+              w.close()
+          try: main()
+          except Exception as e:
+              print("ART_READ_ERROR",type(e).__name__,getattr(e,"code",""))
+              sys.exit(1)
+          PY
