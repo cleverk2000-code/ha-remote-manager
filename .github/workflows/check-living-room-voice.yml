@@ -1,0 +1,103 @@
+name: Check living-room voice result read only
+on:
+  push:
+    branches: [photoframe-dot-link-bridge]
+    paths: ['.github/workflows/check-living-room-voice.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,websocket,time,base64
+          from urllib.parse import urlsplit
+          from contextlib import closing
+          uri=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and uri.scheme=="https" and uri.hostname and not(uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/")
+          origin="https://"+uri.netloc
+          wsorigin="wss://"+uri.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(suffix,cookie=None):
+              h={"Cookie":cookie} if cookie else {"Authorization":"Bearer "+token}
+              with op.open(urllib.request.Request(origin+suffix,headers=h),timeout=12) as res:return res.read(4000000)
+          with closing(websocket.create_connection(wsorigin+"/api/websocket",timeout=18,redirect_limit=0)) as s:
+              assert json.loads(s.recv()).get("type")=="auth_required"
+              s.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(s.recv()).get("type")=="auth_ok"
+              index=0
+              def ws(typ,**body):
+                  global index
+                  index+=1
+                  s.send(json.dumps({"id":index,"type":typ,**body}))
+                  v=json.loads(s.recv())
+                  assert v.get("id")==index and v.get("success"),"HA read failed: "+typ
+                  return v["result"]
+              regs=ws("config/entity_registry/list")
+              areas=ws("config/area_registry/list")
+              devices=ws("config/device_registry/list")
+              room={x["area_id"] for x in areas if re.search(r"거실|living\s*room",x.get("name",""),re.I)}
+              ids={x["id"] for x in devices if x.get("area_id") in room}
+              def state(e):
+                  try:return json.loads(get("/api/states/"+e))
+                  except urllib.error.HTTPError as x:
+                      if x.code==404:return {}
+                      raise
+              candidates={}
+              def label(e,a):
+                  standardized={
+                      "light.bestin_light_1":"BESTIN_LIGHT_1",
+                      "light.bestin_light_3":"BESTIN_LIGHT_3",
+                      "light.geosil_geosilmudeudeung":"LIVING_MOOD_LIGHT"}
+                  if e in standardized:return standardized[e]
+                  name=str(a.get("friendly_name") or "")
+                  if "무드" in name:return "LIVING_MOOD_LIGHT"
+                  if "간접" in name:return "LIVING_INDIRECT_LIGHT"
+                  if "장식" in name:return "LIVING_ACCENT_LIGHT"
+                  if "전등" in name or "조명" in name or "거실등" in name:
+                      n=re.search(r"(?:전등|조명|거실등)\s*([0-9]+)",name)
+                      return "LIVING_LIGHT"+("_"+n[1] if n else "")
+                  return "LIVING_LIGHT_OTHER"
+              for row in regs:
+                  e=row["entity_id"]
+                  if not e.startswith(("light.","switch.","group.")):continue
+                  norm=" ".join(str(row.get(k) or "") for k in ("entity_id","name","original_name","aliases")).lower()
+                  match_area=row.get("area_id") in room or (not row.get("area_id") and row.get("device_id") in ids)
+                  if e.startswith("light.") and (match_area or re.search(r"거실|geosil|living.room|^light.bestin_light_[13]\b",norm)) or e.startswith(("switch.","group.")) and ((match_area and re.search(r"전등|조명|mudeu|jomyeong|light|geosildeung|gwanjeob|간접|무드",norm)) or re.search(r"거실.{0,5}(전등|조명|무드등|간접등)|^group.geosil",norm)):
+                      s=state(e); a=s.get("attributes") or {}
+                      if not s and not row.get("disabled_by"):continue
+                      candidates[e]={"category":label(e,a),"registered_in_living_room":match_area,"hidden":bool(row.get("hidden_by")),"disabled":bool(row.get("disabled_by")),"current":s.get("state","missing"),"members":len(a.get("entity_id",[])) if isinstance(a.get("entity_id"),list) else 0}
+              assert candidates and len(candidates)<=30,"No scoped light candidates"
+              out={}
+              for e,v in candidates.items():
+                  key=v["category"]
+                  while key in out:key+="_OTHER"
+                  out[key]=v
+                  v["key"]=key
+              from urllib.parse import urlencode
+              safe_states={"on","off","unknown","unavailable","missing"}
+              p="/api/history/period/2026-12-21T13:46:00+00:00?"+urlencode({"filter_entity_id":",".join(candidates),"end_time":"2026-12-21T13:56:59+00:00","minimal_response":"true","no_attributes":"true"})
+              from urllib.parse import quote
+              p=p.replace("13:46:00+00:00","13:46:00%2B00:00")
+              history=json.loads(get(p))
+              for series in history:
+                  if not series:continue
+                  e=series[0].get("entity_id")
+                  if e not in candidates:continue
+                  v=candidates[e]
+                  v["events"]=[[str(s.get("last_changed") or s.get("last_updated"))[11:19],s.get("state") if s.get("state") in safe_states else "other"] for s in series][-18:]
+              explicit=set()
+              for v in out.values():
+                  v["current"]=v["current"] if v["current"] in safe_states else "other"
+                  v.pop("key")
+              print("VOICE_LIVING_ROOM_STATES",json.dumps(out,sort_keys=True))
+          PY
