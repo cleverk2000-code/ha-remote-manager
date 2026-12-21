@@ -18,6 +18,7 @@ jobs:
           python -u - <<'PY'
           import json,os,re,urllib.request,urllib.error,websocket,time,base64
           from urllib.parse import urlsplit
+          from contextlib import closing
           uri=urlsplit(os.environ["HA_URL"].strip())
           token=os.environ["HA_TOKEN"].strip()
           assert token and uri.scheme=="https" and uri.hostname and not(uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/")
@@ -29,7 +30,7 @@ jobs:
           def get(suffix,cookie=None):
               h={"Cookie":cookie} if cookie else {"Authorization":"Bearer "+token}
               with op.open(urllib.request.Request(origin+suffix,headers=h),timeout=12) as res:return res.read(4000000)
-          with websocket.create_connection(wsorigin+"/api/websocket",timeout=18,redirect_limit=0) as s:
+          with closing(websocket.create_connection(wsorigin+"/api/websocket",timeout=18,redirect_limit=0)) as s:
               assert json.loads(s.recv()).get("type")=="auth_required"
               s.send(json.dumps({"type":"auth","access_token":token}))
               assert json.loads(s.recv()).get("type")=="auth_ok"
@@ -103,7 +104,7 @@ jobs:
                     "LC_ALL=C grep -Ei 'alias:|description:' \"$p\" 2>/dev/null | grep -Ei \"$(printf %s '"+base64.b64encode("하늘이방|늘이방|안방|haneul|anbang|neulibang".encode()).decode()+"' | base64 -d)\" | grep -Ei -c \"$(printf %s '"+base64.b64encode("먼저|우선|first|meonjeo|useon|청소|cheongso|vacuum".encode()).decode()+"' | base64 -d)\" || true",
                     "printf '\\n"+idtag+"%s\\n' 'DONE'"])
                   assert len(cmd)<1000 and cmd.isascii()
-                  with websocket.create_connection(wsorigin+ingress+"ws",timeout=15,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"]) as term:
+                  with closing(websocket.create_connection(wsorigin+ingress+"ws",timeout=15,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])) as term:
                       term.send_binary(json.dumps({"AuthToken":ttyauth,"columns":180,"rows":24}).encode())
                       term.send_binary(b"0"+cmd.encode()+b"\r")
                       raw=b""
