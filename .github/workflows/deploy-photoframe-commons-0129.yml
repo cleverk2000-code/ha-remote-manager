@@ -78,25 +78,39 @@ jobs:
               for idx,file in enumerate(FILES):
                   old=(base/file).read_text().splitlines()
                   fresh=(target/file).read_text().splitlines()
-                  groups=list(difflib.SequenceMatcher(None,old,fresh,autojunk=False).get_grouped_opcodes(2))
+                  changes=[(tag,x,z,u,v) for tag,x,z,u,v in difflib.SequenceMatcher(None,old,fresh,autojunk=False).get_opcodes() if tag!="equal"]
                   program=["{ line[++total]=$0 }", "END {", "start=1"]
                   def aa(line):
                       return json.dumps(line,ensure_ascii=False)
-                  for g in groups:
-                      begin,end=g[0][1],g[-1][2]
-                      pasted=fresh[g[0][3]:g[-1][4]]
-                      conditions=" && ".join("line[i+"+str(j)+"]=="+aa(line) for j,line in enumerate(old[begin:end]))
-                      assert conditions
-                      program += [
-                          "found=0; pos=0",
-                          "for (i=start;i<="+str(1-len(old[begin:end]))+"+total;i++) {",
-                          "  if ("+conditions+") { found++; pos=i }",
-                          "}",
-                          "if (found!=1) exit 17",
-                          "for (i=start;i<pos;i++) print line[i]",
-                          *["print "+aa(v) for v in pasted],
-                          "start=pos+"+str(len(old[begin:end])),
-                      ]
+                  for serial,(tag,x,z,u,v) in enumerate(changes,20):
+                      pre=old[max(0,x-2):x]
+                      post=old[z:z+2]
+                      replace=old[x:z]
+                      anchors=[]
+                      def push(l,r):
+                          block=pre[len(pre)-l:]+replace+post[:r]
+                          if not block: return
+                          if sum(old[i:i+len(block)]==block for i in range(len(old)-len(block)+1))==1:
+                              anchors.append((l,block))
+                      # A single unchanged neighbor may differ locally; use
+                      # the smallest unique source anchor and cap the alternatives.
+                      for l,r in ((0,0),(1,0),(0,1),(1,1),(2,0),(0,2),(2,1),(1,2),(2,2)):
+                          if l<=len(pre) and r<=len(post):push(l,r)
+                      assert anchors,(file,serial)
+                      program+=["hit=0"]
+                      for l,block in anchors:
+                          expr=" && ".join("line[i+"+str(j)+"]=="+aa(line) for j,line in enumerate(block))
+                          program+=["if (!hit) {",
+                              "found=0; pos=0",
+                              "for (i=start-"+str(l)+";i<="+str(1-len(block))+"+total;i++) {",
+                              "  if (i>=1 && "+expr+") { found++; pos=i+"+str(l)+" }",
+                              "}",
+                              "if (found==1) hit=pos",
+                              "}"]
+                      program += ["if (!hit || hit<start) exit "+str(serial),
+                          "for (i=start;i<hit;i++) print line[i]",
+                          *["print "+aa(t) for t in fresh[u:v]],
+                          "start=hit+"+str(len(replace))]
                   program+=["for (i=start;i<=total;i++) print line[i]", "}"]
                   text=("\n".join(program)+"\n").encode()
                   actual=subprocess.run(["awk","-f","/dev/stdin",str(base/file)],input=text,capture_output=True,check=True).stdout
@@ -118,6 +132,7 @@ jobs:
               def redirect_request(self,*args,**kwargs): return None
           
           def main():
+              pkg=package()
               uri=urlsplit(os.environ["HA_URL"].strip())
               token=os.environ["HA_TOKEN"].strip()
               assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
@@ -188,6 +203,7 @@ jobs:
                   def wait(mark,timeout=35):
                       needle=("PF"+tag+mark[2:]).encode()
                       error=("PF"+tag+"ERROR_PATCH").encode()
+                      detail=re.compile(rb"PF"+tag.encode()+rb"ANCHOR_([0-9])_([0-9]{1,3})")
                       deadline=time.monotonic()+timeout; buf=b""
                       while time.monotonic()<deadline:
                           term.settimeout(max(.2,deadline-time.monotonic()))
@@ -196,6 +212,9 @@ jobs:
                           if not raw: break
                           if raw[:1]==b"0":
                               buf=(buf+raw[1:])[-8192:]
+                              miss=detail.search(buf)
+                              if miss:
+                                  raise RuntimeError("Source mismatch file="+miss[1].decode()+" marker="+miss[2].decode())
                               if error in buf:
                                   raise RuntimeError("One exact live source anchor did not match; no source update made")
                               if needle in buf: return
@@ -203,7 +222,7 @@ jobs:
                   send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \""+version+"\"$' \"$dst/config.yaml\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-commons29.XXXXXXXX) && printf '\\nPF%s\\n' READY")
                   wait("PFREADY")
                   print("TERMINAL_STAGING_READY",flush=True)
-                  pkg=package(); encoded=base64.b64encode(pkg).decode()
+                  encoded=base64.b64encode(pkg).decode()
                   for offset in range(0,len(encoded),640):
                       block=encoded[offset:offset+640]
                       marker="PFCHUNK"+str(offset)
@@ -211,7 +230,7 @@ jobs:
                       wait(marker)
                   send("test -n \"$stage\" && base64 -d \"$stage/patch.b64\" > \"$stage/patch.tgz\" && printf '%s  %s\\n' '"+hashlib.sha256(pkg).hexdigest()+"' \"$stage/patch.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/patch.tgz\" -C \"$stage\" && mkdir \"$stage/new\" && cp -a \"$dst/.\" \"$stage/new/\" && printf '\\nPF%s\\n' COPIED")
                   wait("PFCOPIED",60)
-                  send("if (cd \"$stage/new\" && sha256sum config.yaml src/main.py src/curation.py src/sources.py src/web/app.js > \"$stage/base.sha256\" && test ! -e src/commons_art.py && (i=0; for f in config.yaml src/main.py src/curation.py src/sources.py src/web/app.js; do awk -f \"$stage/apply$i.awk\" \"$f\" > \"$f.next\" && mv \"$f.next\" \"$f\" || exit 17; i=$((i+1)); done) && cp \"$stage/src/commons_art.py\" src/commons_art.py && grep -q 'candidate_artworks' src/main.py); then printf '\\nPF%s\\n' PATCHED; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
+                  send("if (cd \"$stage/new\" && sha256sum config.yaml src/main.py src/curation.py src/sources.py src/web/app.js > \"$stage/base.sha256\" && test ! -e src/commons_art.py && (i=0; for f in config.yaml src/main.py src/curation.py src/sources.py src/web/app.js; do awk -f \"$stage/apply$i.awk\" \"$f\" > \"$f.next\"; rc=$?; if test \"$rc\" != 0; then printf '\\nPF%s\\n' \"ANCHOR_${i}_$rc\"; exit 17; fi; mv \"$f.next\" \"$f\" || exit 17; i=$((i+1)); done) && cp \"$stage/src/commons_art.py\" src/commons_art.py && grep -q 'candidate_artworks' src/main.py); then printf '\\nPF%s\\n' PATCHED; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
                   wait("PFPATCHED")
                   print("LIVE_COPY_PATCHED_EXACT_CONTEXT",flush=True)
                   backup="/config/.photoframe-commons-before-0129-"+os.environ["GITHUB_RUN_ID"]+".tgz"
