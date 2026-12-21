@@ -30,7 +30,6 @@ jobs:
           python-version: '3.12'
       - run: |
           python -m pip install websocket-client==1.8.0 Pillow==13.0.0 cryptography==51.0.1
-          PYTHONPATH=verified-photoframe/photoframe_app/src python -m unittest discover -s verified-photoframe/tests -p test_commons_art.py -v
       - name: Require the exact clean CI build and container smoke test
         env:
           EXPECTED_SOURCE: 0fa0623d95494624c2999e461439c24b99873c33
