@@ -1,0 +1,274 @@
+name: Install and verify the PhotoFrame public artwork source
+on:
+  push:
+    branches: [deploy-photoframe-commons-0129]
+    paths: ['.github/workflows/deploy-photoframe-commons-0129.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 0c74616684c3881368f4080b7818acd1481813ca
+          path: base-photoframe
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: cf5d01077f1e2cfeaf4ca8653bda0ef815967326
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install websocket-client==1.8.0 Pillow==13.0.0
+          PYTHONPATH=verified-photoframe/photoframe_app/src python -m unittest discover -s verified-photoframe/tests -p test_commons_art.py -v
+      - name: Require the exact clean CI build and container smoke test
+        env:
+          EXPECTED_SOURCE: cf5d01077f1e2cfeaf4ca8653bda0ef815967326
+        run: |
+          python - <<'PY'
+          import os, json, time, urllib.request
+          for _ in range(85):
+              url="https://api.github.com/repos/cleverk2000-code/photoframe-app/actions/workflows/photoframe.yml/runs?event=push&head_sha="+os.environ["EXPECTED_SOURCE"]
+              with urllib.request.urlopen(url,timeout=12) as res:
+                  runs=json.load(res)["workflow_runs"]
+              if not runs:
+                  time.sleep(8)
+                  continue
+              run=runs[0]
+              assert run["head_sha"]==os.environ["EXPECTED_SOURCE"]
+              if run["status"]=="completed":
+                  assert run["conclusion"]=="success","Build failed; production left unchanged"
+                  break
+              time.sleep(8)
+          else:
+              raise RuntimeError("Source CI pending; production left unchanged")
+          PY
+      - name: Install verified source and test independent artwork images without publishing
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          """Install the verified notice layout using the existing PhotoFrame add-on only."""
+          import traceback, base64, gzip, zlib, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          from pathlib import Path
+          import websocket
+          from PIL import Image
+          
+          TARGET = "0.1.29"
+          ALLOWED = ("0.1.28",)
+          SLUG = "local_photoframe"
+          FILES = ("config.yaml", "src/main.py", "src/curation.py", "src/web/app.js")
+          
+          def package():
+              import difflib, shutil, subprocess, tempfile
+              base=Path("base-photoframe/photoframe_app")
+              target=Path("verified-photoframe/photoframe_app")
+              changed="".join("".join(difflib.unified_diff((base/file).read_text().splitlines(keepends=True),
+                          (target/file).read_text().splitlines(keepends=True), "a/"+file, "b/"+file, n=1)) for file in FILES).encode()
+              with tempfile.TemporaryDirectory() as work:
+                  copy=Path(work)/"copy"
+                  shutil.copytree(base,copy)
+                  subprocess.run(["patch","--fuzz=0","-p1"],input=changed,cwd=copy,capture_output=True,check=True)
+                  assert all((copy/file).read_bytes()==(target/file).read_bytes() for file in FILES)
+              module=(target/"src/commons_art.py").read_bytes()
+              compile(module,"commons_art.py","exec")
+              files={"src/commons_art.py":module,"changes.patch":changed}
+              f=io.BytesIO()
+              with tarfile.open(fileobj=f,mode="w:gz") as tar:
+                  for name,raw in files.items():
+                      entry=tarfile.TarInfo(name)
+                      entry.size=len(raw)
+                      entry.mode=0o644
+                      tar.addfile(entry,io.BytesIO(raw))
+              return f.getvalue()
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  before=supervisor("/addons/"+SLUG+"/info")
+                  version=before.get("version")
+                  print("BEFORE_VERSION",version if version in ALLOWED+(TARGET,) else "unexpected","STATE",before.get("state"),flush=True)
+                  assert version in ALLOWED and before.get("state")=="started","Unexpected production version/state; no changes"
+                  oldpath,oldcookie=connect_ingress(SLUG,before)
+                  old=json.loads(admin(oldpath,oldcookie,"api/state"))
+                  print("PRODUCTION_SETTINGS_READ",flush=True)
+                  oldenabled=old.get("seeed",{}).get("enabled") is True
+                  assert old["settings"].get("art_provider")=="gpt","Existing art provider is not GPT"
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  tag="X"+os.environ["GITHUB_RUN_ID"]+"X"
+                  def send(line):
+                      line=line.replace(r"\nPF%s\n",r"\nPF"+tag+r"%s\n")
+                      assert len(line)<=900 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0"+line.encode("ascii")+b"\r")
+                  def wait(mark,timeout=35):
+                      needle=("PF"+tag+mark[2:]).encode()
+                      error=("PF"+tag+"ERROR_PATCH").encode()
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if not raw: break
+                          if raw[:1]==b"0":
+                              buf=(buf+raw[1:])[-8192:]
+                              if error in buf:
+                                  raise RuntimeError("One exact live source anchor did not match; no source update made")
+                              if needle in buf: return
+                      raise RuntimeError("Terminal did not return expected result")
+                  send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \""+version+"\"$' \"$dst/config.yaml\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-commons29.XXXXXXXX) && printf '\\nPF%s\\n' READY")
+                  wait("PFREADY")
+                  print("TERMINAL_STAGING_READY",flush=True)
+                  pkg=package(); encoded=base64.b64encode(pkg).decode()
+                  for offset in range(0,len(encoded),640):
+                      block=encoded[offset:offset+640]
+                      marker="PFCHUNK"+str(offset)
+                      send("test -n \"$stage\" && printf '%s' '"+block+"' >> \"$stage/patch.b64\" && printf '\\nPF%s\\n' "+marker[2:])
+                      wait(marker)
+                  send("test -n \"$stage\" && base64 -d \"$stage/patch.b64\" > \"$stage/patch.tgz\" && printf '%s  %s\\n' '"+hashlib.sha256(pkg).hexdigest()+"' \"$stage/patch.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/patch.tgz\" -C \"$stage\" && mkdir \"$stage/new\" && cp -a \"$dst/.\" \"$stage/new/\" && printf '\\nPF%s\\n' COPIED")
+                  wait("PFCOPIED",60)
+                  send("if (cd \"$stage/new\" && sha256sum config.yaml src/main.py src/curation.py src/web/app.js > \"$stage/base.sha256\" && test ! -e src/commons_art.py && patch -F 0 -p1 < \"$stage/changes.patch\" >/dev/null && cp \"$stage/src/commons_art.py\" src/commons_art.py && grep -q 'candidate_artworks' src/main.py); then printf '\\nPF%s\\n' PATCHED; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
+                  wait("PFPATCHED")
+                  print("LIVE_COPY_PATCHED_EXACT_CONTEXT",flush=True)
+                  backup="/config/.photoframe-commons-before-0129-"+os.environ["GITHUB_RUN_ID"]+".tgz"
+                  send("test -n \"$stage\" && (cd \"$dst\" && sha256sum -c \"$stage/base.sha256\" >/dev/null && test ! -e src/commons_art.py) && test ! -e '"+backup+"' && (umask 077; set -C; tar -czf - -C \"$dst\" config.yaml src/main.py src/curation.py src/web/app.js > '"+backup+"') && chmod 755 \"$stage/new\" && mv \"$dst\" \"$stage/old\" && (mv \"$stage/new\" \"$dst\" || { mv \"$stage/old\" \"$dst\"; false; }) && printf '\\nPF%s\\n' STAGED")
+                  wait("PFSTAGED",120)
+                  print("CHANGED_FILES_BACKED_UP_AND_HASH_VERIFIED",flush=True)
+                  send("test -n \"$stage\" && case \"$stage\" in /local_apps/.pf-commons29.*) rm -rf -- \"$stage\" && printf '\\nPF%s\\n' CLEAN;; esac")
+                  wait("PFCLEAN",90)
+                  term.close(); term=None
+                  supervisor("/store/reload","post",100)
+                  store=supervisor("/store/addons/"+SLUG)
+                  assert store.get("version_latest")==TARGET or store.get("version")==TARGET,"New version not detected"
+                  supervisor("/store/addons/"+SLUG+"/update","post",600)
+                  after=supervisor("/addons/"+SLUG+"/info")
+                  assert after.get("version")==TARGET,"Update not installed"
+                  assert after.get("network")==before.get("network") and after.get("boot")==before.get("boot"),"Unexpected app settings change"
+                  if after.get("state")!="started":
+                      supervisor("/addons/"+SLUG+"/start","post",90)
+                      after=supervisor("/addons/"+SLUG+"/info")
+                  assert after.get("state")=="started"
+                  print("HA_APP_VERSION",TARGET,"RUNNING",flush=True)
+                  apppath,appcookie=connect_ingress(SLUG,after)
+                  state=None
+                  for _ in range(50):
+                      try:
+                          state=json.loads(admin(apppath,appcookie,"api/state"))
+                          if state.get("session"): break
+                      except (OSError,ValueError): pass
+                      time.sleep(3)
+                  assert state and state.get("session"),"Updated admin endpoint unavailable"
+                  assert (state.get("seeed",{}).get("enabled") is True)==oldenabled,"Existing delivery setting changed"
+                  assert state["settings"]["schedule"]==old["settings"]["schedule"],"Saved schedule unexpectedly changed"
+                  for key in ("child_map","archive","sync_enabled","sync_time","sync_button","sync_sensor","words_provider","art_provider","kids_summary_provider"):
+                      assert state["settings"].get(key)==old["settings"].get(key), "Existing application setting changed"
+                  assert state["seeed"].get("device_id")==old["seeed"].get("device_id"), "Existing display assignment changed"
+                  print("SCHEDULE_AND_DISPLAY_SETTINGS_UNCHANGED",flush=True)
+                  from datetime import datetime,timedelta
+                  from zoneinfo import ZoneInfo
+                  ids=[]
+                  for label,delta in (("tomorrow",1),("today",0)):
+                      key=(datetime.now(ZoneInfo("Asia/Seoul"))+timedelta(days=delta)).date().isoformat()
+                      data=json.dumps({"target":label}).encode()
+                      json.loads(admin(apppath,appcookie,"api/commons-art-prepare",data,csrf=state["session"]))
+                      started=time.monotonic()
+                      checks={}
+                      while time.monotonic()-started<205:
+                          checks=json.loads(admin(apppath,appcookie,"api/commons-art-status"))[key]
+                          if checks["images_cached"]>=18 or (time.monotonic()-started>168 and checks["images_cached"]):
+                              break
+                          time.sleep(8)
+                      print("HA_COMMONS",label,checks.get("pool"),checks.get("sampled"),checks.get("images_cached"),flush=True)
+                      assert checks.get("images_cached",0)>=8,"Too few downloads"
+                      assert len(checks["ids"])==len(set(checks["ids"]))==checks["images_cached"]
+                      ids.append(set(checks["ids"]))
+                  assert ids[0]!=ids[1],"Two independent day samples unexpectedly identical"
+                  print("HA_COMMONS_DAY_OVERLAP",len(ids[0] & ids[1]),flush=True)
+                  policy=json.loads(admin(apppath,appcookie,"api/curation-policy"))
+                  assert policy["candidate_source"]=="wikimedia_commons" and len(ids[0])>=policy["slots"]
+                  assert policy["providers"]["art"]=="gpt"
+                  png=admin(apppath,appcookie,"api/commons-art-preview.png")
+                  with Image.open(io.BytesIO(png)) as image:
+                      assert image.format=="PNG" and image.size==(800,480)
+                      image.verify()
+                  print("HA_GPT_INTAKE",len(ids[0]),policy["slots"],"PNG_800x480",flush=True)
+                  refreshed=json.loads(admin(apppath,appcookie,"api/state"))
+                  assert refreshed["settings"]["art_provider"]=="gpt"
+                  assert refreshed["settings"]["schedule"]==old["settings"]["schedule"]
+                  assert refreshed["seeed"].get("device_id")==old["seeed"].get("device_id")
+                  assert refreshed["curation"]==old["curation"],"Scheduled curation changed unexpectedly"
+                  print("GPT_PROVIDER_AND_EXISTING_CURATION_PRESERVED_NO_MANUAL_PUBLISH",flush=True)
+              finally:
+                  if term: term.close()
+                  sock.close()
+          
+          if __name__=="__main__":
+              try: main()
+              except Exception as exc:
+                  print("FAILED",type(exc).__name__,str(exc) if isinstance(exc,(AssertionError,RuntimeError)) else "",[(t.name,t.lineno) for t in traceback.extract_tb(exc.__traceback__) if t.filename=="<stdin>"],flush=True)
+                  sys.exit(1)
+          PY
