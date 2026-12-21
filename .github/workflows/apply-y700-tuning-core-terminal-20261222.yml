@@ -87,8 +87,8 @@ jobs:
                   req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
                   with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
                   assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.37\s*",d.get("slideshow",""))
-                  serial=d["serial"]
-                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",serial)
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
                   atlas=supervisor("/addons/e22a62a5_adb_server/info")
                   assert atlas.get("state")=="started"
                   host=atlas.get("ip_address")
@@ -130,7 +130,7 @@ jobs:
                           assert "CHUNKOK" in now
                       current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
                       assert "STAGEOK" in current,"Scoped script transfer mismatch"
-                      args=" ".join(shlex.quote(v) for v in (serial,host,expected))
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected))
                       output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",230)
                       for line in output.splitlines():
                           ln=line.strip()
