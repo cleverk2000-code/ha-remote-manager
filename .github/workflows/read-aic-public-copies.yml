@@ -1,0 +1,137 @@
+name: Verify separately distributed public artworks from HA
+on:
+  push:
+    branches: [read-aic-403-reason]
+    paths: ['.github/workflows/read-aic-public-copies.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Read published data dump and direct public Commons images
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,sys,traceback,shlex,shutil,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  tag="X"+os.environ["GITHUB_RUN_ID"]+"X"
+                  def send(line):
+                      line=line.replace(r"\nPF%s\n",r"\nPF"+tag+r"%s\n")
+                      assert len(line)<=1700 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0"+line.encode("ascii")+b"\r")
+                  def wait(mark,timeout=35):
+                      needle=("PF"+tag+mark[2:]).encode()
+                      error=("PF"+tag+"ERROR_PATCH").encode()
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if not raw: break
+                          if raw[:1]==b"0":
+                              buf=(buf+raw[1:])[-8192:]
+                              if error in buf:
+                                  raise RuntimeError("One exact live source anchor did not match; no source update made")
+                              if needle in buf: return
+                      raise RuntimeError("Terminal did not return expected result")
+                  assert shutil.which("python3")
+                  send("tmp=$(mktemp -d /tmp/pfaic.XXXXXXXX) && command -v curl >/dev/null && printf '\\nPF%s\\n' READY")
+                  wait("PFREADY")
+                  send("probe(){ tag=\"$1\"; shift; h=\"$tmp/h\"; b=\"$tmp/b\"; : > \"$h\"; : > \"$b\"; status=$(curl -sS -A 'PhotoFrame-HA/1.0' --max-time 9 -D \"$h\" -o \"$b\" -w '%{http_code}' \"$@\" 2>/dev/null); mime=other; grep -iq '^content-type:.*application/json' \"$h\" && mime=json; grep -iq '^content-type:.*text/html' \"$h\" && mime=html; grep -iq '^content-type:.*image/jpeg' \"$h\" && mime=jpeg; mitigation=no; grep -iq '^cf-mitigated: *challenge' \"$h\" && mitigation=yes; ray=no; grep -iq '^cf-ray:' \"$h\" && ray=yes; retry=no; grep -iq '^retry-after:' \"$h\" && retry=yes; title=no; grep -aiq -m1 'Just a moment\\|cf_chl\\|Attention Required' \"$b\" && title=yes; jqok=no; if test \"$mime\" = json && jq -e '.data != null' \"$b\" >/dev/null 2>&1; then jqok=yes; fi; printf '\\nAIC_RESULT %s %s %s %s %s %s %s %s\\n' \"$tag\" \"$status\" \"$mime\" \"$mitigation\" \"$ray\" \"$retry\" \"$title\" \"$jqok\"; }"+"; printf '\\nPF%s\\n' FUNCTION_READY")
+                  wait("PFFUNCTION_READY")
+                  def run(label,url,payload=None):
+                      line="probe "+label+" "+shlex.quote(url)
+                      if payload is not None:
+                          line+=" -H 'Content-Type: application/json' --data "+shlex.quote(json.dumps(payload,separators=(",",":")))
+                      send(line)
+                      match=re.compile(rb"AIC_RESULT "+label.encode()+rb" (\d{3}) (json|html|jpeg|other) (yes|no) (yes|no) (yes|no) (yes|no) (yes|no)(?=[\x00-\x20]|$)")
+                      buf=b""
+                      deadline=time.monotonic()+12
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          v=term.recv()
+                          if isinstance(v,str):v=v.encode()
+                          if v[:1]==b"0":buf=(buf+v[1:])[-8000:]
+                          clean=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).replace(b"\r",b"")
+                          m=match.search(clean)
+                          if m:
+                              print("AIC_HA_EVIDENCE",label,"http",m[1].decode(),"mime",m[2].decode(),"cf_challenge",m[3].decode(),"cf_edge",m[4].decode(),"retry_after",m[5].decode(),"challenge_page",m[6].decode(),"has_data",m[7].decode(),flush=True)
+                              time.sleep(1.2)
+                              return
+                      print("AIC_HA_TERMINAL_FORMAT",label,"bytes",len(buf),"result_word",b"AIC_RESULT" in buf,"has_http_digits",bool(re.search(rb"\b(?:000|200|301|302|403|429)\b",buf)),"missing_command",b"command not found" in buf,flush=True)
+                      raise RuntimeError("No classified response")
+                  run("museum_data_dump","https://raw.githubusercontent.com/art-institute-of-chicago/api-data/main/json/artworks/39691.json")
+                  run("commons_Nantasket","https://upload.wikimedia.org/wikipedia/commons/0/0f/Emil_Carlsen,_Nantasket_Beach,_1876,_1940.1087,_Art_Institute_of_Chicago.jpg")
+                  run("commons_MorningGlories","https://upload.wikimedia.org/wikipedia/commons/3/31/Suzuki_Kiitsu_-_Morning_Glories_-_1980.291_-_Art_Institute_of_Chicago.jpg")
+                  run("commons_Bedroom","https://upload.wikimedia.org/wikipedia/commons/5/50/Vincent_van_Gogh_-_The_Bedroom_-_1926.417_-_Art_Institute_of_Chicago.jpg")
+                  send('case "$tmp" in /tmp/pfaic.*) rm -rf -- "$tmp";; esac')
+              finally:
+                  if term: term.close()
+                  sock.close()
+          
+          try: main()
+          except Exception as e:
+              print("AIC_HA_CHECK_ERROR",type(e).__name__,getattr(e,"code",""),[(t.name,t.lineno) for t in traceback.extract_tb(e.__traceback__) if t.filename=="<stdin>"],flush=True)
+              sys.exit(1)
+          PY
