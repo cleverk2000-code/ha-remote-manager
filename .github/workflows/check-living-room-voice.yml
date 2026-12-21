@@ -42,6 +42,7 @@ jobs:
                   v=json.loads(s.recv())
                   assert v.get("id")==index and v.get("success"),"HA read failed: "+typ
                   return v["result"]
+              exposure=ws("homeassistant/expose_entity/list").get("exposed_entities",{})
               regs=ws("config/entity_registry/list")
               areas=ws("config/area_registry/list")
               devices=ws("config/device_registry/list")
@@ -77,6 +78,20 @@ jobs:
                       if not s and not row.get("disabled_by"):continue
                       candidates[e]={"category":label(e,a),"registered_in_living_room":match_area,"hidden":bool(row.get("hidden_by")),"disabled":bool(row.get("disabled_by")),"current":s.get("state","missing"),"members":len(a.get("entity_id",[])) if isinstance(a.get("entity_id"),list) else 0}
               assert candidates and len(candidates)<=30,"No scoped light candidates"
+              for r in regs:
+                  e=r["entity_id"]
+                  if e not in candidates:continue
+                  p=r.get("platform")
+                  v=candidates[e]
+                  v["domain"]=e.split(".",1)[0]
+                  v["integration"]=p if p in ("bestin","template","group","tapo","tuya","mqtt","smartthings","hue","zha","homekit_controller","matter") else "other"
+                  v["exposed"]=exposure.get(e,{}).get("conversation") is True
+                  if re.fullmatch(r"light[.]bestin_light_[0-9]{1,3}",e):v["stock_id"]=e
+                  if v["current"]!="off" and v["domain"]=="light":
+                      name=(state(e).get("attributes") or {}).get("friendly_name","")
+                      if re.fullmatch(r"(?:거실[ ]*)?(?:조명|전등|등|무드등|간접등|스탠드|천장등|펜던트|스위치)(?:[ ]*[0-9]{1,2})?",name):
+                          v["generic_display_name"]=name
+              print("VOICE_EXPOSURE_FIELD_PRESENT",len(exposure)>0)
               out={}
               for e,v in candidates.items():
                   key=v["category"]
