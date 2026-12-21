@@ -1,0 +1,148 @@
+name: PhotoFrame pf-check-0129-digest
+on:
+  push:
+    branches: [pf-check-0129-digest]
+    paths: ['.github/workflows/pf-check-0129-digest.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - run: python -m pip install websocket-client==1.8.0 pillow
+      - name: Check PhotoFrame through HA
+        env:
+          HA_URL: ${ secrets.HA_URL }
+          HA_TOKEN: ${ secrets.HA_TOKEN }
+        run: |
+          python - <<'PY'
+          """Install the verified notice layout using the existing PhotoFrame add-on only."""
+          import base64, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          from pathlib import Path
+          import websocket
+          from PIL import Image
+          
+          TARGET = "0.1.26"
+          ALLOWED = ("0.1.29",)
+          SLUG = "local_photoframe"
+          FILES = ("config.yaml", "src/render.py")
+          
+          def package():
+              base = Path("base-photoframe/photoframe_app")
+              target = Path("verified-photoframe/photoframe_app")
+              old = {name: (base/name).read_bytes() for name in FILES}
+              files = {name: (target/name).read_bytes() for name in FILES}
+              assert old["config.yaml"].replace(b'version: "0.1.25"', b'version: "0.1.26"', 1) == files["config.yaml"]
+              def checksums(mapping):
+                  return "".join(hashlib.sha256(raw).hexdigest()+"  "+name+"\n" for name, raw in mapping.items()).encode()
+              files["base.sha256"] = checksums(old)
+              files["target.sha256"] = checksums({name: files[name] for name in FILES})
+              f=io.BytesIO()
+              with tarfile.open(fileobj=f,mode="w:gz") as tar:
+                  for name,raw in files.items():
+                      entry=tarfile.TarInfo(name)
+                      entry.size=len(raw)
+                      entry.mode=0o644
+                      tar.addfile(entry,io.BytesIO(raw))
+              return f.getvalue()
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      with op.open(req,timeout=30) as response:
+                          assert response.status==200
+                          return response.read(1500000)
+                  before=supervisor("/addons/"+SLUG+"/info")
+                  version=before.get("version")
+                  print("BEFORE_VERSION",version if version in ALLOWED+(TARGET,) else "unexpected","STATE",before.get("state"),flush=True)
+                  assert version in ALLOWED and before.get("state")=="started","Unexpected production version/state; no changes"
+                  oldpath,oldcookie=connect_ingress(SLUG,before)
+                  old=json.loads(admin(oldpath,oldcookie,"api/state"))
+                  oldenabled=old.get("seeed",{}).get("enabled") is True
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  tag="X"+os.environ["GITHUB_RUN_ID"]+"X"
+                  def send(line):
+                      line=line.replace(r"\nPF%s\n",r"\nPF"+tag+r"%s\n")
+                      assert len(line)<=900 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0"+line.encode("ascii")+b"\r")
+                  def wait(mark,timeout=35):
+                      needle=("PF"+tag+mark[2:]).encode()
+                      error=("PF"+tag+"ERROR_PATCH").encode()
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if not raw: break
+                          if raw[:1]==b"0":
+                              buf=(buf+raw[1:])[-8192:]
+                              if error in buf:
+                                  raise RuntimeError("Installed source did not match the tested 0.1.25 baseline; no source update made")
+                              if needle in buf: return
+                      raise RuntimeError("Terminal did not return expected result")
+                  send("cd /local_apps/photoframe_app && printf '\\nPF%s\\n' READY")
+                  wait("PFREADY")
+                  for idx,line in enumerate(['test "$(sha256sum config.yaml | cut -d \' \' -f1)" = 25cb1663ce5d317f2c91678dbfe2ccd2c728300435916c051ac32dcacc11166a', 'test "$(sha256sum src/main.py | cut -d \' \' -f1)" = a7bdda56f803aa4d4aef5b38e45264379c72ef68e383425f4b2004e39288f9f7', 'test "$(sha256sum src/web/index.html | cut -d \' \' -f1)" = 8dde042c3570d3da381e0f9d87b22b2e11d5503e914623987fe45ee97c2181e2', 'test "$(sha256sum src/web/app.js | cut -d \' \' -f1)" = daac6eca387f74b419f29a8aa2faa39d27e8e3132a6b6c956ec853099cb39402', 'test "$(sha256sum src/web/style.css | cut -d \' \' -f1)" = 8c9151ede95e9a6a8650960f44ece2e130f01d5316d0e96d2c41aa33832eaed1', 'test "$(sha256sum src/kids_review.py | cut -d \' \' -f1)" = 731f92765ea533e7202bc37881bb0a6e3164e207311d408416362e819d11ad9d', 'test "$(sha256sum src/control.py | cut -d \' \' -f1)" = f0f740829f446d635feba1ef093b1ee9ebac1d55cbf996155576385b805a6a0b']):
+                      send("if "+line+"; then printf '\\nPF%s\\n' MATCH; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
+                      wait("PFMATCH")
+                      print("PFSAFE",idx,"MATCH",flush=True)
+              finally:
+                  if term: term.close()
+                  sock.close()
+          
+          if __name__=="__main__":
+              try: main()
+              except Exception as exc:
+                  print("FAILED",type(exc).__name__,str(exc) if isinstance(exc,(AssertionError,RuntimeError)) else "",flush=True)
+                  sys.exit(1)
+          PY
