@@ -1,0 +1,95 @@
+name: Measure installed PhotoFrame museum API reachability
+on:
+  push:
+    branches: [deploy-photoframe-aic-probe-0128]
+    paths: ['.github/workflows/run-installed-photoframe-aic-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Fetch-only test from the installed HA app
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,sys,traceback,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=None if payload is None else json.dumps(payload).encode(),headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  before=supervisor("/addons/"+SLUG+"/info")
+                  assert before.get("version")=="0.1.28" and before.get("state")=="started"
+                  path,cookie=connect_ingress(SLUG,before)
+                  state=json.loads(admin(path,cookie,"api/state"))
+                  assert state["settings"]["art_provider"]=="gpt"
+                  proof=json.loads(admin(path,cookie,"api/art-candidate-probe",{"seed":20261221},csrf=state["session"]))
+                  safe={k:proof.get(k) for k in ("requested","image_limit","records","candidates","catalog_matches","search_status","images_attempted","images_ok","image_statuses","stop")}
+                  assert isinstance(safe["records"],int) and isinstance(safe["images_ok"],int)
+                  print("LIVE_AIC_HA_PROBE",json.dumps(safe,ensure_ascii=True),flush=True)
+                  after=json.loads(admin(path,cookie,"api/state"))
+                  for k in ("art_provider","schedule","sync_enabled","sync_time"):
+                      assert after["settings"][k]==state["settings"][k]
+                  assert after["seeed"].get("device_id")==state["seeed"].get("device_id")
+                  assert after["curation"]==state["curation"]
+                  print("GPT_PROVIDER_AND_EXISTING_CURATION_PRESERVED_NO_MANUAL_PUBLISH",flush=True)
+              finally:
+                  if term: term.close()
+                  sock.close()
+          
+          if __name__=="__main__":
+              try: main()
+              except Exception as exc:
+                  print("FAILED",type(exc).__name__,str(exc) if isinstance(exc,(AssertionError,RuntimeError)) else "",[(t.name,t.lineno) for t in traceback.extract_tb(exc.__traceback__) if t.filename=="<stdin>"],flush=True)
+                  sys.exit(1)
+          PY
