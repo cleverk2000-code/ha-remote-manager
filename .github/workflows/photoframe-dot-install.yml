@@ -136,14 +136,13 @@ jobs:
                               if needle in buf: return
                       raise RuntimeError("Terminal did not return expected result")
                   def collect_file(name,index):
-                      parts=[]
-                      for part in range(220):
-                          one="SOURCE"+str(index)+"Q"+str(part)+"X"
-                          two="END"+str(index)+"Q"+str(part)+"X"
-                          filepath="/local_apps/photoframe_app/"+name
-                          send("test -f "+filepath+" && test ! -L "+filepath+" && printf '\\nPF%s\\n' "+one+" && dd if="+filepath+" bs=1024 skip="+str(part)+" count=1 2>/dev/null | od -A n -v -t x1 | sed 's/^/Q"+tag+"Q/;s/$/;/' && printf '\\nPF%s\\n' "+two)
-                          end=("PF"+tag+two).encode()
+                      filepath="/local_apps/photoframe_app/"+name
+                      def frame(command,uid):
+                          one="SOURCE"+uid+"X"
+                          two="END"+uid+"X"
                           begin=("PF"+tag+one).encode()
+                          end=("PF"+tag+two).encode()
+                          send("printf '\\nPF%s\\n' "+one+"; "+command+"; printf '\\nPF%s\\n' "+two)
                           buf=b""
                           cutoff=time.monotonic()+12
                           while time.monotonic()<cutoff and len(buf)<50000:
@@ -153,19 +152,28 @@ jobs:
                               if raw[:1]==b"0":buf+=raw[1:]
                               b=buf.find(begin);e=buf.find(end,b+len(begin)) if b>=0 else -1
                               if b>=0 and e>=0:
-                                  data=buf[b+len(begin):e]
-                                  data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
-                                  rows=re.findall(rb"Q"+tag.encode()+rb"Q([ \t0-9a-fA-F]+);",data)
-                                  try: value=bytes.fromhex(b" ".join(rows).decode())
-                                  except ValueError: raise RuntimeError("Unexpected source frame")
-                                  assert len(value)<=1024,"Oversized source chunk"
+                                  return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf[b+len(begin):e])
+                          raise RuntimeError("Scoped source chunk timed out")
+                      size=frame("test -f "+filepath+" && test ! -L "+filepath+" && wc -c < "+filepath,str(index)+"SIZE")
+                      total=int(size.strip())
+                      assert 0<total<=220000
+                      parts=[]
+                      for i in range((total+255)//256):
+                          want=min(256,total-i*256)
+                          for retry in range(3):
+                              com="dd if="+filepath+" bs=256 skip="+str(i)+" count=1 2>/dev/null | od -A n -v -t x1 | sed 's/^/Q"+tag+"Q/;s/$/;/'"
+                              data=frame(com,str(index)+"Q"+str(i)+"R"+str(retry))
+                              rows=re.findall(rb"Q"+tag.encode()+rb"Q([ \t0-9a-fA-F]+);",data)
+                              try:value=bytes.fromhex(b" ".join(rows).decode())
+                              except ValueError:value=b""
+                              if len(value)==want:
                                   parts.append(value)
-                                  if len(value)<1024:
-                                      print("SOURCE_BLOCKS_READ",name,part+1,sum(map(len,parts)),flush=True)
-                                      return b"".join(parts)
                                   break
-                          else: raise RuntimeError("Scoped source chunk timed out")
-                      raise RuntimeError("Scoped source exceeds its size limit")
+                          else:
+                              print("SOURCE_PARTIAL",name,i,want,len(value),flush=True)
+                              raise RuntimeError("Terminal shortened a scoped source block")
+                      print("SOURCE_BLOCKS_READ",name,len(parts),total,flush=True)
+                      return b"".join(parts)
                   base=Path("base-photoframe/photoframe_app")
                   target=Path("verified-photoframe/photoframe_app")
                   expected={"config.yaml":"25cb1663ce5d317f2c91678dbfe2ccd2c728300435916c051ac32dcacc11166a","Dockerfile":"8893449143cf73cabcbcd15cc572f714698318d9e1d524bc814987907038fd97","src/main.py":"d8848f550d930705f8a510523eef9140c3405978bff54eed10869c1548b3f61d","src/control.py":"9941306e56073af2a05fa6575db001e9caaaab581826d701f1f4eb92a9c53ff1","src/web/app.js":"daac6eca387f74b419f29a8aa2faa39d27e8e3132a6b6c956ec853099cb39402","src/web/index.html":"b13fcbbbb6e8af4f165b82ecf11efef91776159bf0c9c4b4eccd8a99a23e704d","src/web/style.css":"8c9151ede95e9a6a8650960f44ece2e130f01d5316d0e96d2c41aa33832eaed1","src/kids_review.py":"731f92765ea533e7202bc37881bb0a6e3164e207311d408416362e819d11ad9d"}
