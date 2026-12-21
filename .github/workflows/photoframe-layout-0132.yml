@@ -1,0 +1,282 @@
+name: Install PhotoFrame typography on next image refresh
+on:
+  push:
+    branches: [photoframe-dot-link-bridge]
+    paths: ['.github/workflows/photoframe-layout-0132.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 7cb7a00d63fd399024aa4e5aacf9894305b82f7e
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk git openssh-client
+          python -m pip install websocket-client==1.8.0 -r verified-photoframe/photoframe_app/requirements.txt
+      - name: Install layout and preserve the current frame
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import base64, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request, urllib.error, websocket
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from PIL import Image
+          TARGET="0.1.32"
+          ALLOWED=("0.1.31",)
+          SLUG="local_photoframe"
+          FILES=("config.yaml","Dockerfile","src/main.py","src/control.py","src/web/app.js","src/web/index.html","src/web/style.css","src/kids_review.py")
+          ADDED=("src/dot_queue.py","src/dot_relay.py")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  before=supervisor("/addons/"+SLUG+"/info")
+                  version=before.get("version")
+                  print("BEFORE_VERSION",version if version in ALLOWED+(TARGET,) else "unexpected","STATE",before.get("state"),flush=True)
+                  assert version in ALLOWED and before.get("state")=="started","Unexpected production version/state; no changes"
+                  oldpath,oldcookie=connect_ingress(SLUG,before)
+                  old=json.loads(admin(oldpath,oldcookie,"api/state"))
+                  print("PRODUCTION_SETTINGS_READ",flush=True)
+                  oldenabled=old.get("seeed",{}).get("enabled") is True
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  tag="X"+os.environ["GITHUB_RUN_ID"]+"X"
+                  def send(line):
+                      line=line.replace(r"\nPF%s\n",r"\nPF"+tag+r"%s\n")
+                      assert len(line)<=900 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0"+line.encode("ascii")+b"\r")
+                  def wait(mark,timeout=35):
+                      needle=("PF"+tag+mark[2:]).encode()
+                      error=("PF"+tag+"ERROR_PATCH").encode()
+                      detail=re.compile(rb"PF"+tag.encode()+rb"ANCHOR_([0-9])_([0-9]{1,3})")
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if not raw: break
+                          if raw[:1]==b"0":
+                              buf=(buf+raw[1:])[-8192:]
+                              miss=detail.search(buf)
+                              if miss:
+                                  raise RuntimeError("Source mismatch file="+miss[1].decode()+" marker="+miss[2].decode())
+                              if error in buf:
+                                  raise RuntimeError("One exact live source anchor did not match; no source update made")
+                              if needle in buf: return
+                      raise RuntimeError("Terminal did not return expected result")
+                  def collect_file(name,index):
+                      filepath="/local_apps/photoframe_app/"+name
+                      def frame(command,uid):
+                          one="SOURCE"+uid+"X"
+                          two="END"+uid+"X"
+                          begin=("PF"+tag+one).encode()
+                          end=("PF"+tag+two).encode()
+                          send("printf '\\nPF%s\\n' "+one+"; "+command+"; printf '\\nPF%s\\n' "+two)
+                          buf=b""
+                          cutoff=time.monotonic()+12
+                          while time.monotonic()<cutoff and len(buf)<50000:
+                              term.settimeout(max(.5,cutoff-time.monotonic()))
+                              raw=term.recv()
+                              if isinstance(raw,str):raw=raw.encode()
+                              if raw[:1]==b"0":buf+=raw[1:]
+                              b=buf.find(begin);e=buf.find(end,b+len(begin)) if b>=0 else -1
+                              if b>=0 and e>=0:
+                                  return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf[b+len(begin):e])
+                          raise RuntimeError("Scoped source chunk timed out")
+                      size=frame("test -f "+filepath+" && test ! -L "+filepath+" && wc -c < "+filepath,str(index)+"SIZE")
+                      total=int(size.strip())
+                      assert 0<total<=220000
+                      parts=[]
+                      for i in range((total+255)//256):
+                          want=min(256,total-i*256)
+                          for retry in range(3):
+                              com="dd if="+filepath+" bs=256 skip="+str(i)+" count=1 2>/dev/null | od -A n -v -t x1 | sed 's/^/Q"+tag+"Q/;s/$/;/'"
+                              data=frame(com,str(index)+"Q"+str(i)+"R"+str(retry))
+                              rows=re.findall(rb"Q"+tag.encode()+rb"Q([ \t0-9a-fA-F]+);",data)
+                              try:value=bytes.fromhex(b" ".join(rows).decode())
+                              except ValueError:value=b""
+                              if len(value)==want:
+                                  parts.append(value)
+                                  break
+                          else:
+                              print("SOURCE_PARTIAL",name,i,want,len(value),flush=True)
+                              raise RuntimeError("Terminal shortened a scoped source block")
+                      print("SOURCE_BLOCKS_READ",name,len(parts),total,flush=True)
+                      return b"".join(parts)
+
+                  from PIL import Image
+                  old_preview=hashlib.sha256(admin(oldpath,oldcookie,"api/preview.png")).digest()
+                  old_link=json.loads(admin(oldpath,oldcookie,"api/dot-jobs"))["linked"]
+                  names=("src/render.py","src/main.py","config.yaml")
+                  live={f:collect_file(f,i) for i,f in enumerate(names)}
+                  patch=base64.b64decode("LS0tIGEvcmVuZGVyLnB5CisrKyBiL3JlbmRlci5weQpAQCAtMjgwLDUgKzI4MCw1IEBACiAgICAgICAgICAgICAgICAgICBtaW5pbXVtPW1pbmltdW0sIGFsaWduPSJjZW50ZXIiKQogCi0gICAgdGV4dCgwLCAyMiwgbGFiZWwsIDI0KQorICAgIHRleHQoMCwgMjIsIGxhYmVsLCAyMykKICAgICBpZiBub3QgKHBlcmlvZC5nZXQoImNvbmRpdGlvbiIpIG9yIF9maXJzdChwZXJpb2QsICJ0ZW1wIiwgInRlbXBlcmF0dXJlIiwgInJhaW4iLAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICJwcmVjaXBpdGF0aW9uX3Byb2JhYmlsaXR5IiwgImh1bWlkaXR5IiwgImZlZWxzX2xpa2UiKSBpcyBub3QgTm9uZSk6CkBAIC0yOTIsMTUgKzI5MiwxNSBAQAogICAgIGFwcHJveCA9ICLslb0gIiBpZiBmZWVscyAhPSAi4oCTIiBhbmQgcGVyaW9kLmdldCgiZmVlbHNfZXN0aW1hdGUiKSBpcyBUcnVlIGVsc2UgIiIKICAgICBpY29uX3NwYWNlID0gNjUgaWYgbW9kZSBlbHNlIDAKLSAgICBzaXplID0gbmV4dCgodiBmb3IgdiBpbiByYW5nZSg1MCwgMjMsIC0xKSBpZiBfd2lkdGgodGVtcCwgX2ZvbnQodiwgVHJ1ZSkpK2ljb25fc3BhY2UgPD0gd2lkdGgtMTIpLCAyNCkKKyAgICBzaXplID0gbmV4dCgodiBmb3IgdiBpbiByYW5nZSg0NCwgMjMsIC0xKSBpZiBfd2lkdGgodGVtcCwgX2ZvbnQodiwgVHJ1ZSkpK2ljb25fc3BhY2UgPD0gd2lkdGgtMTIpLCAyNCkKICAgICB0ZW1wX3dpZHRoID0gX3dpZHRoKHRlbXAsIF9mb250KHNpemUsIFRydWUpKQogICAgIHJvd19sZWZ0ID0gbGVmdCArICh3aWR0aC10ZW1wX3dpZHRoLWljb25fc3BhY2UrMSkvLzIKICAgICBpZiBtb2RlOgotICAgICAgICBfaWNvbihkcmF3LCByb3dfbGVmdCszMCwgdG9wKyg1MSBpZiBtb2RlID09ICJwYXJ0IiBlbHNlIDQ1KSwgbW9kZSwgMi4xMCkKLSAgICBfZml0X2luZm8oZHJhdywgKHJvd19sZWZ0K2ljb25fc3BhY2UsIHRvcCsyMywgcm93X2xlZnQraWNvbl9zcGFjZSt0ZW1wX3dpZHRoKzEsIHRvcCs2OCksCisgICAgICAgIF9pY29uKGRyYXcsIHJvd19sZWZ0KzI3LCB0b3ArKDUxIGlmIG1vZGUgPT0gInBhcnQiIGVsc2UgNDcpLCBtb2RlLCAxLjg3KQorICAgIF9maXRfaW5mbyhkcmF3LCAocm93X2xlZnQraWNvbl9zcGFjZSwgdG9wKzI0LCByb3dfbGVmdCtpY29uX3NwYWNlK3RlbXBfd2lkdGgrNCwgdG9wKzY4KSwKICAgICAgICAgICAgICAgdGVtcCwgc2l6ZSwgbWluaW11bT0yNCkKICAgICBpZiBkZXNjOgotICAgICAgICB0ZXh0KDY5LCA4NSwgZGVzYywgMjEpCi0gICAgdGV4dCg4NiwgMTAxLCBmIuqwleyImCB7cmFpbn0gwrcg7Iq164+EIHtodW1pZGl0eX0iLCAxOCkKLSAgICB0ZXh0KDEwMiwgMTE4LCBmIuyytOqwkCB7YXBwcm94fXtmZWVsc30iLCAxOCkKKyAgICAgICAgdGV4dCg3MSwgODYsIGRlc2MsIDIwKQorICAgIHRleHQoODksIDEwNCwgZiLqsJXsiJgge3JhaW59IMK3IOyKteuPhCB7aHVtaWRpdHl9IiwgMTgpCisgICAgdGV4dCgxMDcsIDEyMiwgZiLssrTqsJAge2FwcHJveH17ZmVlbHN9IiwgMTgpCiAKIApAQCAtMzE4LDI5ICszMTgsNDkgQEAKIAogICAgICMgTWF0Y2ggdGhlIHdlYXRoZXIgcnVsZSB3aXRob3V0IGNoYW5naW5nIHRoZSB0ZXh0IGJhc2VsaW5lLgotICAgIHJ1bGUoMjIsIDQzLCA0NjMsIDMsIEUxMDAyX0JMVUUpCisgICAgcnVsZSgyMiwgMzksIDQ2MywgMywgRTEwMDJfQkxVRSkKICAgICBkZWYgZihib3gsIHZhbHVlLCBzaXplLCAqKmt3KToKICAgICAgICAgcmV0dXJuIF9maXRfaW5mbyhkLCBib3gsIHZhbHVlLCBzaXplLCAqKmt3KQogCi0gICAgZigoMjIsIDE1LCAyODgsIDQxKSwgIlRvZGF5J3MgV29yZHMiLCAzMCkKLSAgICBmKCgyOTQsIDE2LCA0NjMsIDQxKSwgZiJ7bm93Lm1vbnRofeyblCB7bm93LmRheX3snbwge1dFRUtbbm93LndlZWtkYXkoKV197JqU7J28IiwgMTcsIGFsaWduPSJyaWdodCIpCisgICAgZGVmIGRyYXdfaGVhZGluZyhsZWZ0LCB0b3AsIHJpZ2h0LCBsYWJlbCwgY29sb3IpOgorICAgICAgICBkLnJlY3RhbmdsZSgobGVmdCwgdG9wKzgsIGxlZnQrOCwgdG9wKzE2KSwgZmlsbD1jb2xvcikKKyAgICAgICAgZigobGVmdCsxNCwgdG9wLCByaWdodCwgdG9wKzI1KSwgbGFiZWwsIDI0KQorICAgIGRyYXdfaGVhZGluZygyMiwgMTIsIDI4OCwgIlRvZGF5J3MgV29yZHMiLCBFMTAwMl9CTFVFKQorICAgIGYoKDI5NCwgMTMsIDQ2MywgMzcpLCBmIntub3cubW9udGh97JuUIHtub3cuZGF5feydvCB7V0VFS1tub3cud2Vla2RheSgpXX3smpTsnbwiLCAxNywgYWxpZ249InJpZ2h0IikKICAgICBpZiBub3Qgd29yZHM6CiAgICAgICAgIGYoKDIzLCA3MywgNDYwLCAxMDUpLCAi7JWE7KeBIOyYgeyWtCDri6jslrTqsIAg7KSA67mE65CY7KeAIOyViuyVmOyKteuLiOuLpC4iLCAxOSkKKyAgICAjIEZvdXIgbmVhcmx5IGVxdWFsIGJheXMgYmV0d2VlbiB0aGUgYmx1ZSBhbmQgZ3JlZW4gcnVsZXMuCisgICAgd29yZF9lZGdlcyA9ICg0MCwgODQsIDEyOSwgMTczLCAyMTcpCiAgICAgZm9yIGluZGV4LGl0ZW0gaW4gZW51bWVyYXRlKHdvcmRzWzpEQUlMWV9XT1JEX0NPVU5UXSk6Ci0gICAgICAgIHkgPSA0OSArIDM5KmluZGV4CiAgICAgICAgIGlmIGluZGV4OgotICAgICAgICAgICAgcnVsZSgyMiwgeSwgNDYzKQorICAgICAgICAgICAgcnVsZSgyMiwgd29yZF9lZGdlc1tpbmRleF0sIDQ2MykKKyAgICAgICAgdG9wLCBib3R0b20gPSB3b3JkX2VkZ2VzW2luZGV4XSsxLCB3b3JkX2VkZ2VzW2luZGV4KzFdCiAgICAgICAgIHdvcmQgPSBfZmlyc3QoaXRlbSwid29yZCIsInRlcm0iKQogICAgICAgICB2YWx1ZSA9IF9jbGVhbihfZmlyc3QoaXRlbSwiZGVmaW5pdGlvbiIsIm1lYW5pbmciLCJtZWFuaW5nX2VuIikpCi0gICAgICAgIGYoKDIzLCB5KzMsIDE1NCwgeSszNiksIHdvcmQsIDI5LCBtaW5pbXVtPTE1LCBjb2xvcj1FMTAwMl9CTFVFKQorICAgICAgICBmKCgyMywgdG9wLCAxNTQsIGJvdHRvbSksIHdvcmQsIDI5LCBtaW5pbXVtPTE1LCBjb2xvcj1FMTAwMl9CTFVFKQogICAgICAgICBpZiB2YWx1ZToKICAgICAgICAgICAgIGZvciBzaXplIGluIHJhbmdlKDE5LCAxMywgLTEpOgotICAgICAgICAgICAgICAgIGlmIF93aWR0aCh2YWx1ZSwgX2ZvbnQoc2l6ZSxUcnVlKSkgPD0gMjk4OgotICAgICAgICAgICAgICAgICAgICBmKCgxNjMsIHkrMywgNDYzLCB5KzM2KSwgdmFsdWUsIHNpemUsIG1pbmltdW09c2l6ZSkKLSAgICAgICAgICAgICAgICAgICAgYnJlYWsKLSAgICAgICAgICAgICAgICBsaW5lcyA9IF93cmFwKHZhbHVlLCBfZm9udChzaXplLFRydWUpLCAyOTgsIDIpCi0gICAgICAgICAgICAgICAgaWYgbGVuKGxpbmVzKT09MiBhbmQgKG5vdCBsaW5lc1stMV0uZW5kc3dpdGgoIuKApiIpIG9yIHNpemU9PTE0KToKLSAgICAgICAgICAgICAgICAgICAgZm9yIG4sIHBocmFzZSBpbiBlbnVtZXJhdGUobGluZXMpOgotICAgICAgICAgICAgICAgICAgICAgICAgZigoMTYzLCB5KzIrMTcqbiwgNDYzLCB5KzE5KzE3Km4pLCBwaHJhc2UsIHNpemUsIG1pbmltdW09MTQpCi0gICAgICAgICAgICAgICAgICAgIGJyZWFrCisgICAgICAgICAgICAgICAgZm9udCA9IF9mb250KHNpemUsIFRydWUpCisgICAgICAgICAgICAgICAgbGluZXMgPSBfd3JhcCh2YWx1ZSwgZm9udCwgMjk4LCAyKQorICAgICAgICAgICAgICAgIGlmIG5vdCBsaW5lcyBvciBub3QgYWxsKGxpbmVzKToKKyAgICAgICAgICAgICAgICAgICAgY29udGludWUKKyAgICAgICAgICAgICAgICBpZiBsaW5lc1stMV0uZW5kc3dpdGgoIuKApiIpIGFuZCBzaXplID4gMTQgYW5kIGxpbmVzWy0xXSAhPSB2YWx1ZToKKyAgICAgICAgICAgICAgICAgICAgY29udGludWUKKyAgICAgICAgICAgICAgICBpbmtzID0gW10KKyAgICAgICAgICAgICAgICBmb3IgcGhyYXNlIGluIGxpbmVzOgorICAgICAgICAgICAgICAgICAgICBtYXNrLCBfLCBfID0gX2luZm9fZ2x5cGhfbWFzayhwaHJhc2UsIHNpemUsIFRydWUsICJsdCIpCisgICAgICAgICAgICAgICAgICAgIGJvdW5kcyA9IG1hc2suZ2V0YmJveCgpCisgICAgICAgICAgICAgICAgICAgIGlmIGJvdW5kczoKKyAgICAgICAgICAgICAgICAgICAgICAgIGlua3MuYXBwZW5kKG1hc2suY3JvcChib3VuZHMpKQorICAgICAgICAgICAgICAgIGlmIGxlbihpbmtzKSAhPSBsZW4obGluZXMpIG9yIGFueShpbmsud2lkdGggPiAzMDAgZm9yIGluayBpbiBpbmtzKToKKyAgICAgICAgICAgICAgICAgICAgY29udGludWUKKyAgICAgICAgICAgICAgICBnYXAgPSAzCisgICAgICAgICAgICAgICAgaGVpZ2h0ID0gc3VtKGluay5oZWlnaHQgZm9yIGluayBpbiBpbmtzKSArIGdhcCoobGVuKGlua3MpLTEpCisgICAgICAgICAgICAgICAgaWYgaGVpZ2h0ID4gYm90dG9tLXRvcC00OgorICAgICAgICAgICAgICAgICAgICBjb250aW51ZQorICAgICAgICAgICAgICAgIHkgPSB0b3ArKGJvdHRvbS10b3AtaGVpZ2h0KS8vMgorICAgICAgICAgICAgICAgIGZvciBpbmsgaW4gaW5rczoKKyAgICAgICAgICAgICAgICAgICAgZC5iaXRtYXAoKDE2MywgeSksIGluaywgZmlsbD1FMTAwMl9CTEFDSykKKyAgICAgICAgICAgICAgICAgICAgeSArPSBpbmsuaGVpZ2h0K2dhcAorICAgICAgICAgICAgICAgIGJyZWFrCiAKICAgICBkLmxpbmUoKDQ3MywgMjAsIDQ3MywgMjA0KSwgZmlsbD1FMTAwMl9CTEFDSywgd2lkdGg9MSkKQEAgLTM1MiwxMyArMzcyLDEzIEBACiAgICAgcGFpciA9IGYie19udW1iZXIodGVtcF9oaSwgJ8KwJyl9IC8ge19udW1iZXIodGVtcF9sbywgJ8KwJyl9IiBpZiB0ZW1wX2hpIGlzIG5vdCBOb25lIG9yIHRlbXBfbG8gaXMgbm90IE5vbmUgZWxzZSAiIgogICAgIHBhaXJfd2lkdGggPSBtaW4oMTA1LCBfd2lkdGgocGFpciwgX2ZvbnQoMTksIFRydWUpKSkgaWYgcGFpciBlbHNlIDAKLSAgICBmKCg0ODcsIDIyNCwgNzc4LXBhaXJfd2lkdGgtOCwgMjU5KSwgd2VhdGhlcl90aXRsZSwgMjkpCisgICAgZHJhd19oZWFkaW5nKDQ4NywgMjIyLCA3NzgtcGFpcl93aWR0aC04LCB3ZWF0aGVyX3RpdGxlLCBFMTAwMl9ZRUxMT1cpCiAgICAgaWYgcGFpcjoKLSAgICAgICAgZigoNzc4LXBhaXJfd2lkdGgsIDIyNCwgNzc4LCAyNTkpLCBwYWlyLCAxOSwgYWxpZ249InJpZ2h0IikKKyAgICAgICAgZigoNzc4LXBhaXJfd2lkdGgsIDIyMiwgNzc4LCAyNDcpLCBwYWlyLCAxOSwgYWxpZ249InJpZ2h0IikKICAgICBpZiBub3Qgd2VhdGhlcjoKICAgICAgICAgZigoNDg3LCAyNjUsIDc3OCwgMjk3KSwgIuuCoOyUqCDsoJXrs7Qg7JeG7J2MIiwgMTkpCiAgICAgZWxzZToKLSAgICAgICAgX2Rhc2hlcyhkLCA2MzMsIDI2NSwgMzczLCB2ZXJ0aWNhbD1UcnVlKQorICAgICAgICBfZGFzaGVzKGQsIDYzMywgMjUxLCAzNzMsIHZlcnRpY2FsPVRydWUpCiAgICAgICAgIGZvciBsZWZ0LCByaWdodCwgbGFiZWwsIGtleSBpbiAoKDQ4NywgNjMyLCAi7Jik7KCEIiwgImFtIiksICg2MzQsIDc3OSwgIuyYpO2bhCIsICJwbSIpKToKLSAgICAgICAgICAgIF9kcmF3X3dlYXRoZXJfcGVyaW9kKGQsIGxlZnQsIHJpZ2h0LCAyNjMsIGxhYmVsLCB3ZWF0aGVyLmdldChrZXkpKQorICAgICAgICAgICAgX2RyYXdfd2VhdGhlcl9wZXJpb2QoZCwgbGVmdCwgcmlnaHQsIDI1MSwgbGFiZWwsIHdlYXRoZXIuZ2V0KGtleSkpCiAgICAgICAgIF9kYXNoZXMoZCwgNDg3LCAzODIsIDc3OCkKICAgICAgICAgZGF5cyA9IF9mb3JlY2FzdF9kYXlzKHdlYXRoZXIuZ2V0KCJkYXlzIiksIHRhcmdldF9kYXkpCkBAIC0zNzYsMTAgKzM5Niw5IEBACiAKICAgICBydWxlKDIyLCAyMTgsIDQ2MywgMywgRTEwMDJfR1JFRU4pCi0gICAgZC5yZWN0YW5nbGUoKDIyLCAyMzcsIDMyLCAyNDgpLCBmaWxsPUUxMDAyX0dSRUVOKQotICAgIGYoKDM4LCAyMjQsIDQ2MywgMjU4KSwgIu2CpOymiOuFuO2KuCDspIDruYTrrLwgJiDslYzrprzsnqUiLCAyNikKKyAgICBkcmF3X2hlYWRpbmcoMjIsIDIyMiwgNDYzLCAi7YKk7KaI64W47Yq4IOykgOu5hOusvCAmIOyVjOumvOyepSIsIEUxMDAyX0dSRUVOKQogICAgIGlmIG5vdCBjaGlsZHJlbjoKICAgICAgICAgZigoMjQsIDI2MiwgNDYwLCAyOTYpLCAi7YKk7KaI64W47Yq4IOuPmeq4sO2ZlCDrjIDquLAg7KSRIiwgMTkpCiAgICAgZm9yIGksIGNoaWxkIGluIGVudW1lcmF0ZShjaGlsZHJlbls6Ml0pOgotICAgICAgICB5ID0gMjY4ICsgaSAqIDk5CisgICAgICAgIHkgPSAyNTUgKyBpICogMTA0CiAgICAgICAgIHdobyA9IF9jbGVhbihfZmlyc3QoY2hpbGQsICJuYW1lIiwgImRpc3BsYXlfbmFtZSIpLCAxNikuc3RyaXAoIigpIikKICAgICAgICAgZHVlID0gX2NsZWFuKGNoaWxkLmdldCgiZHVlIiksIDI0KQpAQCAtMzg5LDIwICs0MDgsMjAgQEAKICAgICAgICAgICAgIHN1cHBseSA9IF9maXJzdChzdXBwbHksICJ0ZXh0IiwgIm5hbWUiLCAidGl0bGUiKQogICAgICAgICB1cmdlbnQgPSBkdWUuY2FzZWZvbGQoKS5zdGFydHN3aXRoKCgi7Jik64qYIiwgInRvZGF5IikpIG9yIGR1ZVs6MTBdID09IG5vdy5kYXRlKCkuaXNvZm9ybWF0KCkKLSAgICAgICAgZC5yb3VuZGVkX3JlY3RhbmdsZSgoMjIsIHksIDQ2MywgeSs4OCksIHJhZGl1cz00LCBvdXRsaW5lPUUxMDAyX1JFRCBpZiB1cmdlbnQgZWxzZSBFMTAwMl9CTEFDSywgd2lkdGg9MikKKyAgICAgICAgZC5yb3VuZGVkX3JlY3RhbmdsZSgoMjIsIHksIDQ2MywgeSs5NiksIHJhZGl1cz00LCBvdXRsaW5lPUUxMDAyX1JFRCBpZiB1cmdlbnQgZWxzZSBFMTAwMl9CTEFDSywgd2lkdGg9MikKICAgICAgICAgaWYgd2hvOgogICAgICAgICAgICAgZigoMzMsIHkrNCwgMTEwLCB5KzMwKSwgd2hvLCAyMikKICAgICAgICAgZigoMTE0LCB5KzQsIDE5OCwgeSszMCksIGR1ZSwgMTYsIGNvbG9yPUUxMDAyX1JFRCBpZiB1cmdlbnQgZWxzZSBFMTAwMl9CTFVFKQogICAgICAgICBmKCgyMDMsIHkrNCwgNDUxLCB5KzMwKSwgc3VwcGx5IG9yICLtkZzsi5ztlaAg7KSA67mE66y8IOyXhuydjCIsIDIyIGlmIHN1cHBseSBlbHNlIDE4KQotICAgICAgICBydWxlKDMzLCB5KzM0LCA0NTEpCisgICAgICAgIHJ1bGUoMzMsIHkrMzYsIDQ1MSkKICAgICAgICAgZm9yIG4sIChrZXksIGhlYWRpbmcpIGluIGVudW1lcmF0ZSgoKCJyZXBvcnQiLCAi7JWM66a87J6lIOyalOyVvSIpLCAoIm5vdGljZSIsICLqs7Xsp4Ag7JqU7JW9IikpKToKICAgICAgICAgICAgIHZhbHVlID0gY2hpbGQuZ2V0KGtleSkKICAgICAgICAgICAgIGlmIGlzaW5zdGFuY2UodmFsdWUsIGRpY3QpOgogICAgICAgICAgICAgICAgIHZhbHVlID0gX2ZpcnN0KHZhbHVlLCAic3VtbWFyeSIsICJ0ZXh0IiwgInRpdGxlIikKLSAgICAgICAgICAgIGYoKDMzLCB5KzM4K24qMjMsIDExMSwgeSs2MStuKjIzKSwgaGVhZGluZywgMTUsIGNvbG9yPUUxMDAyX0JMVUUgaWYgbiBlbHNlIEUxMDAyX0JMQUNLKQotICAgICAgICAgICAgZigoMTE0LCB5KzM4K24qMjMsIDQ1MSwgeSs2MStuKjIzKSwgdmFsdWUgb3IgIuKAkyIsIDIwLCBtaW5pbXVtPTE0KQotCi0gICAgcnVsZSg0ODcsIDQzLCA3NzgsIDMsIEUxMDAyX1JFRCkKLSAgICBmKCg0ODcsIDE0LCA2NTAsIDQxKSwgZiJ7bm93Lm1vbnRofeyblCIsIDMxKQotICAgIGYoKDY2MCwgMTQsIDc3OCwgNDEpLCBmIntub3cueWVhcn3rhYQiLCAxNywgYWxpZ249InJpZ2h0IikKKyAgICAgICAgICAgIGYoKDMzLCB5KzQxK24qMjQsIDExMSwgeSs2NStuKjI0KSwgaGVhZGluZywgMTUsIGNvbG9yPUUxMDAyX0JMVUUgaWYgbiBlbHNlIEUxMDAyX0JMQUNLKQorICAgICAgICAgICAgZigoMTE0LCB5KzQxK24qMjQsIDQ1MSwgeSs2NStuKjI0KSwgdmFsdWUgb3IgIuKAkyIsIDIwLCBtaW5pbXVtPTE0KQorCisgICAgcnVsZSg0ODcsIDM5LCA3NzgsIDMsIEUxMDAyX1JFRCkKKyAgICBkcmF3X2hlYWRpbmcoNDg3LCAxMiwgNjUwLCBmIntub3cubW9udGh97JuUIiwgRTEwMDJfUkVEKQorICAgIGYoKDY2MCwgMTIsIDc3OCwgMzcpLCBmIntub3cueWVhcn3rhYQiLCAxNywgYWxpZ249InJpZ2h0IikKICAgICBmb3IgaSwgZGF5IGluIGVudW1lcmF0ZSgi7J287JuU7ZmU7IiY66qp6riI7YagIik6CiAgICAgICAgIHggPSA1MDgraSo0Mgo=")
+                  merged=live.copy()
+                  with tempfile.TemporaryDirectory() as td:
+                      p=Path(td)/"render.py"
+                      p.write_bytes(live["src/render.py"])
+                      proc=subprocess.run(["git","apply","-"],input=patch,cwd=td,capture_output=True)
+                      if proc.returncode:
+                          # Source can carry unrelated production fixes; require every original patch context.
+                          raise RuntimeError("Live renderer differs in a requested layout block; no source updated")
+                      merged["src/render.py"]=p.read_bytes()
+                  main=live["src/main.py"]
+                  def replace_once(data,old,new):
+                      assert data.count(old)==1,"Verified live source anchor mismatch"
+                      return data.replace(old,new,1)
+                  main=replace_once(main,b'                if not legacy_art:self.frames["panel"]=(self.path/"panel.png").read_bytes()\n',
+                      b'                if not legacy_art:self.frames["panel"]=(self.path/"panel.png").read_bytes()\n'
+                      b'                self._preserve_installed_panel=self.state.get("published_mode")=="info" and bool(self.frames.get("panel"))\n')
+                  # Keep startup pixels if curation uses the early draw branch; allow later explicit refreshes.
+                  main=replace_once(main,b'            if fingerprint!=getattr(self,"last_fingerprint",None) or "force" in inbox:',
+                      b'            if getattr(self,"_preserve_installed_panel",False) and current=="info" and not (not boot and "force" in inbox):\n'
+                      b'                self.last_fingerprint=fingerprint\n'
+                      b'            self._preserve_installed_panel=False\n'
+                      b'            if fingerprint!=getattr(self,"last_fingerprint",None) or "force" in inbox:')
+                  main=replace_once(main,b'            if self.release_curation(n,cfg):\n',
+                      b'            if self.release_curation(n,cfg):\n'
+                      b'                if boot and getattr(self,"_preserve_installed_panel",False):return\n'
+                      b'                self._preserve_installed_panel=False\n')
+                  main=replace_once(main,b'            if inbox=={"kids-summary"} and not boot:\n',
+                      b'            if inbox=={"kids-summary"} and not boot:\n'
+                      b'                self._preserve_installed_panel=False\n')
+                  merged["src/main.py"]=main
+                  merged["config.yaml"]=replace_once(live["config.yaml"],b'version: "0.1.31"',b'version: "0.1.32"')
+                  for f in ("src/render.py","src/main.py"):compile(merged[f],f,"exec")
+                  with tempfile.TemporaryDirectory() as td:
+                      p=Path(td)
+                      (p/"render.py").write_bytes(merged["src/render.py"])
+                      (p/"check.py").write_text(base64.b64decode("CmZyb20gZGF0ZXRpbWUgaW1wb3J0IGRhdGV0aW1lCmZyb20gem9uZWluZm8gaW1wb3J0IFpvbmVJbmZvCmZyb20gUElMIGltcG9ydCBJbWFnZQpmcm9tIGlvIGltcG9ydCBCeXRlc0lPCmltcG9ydCByZW5kZXIKbm93PWRhdGV0aW1lKDIwMjYsMTIsMjEsMTgsNDUsdHppbmZvPVpvbmVJbmZvKCJBc2lhL1Nlb3VsIikpCmRhdGE9eyJ3b3JkcyI6W3sid29yZCI6dywiZGVmaW5pdGlvbiI6dn0gZm9yIHcsdiBpbiAoKCJzdHVyZHkiLCJzdHJvbmcgYW5kIG5vdCBlYXN5IHRvIGJyZWFrIiksKCJlYWdlciIsImV4Y2l0ZWQgYW5kIHJlYWR5IHRvIGRvIHNvbWV0aGluZyIpLCgic2V0dGxlIiwidG8gZ2V0IGNvbWZvcnRhYmxlIGluIGEgcGxhY2UiKSwoIm5vdGljZSIsInRvIHNlZSBvciBiZWNvbWUgYXdhcmUgb2Ygc29tZXRoaW5nIikpXSwKIndlYXRoZXIiOnsiZGF0ZSI6IjIwMjYtMTItMjEiLCJoaWdoIjoxLCJsb3ciOjEsImFtIjp7ImNvbmRpdGlvbiI6InBhcnRseWNsb3VkeSIsInRlbXAiOi0yLCJyYWluIjowLCJodW1pZGl0eSI6NDksImZlZWxzX2xpa2UiOi02fSwicG0iOnsiY29uZGl0aW9uIjoicGFydGx5Y2xvdWR5IiwidGVtcCI6MywicmFpbiI6MCwiaHVtaWRpdHkiOjYyLCJmZWVsc19saWtlIjotMX19fQppbT1JbWFnZS5vcGVuKEJ5dGVzSU8ocmVuZGVyLnJlbmRlcl9pbmZvKGRhdGEse30sbm93KSkpLmNvbnZlcnQoIlJHQiIpCmFzc2VydCBpbS5zaXplPT0oODAwLDQ4MCkgYW5kIHNldChpbS5nZXRkYXRhKCkpPD1zZXQocmVuZGVyLklORk9fUEFMRVRURSkKYXNzZXJ0IGFsbChpbS5nZXRwaXhlbCgoeCx5KSk9PWMgZm9yIHgseSxjIGluIFsoMjIsMjAscmVuZGVyLkUxMDAyX0JMVUUpLCg0ODcsMjAscmVuZGVyLkUxMDAyX1JFRCksKDIyLDIzMCxyZW5kZXIuRTEwMDJfR1JFRU4pLCg0ODcsMjMwLHJlbmRlci5FMTAwMl9ZRUxMT1cpXSkKZWRnZXM9KDQwLDg0LDEyOSwxNzMsMjE3KQpmb3IgaSwoYSxiKSBpbiBlbnVtZXJhdGUoemlwKGVkZ2VzLGVkZ2VzWzE6XSkpOgogICAgZm9yIHgseixjIGluICgoMjMsMTU0LHJlbmRlci5FMTAwMl9CTFVFKSwoMTYzLDQ2NCxyZW5kZXIuRTEwMDJfQkxBQ0spKToKICAgICAgICB5cz1beSBmb3IgeSBpbiByYW5nZShhKzEsYikgaWYgYW55KGltLmdldHBpeGVsKChwLHkpKT09YyBmb3IgcCBpbiByYW5nZSh4LHopKV0KICAgICAgICBhc3NlcnQgeXMgYW5kIGFicyh5c1swXS1hLTEtKGItMS15c1stMV0pKTw9MQogICAgICAgIGlmIGk9PTMgYW5kIHg9PTE2MzogYXNzZXJ0IHN1bSh2LXU+MSBmb3IgdSx2IGluIHppcCh5cyx5c1sxOl0pKT09MQo=").decode())
+                      ex={"PATH":os.environ["PATH"],"PYTHONPATH":str(Path("verified-photoframe/photoframe_app/src").resolve())}
+                      proc=subprocess.run([sys.executable,str(p/"check.py")],env=ex,capture_output=True,timeout=40)
+                      assert proc.returncode==0,"Native 800x480 pixel/spacing test failed"
+                  print("MERGED_LAYOUT_PIXEL_TESTS_PASSED",flush=True)
+                  def sums(mapping):return b"".join((hashlib.sha256(raw).hexdigest()+"  "+name+"\n").encode() for name,raw in mapping.items())
+                  blob=io.BytesIO()
+                  changes={f:raw for f,raw in merged.items() if raw!=live.get(f)}
+                  with tarfile.open(fileobj=blob,mode="w:gz") as tar:
+                      for n,a in {**{"payload/"+k:v for k,v in changes.items()},"base.sha256":sums(live),"updated.sha256":sums(merged)}.items():
+                          m=tarfile.TarInfo(n);m.size=len(a);m.mode=0o644;tar.addfile(m,io.BytesIO(a))
+                  pkg=blob.getvalue()
+                  term.close()
+                  path,cookie=connect_ingress("core_ssh",supervisor("/addons/core_ssh/info"))
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  print("INSTALL_TERMINAL_RECONNECTED",flush=True)
+                  send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-layout32.XXXXXXXX) && printf '\\nPF%s\\n' READY")
+                  wait("PFREADY")
+                  encoded=base64.b64encode(pkg).decode()
+                  for offset in range(0,len(encoded),640):
+                      marker="PFCHUNK"+str(offset)
+                      send("test -n \"$stage\" && printf '%s' '"+encoded[offset:offset+640]+"' >> \"$stage/package.b64\" && printf '\\nPF%s\\n' "+marker[2:])
+                      wait(marker)
+                  send("test -n \"$stage\" && base64 -d \"$stage/package.b64\" > \"$stage/p.tgz\" && printf '%s  %s\\n' '"+hashlib.sha256(pkg).hexdigest()+"' \"$stage/p.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/p.tgz\" -C \"$stage\" && mkdir \"$stage/new\" && cp -a \"$dst/.\" \"$stage/new/\" && cp -a \"$stage/payload/.\" \"$stage/new/\" && (cd \"$stage/new\" && sha256sum -c \"$stage/updated.sha256\" >/dev/null) && printf '\\nPF%s\\n' STAGED")
+                  wait("PFSTAGED",90)
+                  old_files=" ".join(f for f in changes if f in live)
+                  backup="/config/.photoframe-before-layout32-"+os.environ["GITHUB_RUN_ID"]+".tgz"
+                  send("test -n \"$stage\" && (cd \"$dst\" && sha256sum -c \"$stage/base.sha256\" >/dev/null) && (umask 077; set -C; tar -czf - -C \"$dst\" "+old_files+" > '"+backup+"') && chmod 755 \"$stage/new\" && mv \"$dst\" \"$stage/old\" && (mv \"$stage/new\" \"$dst\" || { mv \"$stage/old\" \"$dst\"; false; }) && printf '\\nPF%s\\n' SWAPPED")
+                  wait("PFSWAPPED",90)
+                  try:
+                      supervisor("/store/reload","post",100)
+                      assert supervisor("/store/addons/"+SLUG).get("version_latest")==TARGET,"New version not detected"
+                      supervisor("/store/addons/"+SLUG+"/update","post",600)
+                  except Exception:
+                      probe=supervisor("/addons/"+SLUG+"/info")
+                      if probe.get("version")==version and probe.get("state")=="started":
+                          send("test -d \"$stage/old\" && (cd \"$dst\" && sha256sum -c \"$stage/updated.sha256\" >/dev/null) && mv \"$dst\" \"$stage/failing\" && (mv \"$stage/old\" \"$dst\" || { mv \"$stage/failing\" \"$dst\"; false; }) && printf '\\nPF%s\\n' RESTORED")
+                          wait("PFRESTORED",90)
+                          supervisor("/store/reload","post",100)
+                          print("SOURCE_RESTORED_OLD_ADDON_RUNNING",flush=True)
+                      raise
+                  after=supervisor("/addons/"+SLUG+"/info")
+                  assert after.get("version")==TARGET and after.get("network")==before.get("network"),"Version or network verification failed"
+                  if after.get("state")!="started":supervisor("/addons/"+SLUG+"/start","post",90)
+                  after=supervisor("/addons/"+SLUG+"/info")
+                  apppath,appcookie=connect_ingress(SLUG,after)
+                  state=json.loads(admin(apppath,appcookie,"api/state"))
+                  for key in ("schedule","child_map","archive","sync_enabled","sync_time","sync_button","sync_sensor","words_provider","art_provider","kids_summary_provider"):
+                      assert state["settings"].get(key)==old["settings"].get(key),"Existing settings changed"
+                  assert state["seeed"].get("device_id")==old["seeed"].get("device_id") and (state["seeed"].get("enabled") is True)==oldenabled
+                  assert json.loads(admin(apppath,appcookie,"api/dot-jobs"))["linked"]==old_link
+                  preview=admin(apppath,appcookie,"api/preview.png")
+                  with Image.open(io.BytesIO(preview)) as png:
+                      assert png.format=="PNG" and png.size==(800,480)
+                      png.verify()
+                  unchanged=hashlib.sha256(preview).digest()==old_preview
+                  print("PHOTOFRAME_LAYOUT_INSTALLED_VERIFIED",TARGET,"SETTINGS_AND_LINK_UNCHANGED","PANEL_UNCHANGED" if unchanged else "PANEL_CHANGED_DURING_CHECK",flush=True)
+
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as e:
+              print("INSTALL_FAILED",type(e).__name__,str(e) if isinstance(e,(AssertionError,RuntimeError)) else "",flush=True)
+              sys.exit(1)
+          PY
