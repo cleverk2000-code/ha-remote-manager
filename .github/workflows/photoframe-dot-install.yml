@@ -246,6 +246,13 @@ jobs:
                       for n,a in {**{"payload/"+k:v for k,v in changes.items()},"base.sha256":sums(live),"updated.sha256":sums(merged)}.items():
                           m=tarfile.TarInfo(n);m.size=len(a);m.mode=0o644;tar.addfile(m,io.BytesIO(a))
                   pkg=blob.getvalue()
+                  term.close()
+                  path,cookie=connect_ingress("core_ssh",supervisor("/addons/core_ssh/info"))
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  print("INSTALL_TERMINAL_RECONNECTED",flush=True)
                   send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-dot31.XXXXXXXX) && printf '\\nPF%s\\n' READY")
                   wait("PFREADY")
                   encoded=base64.b64encode(pkg).decode()
@@ -289,8 +296,7 @@ jobs:
                       assert png.format=="PNG" and png.size==(800,480)
                       png.verify()
                   print("PHOTOFRAME_INSTALLED_VERIFIED",TARGET,"SETTINGS_UNCHANGED","LINK_PENDING",flush=True)
-                  send("test -n \"$stage\" && case \"$stage\" in /local_apps/.pf-dot31.*) rm -rf -- \"$stage\" && printf '\\nPF%s\\n' CLEAN;; esac")
-                  wait("PFCLEAN")
+
               finally:
                   if term:term.close()
                   sock.close()
