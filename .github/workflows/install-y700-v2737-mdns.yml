@@ -1,0 +1,84 @@
+name: Install verified Y700 2.7.37 via paired Atlas transport
+on:
+  push:
+    branches: [install-y700-v2736-mdns]
+    paths: [".github/workflows/install-y700-v2737-mdns.yml"]
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Match the existing tablet and install the pinned signed APK
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          VERSION="2.7.37"
+          TARGET="fa7d936f4ca54de878925c710551d2ba119e848d"
+          DIGEST="sha256:9c5ec6129ea37b7f8d914535f35a7df813d967900e28661995635db447cf3264"
+          REPO="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def go():
+           u=urlsplit(os.environ["HA_URL"].strip())
+           assert u.scheme=="https" and u.hostname and u.path in ("","/") and not (u.username or u.password or u.query or u.fragment)
+           tok=os.environ["HA_TOKEN"].strip();assert tok
+           base="https://"+u.netloc+"/api/services/y700adb/"
+           def call(service,payload=None,timeout=22):
+            req=urllib.request.Request(base+service+"?return_response",data=json.dumps(payload or {}).encode(),headers={"Authorization":"Bearer "+tok,"Content-Type":"application/json"},method="POST")
+            with opener.open(req,timeout=timeout) as f: return json.load(f)["service_response"]
+           def version(status):
+            m=re.fullmatch(r"\s*versionName=(\d+\.\d+\.\d+)\s*",status.get("slideshow",""))
+            return m.group(1) if m else "unknown"
+           with opener.open(urllib.request.Request(REPO+"/releases/tags/google-v"+VERSION,headers={"Accept":"application/vnd.github+json"}),timeout=18) as f: release=json.load(f)
+           assert not release["draft"] and not release["prerelease"] and release["target_commitish"]==TARGET
+           asset=next(a for a in release["assets"] if a["name"]=="Y700-GoogleVoice-"+VERSION+".apk")
+           assert asset["digest"]==DIGEST
+           print("PINNED_RELEASE_VERIFIED",VERSION,flush=True)
+           before=None
+           for i in range(6):
+            try:
+             devices=call("devices").get("devices","").splitlines()
+             tls=[row for row in devices if "_adb-tls-connect" in row and len(row.split())>=2 and row.split()[1]=="device"]
+             print("ATLAS_DEVICE_COUNT",len(devices),"MDNS_TLS_ONLINE",len(tls),flush=True)
+             before=call("status")
+             if before.get("hardware_serial") and before.get("model"): break
+            except (TimeoutError,urllib.error.URLError) as err:
+             if getattr(err,"code",0) in (401,403,404): raise
+             print("ATLAS_STATUS_RETRY",i+1,getattr(err,"code",None),flush=True)
+            if i<5: time.sleep(5)
+           assert before and before.get("hardware_serial") and before.get("model"),"Paired Y700 was not connected; no install attempted"
+           initial=version(before)
+           transport=before.get("serial","")
+           transport_kind="mdns_tls" if "_adb-tls-connect" in transport else "paired_endpoint"
+           print("Y700_VERIFIED_BEFORE",initial,transport_kind,flush=True)
+           assert initial in {"2.7.36",VERSION},"Unexpected installed version; no install attempted"
+           if initial!=VERSION:
+            try:
+             r=call("install_apk",{"version":VERSION,"confirm":True},timeout=160)
+             assert r.get("installed") is True and r.get("version_requested")==VERSION and r.get("sha256")==DIGEST
+             print("INSTALL_RECEIPT_DIGEST_VERIFIED",flush=True)
+            except (TimeoutError,urllib.error.URLError) as err:
+             print("INSTALL_RECEIPT_UNAVAILABLE",getattr(err,"code",None),flush=True)
+           for i in range(8):
+            try:
+             after=call("status")
+             assert before["hardware_serial"]==after.get("hardware_serial") and before["model"]==after.get("model")
+             if version(after)==VERSION:
+              print("Y700_INSTALLED_VERSION",VERSION,flush=True)
+              return
+            except (TimeoutError,urllib.error.URLError):
+             pass
+            if i<7: time.sleep(4)
+           raise RuntimeError("Installed version not verified")
+          try: go()
+          except Exception as e:
+           print("INSTALL_OR_VERIFY_ERROR",type(e).__name__,getattr(e,"code",None),str(e) if isinstance(e,AssertionError) else "",flush=True)
+           sys.exit(1)
+          PY
