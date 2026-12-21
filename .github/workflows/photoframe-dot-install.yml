@@ -136,30 +136,32 @@ jobs:
                               if needle in buf: return
                       raise RuntimeError("Terminal did not return expected result")
                   def collect_file(name,index):
-                      one="SOURCE"+str(index)
-                      two="END"+str(index)
-                      send("test -f /local_apps/photoframe_app/"+name+" && test ! -L /local_apps/photoframe_app/"+name+" && printf '\\nPF%s\\n' "+one+" && base64 /local_apps/photoframe_app/"+name+" | sed 's/^/Q"+tag+"Q/' && printf '\\nPF%s\\n' "+two)
-                      begin=("PF"+tag+one).encode()
-                      end=("PF"+tag+two).encode()
-                      buf=b""
-                      cutoff=time.monotonic()+35
-                      while time.monotonic()<cutoff and len(buf)<650000:
-                          term.settimeout(max(.5,cutoff-time.monotonic()))
-                          raw=term.recv()
-                          if isinstance(raw,str):raw=raw.encode()
-                          if raw[:1]==b"0":buf+=raw[1:]
-                          b=buf.find(begin);e=buf.find(end,b+len(begin)) if b>=0 else -1
-                          if b>=0 and e>=0:
-                              data=buf[b+len(begin):e]
-                              data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",data)
-                              lines=re.findall(rb"(?m)^Q"+tag.encode()+rb"Q([A-Za-z0-9+/=]{4,120})\r?$",data)
-                              assert lines,"No framed source lines received"
-                              data=b"".join(lines)
-                              try: return base64.b64decode(data,validate=True)
-                              except ValueError:
-                                  print("SOURCE_TRANSFER_FORMAT",name,"size",len(data),"invalid",len(re.sub(rb"[A-Za-z0-9+/=]",b"",data)),flush=True)
-                                  raise RuntimeError("Terminal source transfer formatting error")
-                      raise RuntimeError("Scoped live file read timed out")
+                      parts=[]
+                      for part in range(160):
+                          one="SOURCE"+str(index)+"Q"+str(part)+"X"
+                          two="END"+str(index)+"Q"+str(part)+"X"
+                          filepath="/local_apps/photoframe_app/"+name
+                          send("test -f "+filepath+" && test ! -L "+filepath+" && printf '\\nPF%s\\n' "+one+" && dd if="+filepath+" bs=1536 skip="+str(part)+" count=1 2>/dev/null | base64 | tr -d '\\n' && printf '\\nPF%s\\n' "+two)
+                          end=("PF"+tag+two).encode()
+                          begin=("PF"+tag+one).encode()
+                          buf=b""
+                          cutoff=time.monotonic()+12
+                          while time.monotonic()<cutoff and len(buf)<50000:
+                              term.settimeout(max(.5,cutoff-time.monotonic()))
+                              raw=term.recv()
+                              if isinstance(raw,str):raw=raw.encode()
+                              if raw[:1]==b"0":buf+=raw[1:]
+                              b=buf.find(begin);e=buf.find(end,b+len(begin)) if b>=0 else -1
+                              if b>=0 and e>=0:
+                                  data=buf[b+len(begin):e]
+                                  data=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]|\s+",b"",data)
+                                  value=base64.b64decode(data,validate=True)
+                                  assert len(value)<=1536,"Oversized source chunk"
+                                  parts.append(value)
+                                  if len(value)<1536:return b"".join(parts)
+                                  break
+                          else: raise RuntimeError("Scoped source chunk timed out")
+                      raise RuntimeError("Scoped source exceeds its size limit")
                   base=Path("base-photoframe/photoframe_app")
                   target=Path("verified-photoframe/photoframe_app")
                   live={f:collect_file(f,i) for i,f in enumerate(FILES)}
