@@ -100,7 +100,7 @@ jobs:
                 data="";raw="";await input.focus();
                 await page.keyboard.insertText(line);
                 await page.keyboard.press("Enter");
-                const ms=line.includes("uiautomator dump")?11500:line.includes("am start")?3100:1300;
+                const ms=line.includes("uiautomator dump")?11500:line.includes("am start")?3100:line.includes("gzip -c")?2300:1300;
                 await page.waitForTimeout(Math.min(timeout,ms));
                 const clean=s=>s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
                 return clean(data)+"\n"+clean(raw);
@@ -129,8 +129,17 @@ jobs:
               async function ui(){
                 const completion=await sh("uiautomator dump "+dump,18000);
                 console.log("Y700_TUNING_DUMP",JSON.stringify({written:/dumped to/i.test(completion),idleError:/could not get idle|root node is null/i.test(completion)}));
-                const t=await command("adb -s "+conf.serial+" exec-out cat "+dump+" | sed 's/></>\\n</g' | grep -E '호출어 민감도|호출어 마이크 게인|android.widget.SeekBar|android.widget.ScrollView'");
-                const nodes=[...new Set(t.match(/<node\b[^>]*>/g)||[])].filter(n=>n.includes('package="'+pkg+'"'));
+                const result=await command("printf '%s%s\\n' TUNE BIN; adb -s "+conf.serial+" exec-out cat "+dump+" | gzip -c | base64; printf '%s%s\\n' TUNE END",8000);
+                const chunks=[...result.matchAll(/TUNEBIN\s*([A-Za-z0-9+/=\s]+?)\s*TUNEEND/g)];
+                let t="";
+                for(const m of chunks){
+                  try{
+                    const z=require("node:zlib").gunzipSync(Buffer.from(m[1].replace(/\s/g,""),"base64"),{maxOutputLength:350000}).toString("utf8");
+                    if(z.includes("<hierarchy")&&z.includes("</hierarchy>")){t=z;break;}
+                  }catch{}
+                }
+                assert(t,"Accessibility dump transport not decoded");
+                const nodes=(t.match(/<node\b[^>]*>/g)||[]).filter(n=>n.includes('package="'+pkg+'"'));
                 const scroll=nodes.find(n=>n.includes('class="android.widget.ScrollView"'));
                 console.log("Y700_TUNING_ELEMENTS",nodes.length,!!scroll,/no such file|denied/i.test(t));
                 const ret={scroll:scroll?bounds(scroll):null};
