@@ -96,29 +96,20 @@ jobs:
               await page.waitForTimeout(800);await input.focus();
               const quote=x=>"'"+x.replace(/'/g,"'\\''")+"'";
               const prefix="adb -s "+conf.serial+" shell ";
-              let seq=0;
-              async function command(line,timeout=15000){
-                data="";raw="";const tag="VOICEX"+(++seq)+"END";
-                await page.keyboard.insertText(line+"; printf '\\n%s%s\\n' 'VOICEX' '"+seq+"END'");
+              async function command(line,timeout=9000){
+                data="";raw="";await input.focus();
+                await page.keyboard.insertText(line);
                 await page.keyboard.press("Enter");
-                const end=Date.now()+timeout;
-                while(Date.now()<end){
-                  await page.waitForTimeout(200);
-                  const t=(data||raw).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\r/g,"");
-                  if(t.includes(tag))return t.slice(0,t.lastIndexOf(tag));
-                }
-                throw Error("ADB terminal response timed out");
+                const ms=line.includes("uiautomator dump")?3800:line.includes("am start")?3100:1300;
+                await page.waitForTimeout(Math.min(timeout,ms));
+                const clean=s=>s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,"").replace(/\r/g,"");
+                return clean(data)+"\n"+clean(raw);
               }
-              sh=(line,ms)=>command(prefix+quote(line),ms);
-              const inventory=await command("adb devices");
-              const state=await command("adb -s "+conf.serial+" get-state");
+              sh=(line,ms)=>command(prefix+(line.includes("|")||line.includes("'")?quote(line):line),ms);
               const hw=await command(prefix+"getprop ro.serialno");
               const model=await command(prefix+"getprop ro.product.model");
-              function exact(s,re){return s.split("\n").some(v=>re.test(v.trim().replace(/^0(?=[A-Za-z0-9])/, "")))}
-              const match=exact(hw,/^__HA_Y700_SERIAL_RAW__$/)&&exact(model,/^(?:Lenovo )?TB320FC$/i);
-              const tail=s=>s.split("\n").map(x=>x.trim()).filter(Boolean).slice(-8).map(x=>x.length);
-              console.log("Y700_SHELL_CHECK",JSON.stringify({matched:match,selected:exact(state,/^device$/),inventory:inventory.includes("List of devices"),present:inventory.includes(conf.serial),serialOutput:tail(hw),modelOutput:tail(model),notFound:/not found|device offline|no devices/i.test(state+model+hw)}));
-              assert(match,"Paired tablet shell was not confirmed");
+              const match=(s,re)=>s.split("\n").some(x=>re.test(x.trim()));
+              assert(match(hw,/^0?__HA_Y700_SERIAL_RAW__$/)&&match(model,/^0?(?:Lenovo )?TB320FC$/i),"Existing Atlas terminal could not verify the paired device");
               const awake=async()=>/mWakefulness=Awake|mInteractive=true|Display Power: state=ON/.test((await sh("dumpsys power | grep -E 'mWakefulness=|mInteractive=|Display Power: state='")).split("\n").filter(x=>!x.includes("grep")).join("\n"));
               const focus=async()=>((await sh("dumpsys window | grep -F mCurrentFocus=")).split("\n").filter(x=>x.includes("mCurrentFocus=")&&!x.includes("grep")).pop()||"");
               originalAwake=await awake();originalFocus=await focus();
@@ -136,7 +127,7 @@ jobs:
               async function ui(){
                 await sh("uiautomator dump "+dump,18000);
                 const t=await sh("cat "+dump+" | sed 's/></>\\n</g' | grep -E '호출어 민감도|호출어 마이크 게인|android.widget.SeekBar|android.widget.ScrollView'");
-                const nodes=(t.match(/<node\b[^>]*>/g)||[]).filter(n=>n.includes('package="'+pkg+'"'));
+                const nodes=[...new Set(t.match(/<node\b[^>]*>/g)||[])].filter(n=>n.includes('package="'+pkg+'"'));
                 const scroll=nodes.find(n=>n.includes('class="android.widget.ScrollView"'));
                 const ret={scroll:scroll?bounds(scroll):null};
                 for(const [key,re] of [["sens",/^호출어 민감도\s*·\s*(\d+)%$/],["gain",/^호출어 마이크 게인\s*·\s*([+-]?\d+)\s*dB$/]]){
