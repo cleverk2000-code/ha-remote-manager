@@ -1,0 +1,17 @@
+name: Stop superseded Y700 installation
+on:
+  push:
+    branches: [install-y700-person-2732]
+    paths: ['.github/workflows/stop-superseded-y700-2732.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  stop:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel only the superseded installation run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run cancel 50721637507 --repo "$GITHUB_REPOSITORY" || test "$(gh run view 50721637507 --repo "$GITHUB_REPOSITORY" --json status -q .status)" = completed
