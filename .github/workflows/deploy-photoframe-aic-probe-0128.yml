@@ -55,7 +55,7 @@ jobs:
         run: |
           python -u - <<'PY'
           """Install the verified notice layout using the existing PhotoFrame add-on only."""
-          import traceback, base64, gzip, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
+          import traceback, base64, gzip, zlib, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
           from urllib.parse import urlsplit
           from pathlib import Path
           import websocket
@@ -195,7 +195,7 @@ jobs:
                       assert filename in FILES
                       start="READBEGIN"+str(number)
                       end="READEND"+str(number)
-                      send("printf '\\nPF%s\\n' "+start+"; gzip -c \"$dst/"+filename+"\" | base64; printf '\\nPF%s\\n' "+end)
+                      send("printf '\\nPF%s\\n' "+start+"; gzip -cn \"$dst/"+filename+"\" | base64 | sed 's/^/DATA64:/'; printf '\\nPF%s\\n' "+end)
                       key1=("PF"+tag+start).encode()
                       key2=("PF"+tag+end).encode()
                       buf=b""
@@ -211,11 +211,11 @@ jobs:
                           raw=buf.split(key1,1)[1].split(key2,1)[0]
                           raw=re.sub(rb"\x1b\][^\x07]*(?:\x07|\x1b\\)",b"",raw)
                           raw=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",raw)
-                          rows=[line.strip() for line in raw.splitlines()]
-                          picked=[line for line in rows if re.fullmatch(rb"[A-Za-z0-9+/]{2,76}={0,2}",line)]
-                          try: result=gzip.decompress(base64.b64decode(b"".join(picked),validate=True))
-                          except (ValueError,OSError,EOFError) as e:
-                              print("TERMINAL_SOURCE_ENCODING_MISMATCH",number,len(rows),len(picked),type(e).__name__,flush=True)
+                          picked=re.findall(rb"(?m)^DATA64:([A-Za-z0-9+/=]+)\r*$",raw)
+                          try:
+                              result=gzip.decompress(base64.b64decode(b"".join(picked),validate=True))
+                          except (ValueError,OSError,EOFError,zlib.error) as e:
+                              print("TERMINAL_SOURCE_ENCODING_MISMATCH",number,len(picked),sum(map(len,picked)),type(e).__name__,flush=True)
                               raise RuntimeError("Terminal source transfer could not be verified") from None
                           assert result and len(result)<180000
                           return result
