@@ -1,0 +1,340 @@
+name: Install and verify PhotoFrame scheduled summaries
+on:
+  push:
+    branches: [pf-install-summary-0130b]
+    paths: ['.github/workflows/pf-install-summary-0130b.yml']
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-art-aa-deploy
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: 27ea4dd638215d649e3ba356e6d189b50ef989a7
+          path: base-photoframe
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/photoframe-app
+          ref: d632d98e67241c8fa772e338f71b5e1b48655299
+          path: verified-photoframe
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install websocket-client==1.8.0 Pillow==13.0.0 cryptography==51.0.1
+      - name: Test summary controls in mobile Chrome with synthetic notes
+        working-directory: verified-photoframe
+        run: |
+          python -m pip install playwright
+          export PYTHONPATH=photoframe_app/src:tests
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright, expect
+          from main import launch,App
+          from test_kids_gpt import note
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import os
+          os.environ['PHOTOFRAME_DEV']='1'
+          with TemporaryDirectory() as tmp,sync_playwright() as pw:
+           p=Path(tmp)
+           a=App(p/'app')
+           a.cfg.update(archive=str(p/'archive'),child_map={"11":"가상아이"})
+           note(p/'archive',"children/11/reports",21,"봄 소풍 안내. 내일 모자를 준비해 주세요.",date_written="2026-12-21")
+           a.refresh_kids(a.local_now(),a.cfg)
+           s=launch(a,'127.0.0.1',0,False)
+           b=pw.chromium.launch(channel='chrome',args=['--no-sandbox'])
+           page=b.new_page(viewport={'width':360,'height':780})
+           errors=[]
+           page.on('pageerror',lambda e:errors.append(str(e)))
+           page.goto('http://127.0.0.1:'+str(s.server_port)+'/')
+           page.click('button[data-page=kids]',timeout=3000)
+           expect(page.locator('#kidsReviewStatus')).to_contain_text('대기 1건')
+           assert page.locator("input[name=digest_time]").input_value()=="19:50"
+           page.fill("input[name=digest_time]","20:24")
+           page.click("#digestForm button")
+           expect(page.locator('#digestSchedule')).to_contain_text('20:24')
+           page.reload()
+           page.click('button[data-page=kids]')
+           expect(page.locator('input[name=digest_time]')).to_have_value('20:24')
+           page.click('#digestNow')
+           expect(page.locator('#digestResult')).to_contain_text('1건')
+           a.tick()
+           page.click('#reload')
+           expect(page.locator('#kidsReviewStatus')).to_contain_text('대기 0건')
+           print(page.locator('#kidsReviewStatus').inner_text(),errors)
+           assert not errors
+           for width in (320,360,412,900):
+            page.set_viewport_size({'width':width,'height':790})
+            for selector in ('#digestNow','#digestForm button','input[name=digest_time]'):
+             box=page.locator(selector).bounding_box()
+             assert box and 0<=box["x"] and box["width"]+box["x"]<=width+1
+           b.close()
+           s.shutdown()
+          PY
+      - name: Install isolated changes and verify pending summaries
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          """Install the verified notice layout using the existing PhotoFrame add-on only."""
+          import traceback, base64, gzip, zlib, hashlib, io, json, os, re, sys, tarfile, time, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          from pathlib import Path
+          import websocket
+          from PIL import Image
+          
+          TARGET = "0.1.30"
+          ALLOWED = ("0.1.29",)
+          SLUG = "local_photoframe"
+          FILES = ('config.yaml', 'src/main.py', 'src/web/index.html', 'src/web/app.js', 'src/web/style.css', 'src/kids_review.py', 'src/control.py')
+          
+          def package():
+              import difflib, subprocess
+              base=Path("base-photoframe/photoframe_app")
+              target=Path("verified-photoframe/photoframe_app")
+              files={}
+              for idx,file in enumerate(FILES):
+                  old=(base/file).read_text().splitlines()
+                  fresh=(target/file).read_text().splitlines()
+                  changes=[(tag,x,z,u,v) for tag,x,z,u,v in difflib.SequenceMatcher(None,old,fresh,autojunk=False).get_opcodes() if tag!="equal"]
+                  program=["{ line[++total]=$0 }", "END {", "start=1"]
+                  def aa(line):
+                      return json.dumps(line,ensure_ascii=False)
+                  for serial,(tag,x,z,u,v) in enumerate(changes,20):
+                      pre=old[max(0,x-2):x]
+                      post=old[z:z+2]
+                      replace=old[x:z]
+                      anchors=[]
+                      def push(l,r):
+                          block=pre[len(pre)-l:]+replace+post[:r]
+                          if not block: return
+                          if sum(old[i:i+len(block)]==block for i in range(len(old)-len(block)+1))==1:
+                              anchors.append((l,block))
+                      # A single unchanged neighbor may differ locally; use
+                      # the smallest unique source anchor and cap the alternatives.
+                      for l,r in ((0,0),(1,0),(0,1),(1,1),(2,0),(0,2),(2,1),(1,2),(2,2)):
+                          if l<=len(pre) and r<=len(post):push(l,r)
+                      assert anchors,(file,serial)
+                      program+=["hit=0"]
+                      for l,block in anchors:
+                          expr=" && ".join("line[i+"+str(j)+"]=="+aa(line) for j,line in enumerate(block))
+                          program+=["if (!hit) {",
+                              "found=0; pos=0",
+                              "for (i=start-"+str(l)+";i<="+str(1-len(block))+"+total;i++) {",
+                              "  if (i>=1 && "+expr+") { found++; pos=i+"+str(l)+" }",
+                              "}",
+                              "if (found==1) hit=pos",
+                              "}"]
+                      program += ["if (!hit || hit<start) exit "+str(serial),
+                          "for (i=start;i<hit;i++) print line[i]",
+                          *["print "+aa(t) for t in fresh[u:v]],
+                          "start=hit+"+str(len(replace))]
+                  program+=["for (i=start;i<=total;i++) print line[i]", "}"]
+                  text=("\n".join(program)+"\n").encode()
+                  actual=subprocess.run(["awk","-f","/dev/stdin",str(base/file)],input=text,capture_output=True,check=True).stdout
+                  assert actual==(target/file).read_bytes(),"Portable patch does not match clean CI build"
+                  files["apply"+str(idx)+".awk"]=text
+              f=io.BytesIO()
+              with tarfile.open(fileobj=f,mode="w:gz") as tar:
+                  for name,raw in files.items():
+                      entry=tarfile.TarInfo(name)
+                      entry.size=len(raw)
+                      entry.mode=0o644
+                      tar.addfile(entry,io.BytesIO(raw))
+              return f.getvalue()
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              pkg=package()
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  before=supervisor("/addons/"+SLUG+"/info")
+                  version=before.get("version")
+                  print("BEFORE_VERSION",version if version in ALLOWED+(TARGET,) else "unexpected","STATE",before.get("state"),flush=True)
+                  assert version in ALLOWED and before.get("state")=="started","Unexpected production version/state; no changes"
+                  oldpath,oldcookie=connect_ingress(SLUG,before)
+                  old=json.loads(admin(oldpath,oldcookie,"api/state"))
+                  print("PRODUCTION_SETTINGS_READ",flush=True)
+                  oldenabled=old.get("seeed",{}).get("enabled") is True
+                  assert old["settings"].get("kids_summary_provider")=="gpt"
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  tag="X"+os.environ["GITHUB_RUN_ID"]+"X"
+                  def send(line):
+                      line=line.replace(r"\nPF%s\n",r"\nPF"+tag+r"%s\n")
+                      assert len(line)<=900 and "\r" not in line and "\n" not in line
+                      term.send_binary(b"0"+line.encode("ascii")+b"\r")
+                  def wait(mark,timeout=35):
+                      needle=("PF"+tag+mark[2:]).encode()
+                      error=("PF"+tag+"ERROR_PATCH").encode()
+                      detail=re.compile(rb"PF"+tag.encode()+rb"ANCHOR_([0-9])_([0-9]{1,3})")
+                      deadline=time.monotonic()+timeout; buf=b""
+                      while time.monotonic()<deadline:
+                          term.settimeout(max(.2,deadline-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if not raw: break
+                          if raw[:1]==b"0":
+                              buf=(buf+raw[1:])[-8192:]
+                              miss=detail.search(buf)
+                              if miss:
+                                  raise RuntimeError("Source mismatch file="+miss[1].decode()+" marker="+miss[2].decode())
+                              if error in buf:
+                                  raise RuntimeError("One exact live source anchor did not match; no source update made")
+                              if needle in buf: return
+                      raise RuntimeError("Terminal did not return expected result")
+                  send("dst=/local_apps/photoframe_app; test -d \"$dst\" && test ! -L \"$dst\" && grep -q '^version: \""+version+"\"$' \"$dst/config.yaml\" && test -z \"$(find \"$dst\" -type l -print -quit)\" && stage=$(mktemp -d /local_apps/.pf-digest30.XXXXXXXX) && printf '\\nPF%s\\n' READY")
+                  wait("PFREADY")
+                  print("TERMINAL_STAGING_READY",flush=True)
+                  encoded=base64.b64encode(pkg).decode()
+                  for offset in range(0,len(encoded),640):
+                      block=encoded[offset:offset+640]
+                      marker="PFCHUNK"+str(offset)
+                      send("test -n \"$stage\" && printf '%s' '"+block+"' >> \"$stage/patch.b64\" && printf '\\nPF%s\\n' "+marker[2:])
+                      wait(marker)
+                  send("test -n \"$stage\" && base64 -d \"$stage/patch.b64\" > \"$stage/patch.tgz\" && printf '%s  %s\\n' '"+hashlib.sha256(pkg).hexdigest()+"' \"$stage/patch.tgz\" | sha256sum -c >/dev/null && tar -xzf \"$stage/patch.tgz\" -C \"$stage\" && mkdir \"$stage/new\" && cp -a \"$dst/.\" \"$stage/new/\" && printf '\\nPF%s\\n' COPIED")
+                  wait("PFCOPIED",60)
+                  send("if (cd \"$stage/new\" && sha256sum config.yaml src/main.py src/web/index.html src/web/app.js src/web/style.css src/kids_review.py src/control.py > \"$stage/base.sha256\" && (i=0; for f in config.yaml src/main.py src/web/index.html src/web/app.js src/web/style.css src/kids_review.py src/control.py; do awk -f \"$stage/apply$i.awk\" \"$f\" > \"$f.next\"; rc=$?; if test \"$rc\" != 0; then printf '\\nPF%s\\n' \"ANCHOR_${i}_$rc\"; exit 17; fi; mv \"$f.next\" \"$f\" || exit 17; i=$((i+1)); done) && grep -q 'run_due_digest' src/main.py); then printf '\\nPF%s\\n' PATCHED; else printf '\\nPF%s\\n' ERROR_PATCH; fi")
+                  wait("PFPATCHED")
+                  print("LIVE_COPY_PATCHED_EXACT_CONTEXT",flush=True)
+                  backup="/config/.photoframe-digest-before-0130-"+os.environ["GITHUB_RUN_ID"]+".tgz"
+                  send("test -n \"$stage\" && (cd \"$dst\" && sha256sum -c \"$stage/base.sha256\" >/dev/null) && test ! -e '"+backup+"' && (umask 077; set -C; tar -czf - -C \"$dst\" config.yaml src/main.py src/web/index.html src/web/app.js src/web/style.css src/kids_review.py src/control.py > '"+backup+"') && chmod 755 \"$stage/new\" && mv \"$dst\" \"$stage/old\" && (mv \"$stage/new\" \"$dst\" || { mv \"$stage/old\" \"$dst\"; false; }) && printf '\\nPF%s\\n' STAGED")
+                  wait("PFSTAGED",120)
+                  print("CHANGED_FILES_BACKED_UP_AND_HASH_VERIFIED",flush=True)
+                  send("test -n \"$stage\" && case \"$stage\" in /local_apps/.pf-digest30.*) rm -rf -- \"$stage\" && printf '\\nPF%s\\n' CLEAN;; esac")
+                  wait("PFCLEAN",90)
+                  term.close(); term=None
+                  supervisor("/store/reload","post",100)
+                  store=supervisor("/store/addons/"+SLUG)
+                  assert store.get("version_latest")==TARGET or store.get("version")==TARGET,"New version not detected"
+                  supervisor("/store/addons/"+SLUG+"/update","post",600)
+                  after=supervisor("/addons/"+SLUG+"/info")
+                  assert after.get("version")==TARGET,"Update not installed"
+                  assert after.get("network")==before.get("network") and after.get("boot")==before.get("boot"),"Unexpected app settings change"
+                  if after.get("state")!="started":
+                      supervisor("/addons/"+SLUG+"/start","post",90)
+                      after=supervisor("/addons/"+SLUG+"/info")
+                  assert after.get("state")=="started"
+                  print("HA_APP_VERSION",TARGET,"RUNNING",flush=True)
+                  apppath,appcookie=connect_ingress(SLUG,after)
+                  state=None
+                  for _ in range(50):
+                      try:
+                          state=json.loads(admin(apppath,appcookie,"api/state"))
+                          if state.get("session"): break
+                      except (OSError,ValueError): pass
+                      time.sleep(3)
+                  assert state and state.get("session"),"Updated admin endpoint unavailable"
+                  assert (state.get("seeed",{}).get("enabled") is True)==oldenabled,"Existing delivery setting changed"
+                  assert state["settings"]["schedule"]==old["settings"]["schedule"],"Saved schedule unexpectedly changed"
+                  for key in ("child_map","archive","sync_enabled","sync_time","sync_button","sync_sensor","words_provider","art_provider","kids_summary_provider"):
+                      assert state["settings"].get(key)==old["settings"].get(key), "Existing application setting changed"
+                  assert state["seeed"].get("device_id")==old["seeed"].get("device_id"), "Existing display assignment changed"
+                  print("SCHEDULE_AND_DISPLAY_SETTINGS_UNCHANGED",flush=True)
+                  def view(url):
+                      return json.loads(admin(apppath,appcookie,url))
+                  def action(url,inputs):
+                      return json.loads(admin(apppath,appcookie,url,json.dumps(inputs).encode(),state["session"]))
+                  html=admin(apppath,appcookie,"").decode()
+                  js=admin(apppath,appcookie,"app.js").decode()
+                  assert "digestNow" in html and "digest_time" in html and "kids-digest/run" in js
+                  assert state["settings"]["digest_time"]=="19:50" and state["settings"]["digest_enabled"] is True
+                  assert action("api/config",{"digest_time":"19:50","digest_enabled":True})["ok"]
+                  pre=view("api/kids-digest")
+                  print("PFSAFE", "pending_before",pre.get("pending_count"),"total",pre.get("entry_count"),flush=True)
+                  result=action("api/kids-digest/run",{})
+                  print("PFSAFE", "run",result.get("status"),result.get("count"),flush=True)
+                  assert result.get("status") in ("applied","empty","partial")
+                  for _ in range(36):
+                      state=view("api/state")
+                      kr=state.get("kids_digest_status",{})
+                      if not kr.get("pending_count",1) and kr.get("approved_shown",0)==pre.get("entry_count") and state.get("published_at")!=old.get("published_at"):break
+                      time.sleep(3)
+                  print("PFSAFE","pending",kr.get("pending_count"),"shown",kr.get("approved_shown"),"local",kr.get("device_shown"),"mode",state.get("published_mode"),"changed",state.get("published_at")!=old.get("published_at"),flush=True)
+                  assert state["settings"]["digest_time"]=="19:50" and state["settings"]["digest_enabled"] is True
+                  assert view("api/kids-digest")["pending_count"]==0
+                  assert kr["pending_count"]==0
+                  png=admin(apppath,appcookie,"api/preview.png")
+                  with Image.open(io.BytesIO(png)) as image:
+                      assert image.size==(800,480) and image.format=="PNG"
+                      image.verify()
+                  print("PFSAFE","PNG_800x480",True,"time",state["settings"]["digest_time"],"auto",state["settings"]["digest_enabled"],flush=True)
+                  if oldenabled and state.get("mode")=="info":
+                      for _ in range(45):
+                          fresh=view("api/state")
+                          d=fresh["seeed"]
+                          if d.get("last_sent") and d["last_sent"]!=old["seeed"].get("last_sent") and not d.get("busy"):break
+                          time.sleep(4)
+                      print("PFSAFE","sent",d.get("last_sent")!=old["seeed"].get("last_sent"),"delivery_error",bool(d.get("error")),flush=True)
+                      check=action("api/seeed-playlist-check",{})
+                      print("PFSAFE","latest",check.get("active_latest"),"same_asset",check.get("active_latest_same_asset"),"match",check.get("device_matches"),flush=True)
+              finally:
+                  if term: term.close()
+                  sock.close()
+          
+          if __name__=="__main__":
+              try: main()
+              except Exception as exc:
+                  print("FAILED",type(exc).__name__,str(exc) if isinstance(exc,(AssertionError,RuntimeError)) else "",[(t.name,t.lineno) for t in traceback.extract_tb(exc.__traceback__) if t.filename=="<stdin>"],flush=True)
+                  sys.exit(1)
+          PY
