@@ -1,0 +1,122 @@
+name: Observe E1002 contact timestamps read-only
+on:
+  push:
+    branches: [read-e1002-wake-20261221]
+    paths: ['.github/workflows/read-e1002-wake-20261221.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - run: python -m pip install websocket-client==1.8.0
+      - name: Read existing server telemetry only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error, websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw):
+                  return None
+
+          def connect():
+              uri = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme == "https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("", "/"), "Invalid trusted origin"
+              origin = "https://" + uri.netloc
+              wsorigin = "wss://" + uri.netloc
+              sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+              assert json.loads(sock.recv()).get("type") == "auth_required", "Unexpected HA websocket protocol"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok", "HA auth denied"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  answer = json.loads(sock.recv())
+                  if answer.get("id") != serial or not answer.get("success"):
+                      raise RuntimeError("HA websocket request failed: " + str(answer.get("error", {}).get("code", "unexpected_response")))
+                  return answer["result"]
+              def supervisor(endpoint, method="get", timeout=20):
+                  sock.settimeout(timeout + 15)
+                  result = call("supervisor/api", endpoint=endpoint, method=method, timeout=timeout)
+                  return result.get("data", result)
+              slug = "local_photoframe"
+              try:
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started"
+                  ep=info["ingress_entry"].rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",ep)
+                  try:
+                      sess=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:
+                      sess=supervisor("/ingress/session",method="post",timeout=30)["session"]
+                  op=urllib.request.build_opener(NoRedirect())
+                  def app(path, state=None):
+                      headers={"Cookie":"ingress_session="+sess}
+                      data=None
+                      if state is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":state["session"]})
+                          data=b"{}"
+                      with op.open(urllib.request.Request(origin+ep+path,headers=headers,data=data),timeout=7) as f:
+                          return json.load(f)
+                  return app
+              finally:
+                  sock.close()
+
+          from datetime import datetime, timedelta, timezone
+          kst=timezone(timedelta(hours=9))
+          start=datetime(2026,12,21,18,58,tzinfo=kst).timestamp()
+          def stamp(t):
+              return datetime.fromtimestamp(t,kst).isoformat(timespec="milliseconds")
+          def wait_until(t):
+              while (left:=t-time.time())>0:
+                  time.sleep(min(left,20))
+          def err(e):
+              return "HTTP"+str(e.code) if isinstance(e,urllib.error.HTTPError) else type(e).__name__
+          def log(**row):
+              print("WAKE_SAMPLE",json.dumps(row,separators=(",",":")),flush=True)
+          def read(app):
+              state=app("api/state")
+              info=app("api/seeed-diagnose",state)
+              if info.get("device_match") is not True:
+                  return {"device_match":False,"error":"NoMatch"}
+              value=float(info["last_seen"])
+              if value>=1e12:
+                  value/=1000
+              if not 1e9<value<time.time()+120:
+                  raise ValueError()
+              return {"device_match":True,"last_seen":stamp(value)}
+          wait_until(start-20)
+          app=None
+          try:
+              app=connect()
+          except Exception as ex:
+              log(time=stamp(time.time()),error=err(ex))
+          attempted=0
+          success=0
+          for i in range(29):
+              slot=start+15*i
+              if time.time()>slot+2 and (i<28 or attempted):
+                  continue
+              wait_until(slot)
+              now=time.time()
+              attempted+=1
+              try:
+                  if app is None:
+                      app=connect()
+                  result=read(app)
+                  success+=int("last_seen" in result)
+              except Exception as ex:
+                  result={"error":err(ex)}
+                  if isinstance(ex,urllib.error.HTTPError) and ex.code in (401,403,404):
+                      app=None
+              log(time=stamp(now),finished=stamp(time.time()),**result)
+          if not success:
+              sys.exit(1)
+          PY
