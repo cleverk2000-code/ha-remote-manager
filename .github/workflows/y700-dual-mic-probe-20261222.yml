@@ -1,4 +1,4 @@
-name: Test Y700 microphone channel mapping silently
+name: Test Y700 microphone channels in a temporary silent app
 on:
   push:
     branches: [main]
@@ -13,11 +13,13 @@ jobs:
     timeout-minutes: 7
     steps:
       - run: python -m pip install --quiet websocket-client==1.8.0
-      - name: Compile scoped temporary Android probe
+      - name: Build temporary isolated microphone test app
         run: |
           set -eu
           mkdir -p /tmp/y700-probe/classes /tmp/y700-probe/dex
-          cat > /tmp/y700-probe/MicProbe.java <<'JAVA'
+          cd /tmp/y700-probe
+          cat > MicProbe.java <<'JAVA'
+          package local.y700.micprobe.temp20261222;
           import android.content.Context;
           import android.media.*;
           import android.os.*;
@@ -25,14 +27,14 @@ jobs:
           import java.util.*;
           public class MicProbe {
             static Context ctx;
-            static void out(String s){ System.out.println("MIC_PROBE "+s); }
-            static void one(int source,int mask,String label){
+            static void out(String s){ android.util.Log.i("Y700MicProbe","MIC_PROBE "+s); }
+            static void one(int source,int mask,int rate,String label){
               AudioRecord a=null;
               try{
-                int n=AudioRecord.getMinBufferSize(16000,mask,AudioFormat.ENCODING_PCM_16BIT);
+                int n=AudioRecord.getMinBufferSize(rate,mask,AudioFormat.ENCODING_PCM_16BIT);
                 if(n<=0){out(label+" unsupported_min_buffer="+n);return;}
                 AudioRecord.Builder builder=new AudioRecord.Builder().setAudioSource(source)
-                  .setAudioFormat(new AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(mask).build())
+                  .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(mask).build())
                   .setBufferSizeInBytes(Math.max(n*2,8192));
                 if(ctx!=null && Build.VERSION.SDK_INT>=31)builder.setContext(ctx);
                 a=builder.build();
@@ -55,7 +57,7 @@ jobs:
                  if(conf!=null)out(label+" silenced="+conf.isClientSilenced()+" client_channels="+conf.getClientFormat().getChannelCount()+" device_channels="+conf.getFormat().getChannelCount());
                 }catch(Exception e){out(label+" config_error="+e.getClass().getSimpleName());}
                 short[] b=new short[channels*512]; long frames=0,equal=0,nonzero=0;double sx=0,sy=0,xx=0,yy=0,xy=0;
-                long deadline=SystemClock.elapsedRealtime()+850;
+                long deadline=SystemClock.elapsedRealtime()+1250;
                 while(SystemClock.elapsedRealtime()<deadline){
                   int got=a.read(b,0,b.length,AudioRecord.READ_NON_BLOCKING);
                   if(got<0){out(label+" read_error="+got);break;}
@@ -75,34 +77,53 @@ jobs:
               }catch(Throwable e){out(label+" error="+e.getClass().getSimpleName());}
               finally{if(a!=null){try{a.stop();}catch(Throwable ignored){}a.release();}}
             }
-            public static void main(String[] args){
-              try{
-                if(Looper.myLooper()==null)Looper.prepareMainLooper();
-                Class<?> c=Class.forName("android.app.ActivityThread");
-                Object t=c.getMethod("systemMain").invoke(null);
-                Context system=(Context)c.getMethod("getSystemContext").invoke(t);
-                ctx=system.createPackageContext("com.android.shell",0);
-                out("shell_context_ready");
-              }catch(Throwable e){out("shell_context_error="+e.getClass().getSimpleName());}
-              out("sdk="+Build.VERSION.SDK_INT+" uid="+android.os.Process.myUid());
-              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_MONO,"VR_MONO");
-              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_STEREO,"VR_STEREO");
-              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,0x30,"VR_FRONT_BACK");
-              one(MediaRecorder.AudioSource.MIC,AudioFormat.CHANNEL_IN_STEREO,"MIC_STEREO");
-              one(MediaRecorder.AudioSource.UNPROCESSED,AudioFormat.CHANNEL_IN_STEREO,"RAW_STEREO");
-              one(MediaRecorder.AudioSource.UNPROCESSED,0x30,"RAW_FRONT_BACK");
+            public static void runAll(Context context){
+              ctx=context;
+              out("app_context_ready sdk="+Build.VERSION.SDK_INT);
+              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_MONO,16000,"VR_MONO");
+              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_STEREO,16000,"VR_STEREO");
+              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,0x30,16000,"VR_FRONT_BACK");
+              one(MediaRecorder.AudioSource.MIC,AudioFormat.CHANNEL_IN_STEREO,16000,"MIC_STEREO");
+              one(MediaRecorder.AudioSource.UNPROCESSED,AudioFormat.CHANNEL_IN_STEREO,16000,"RAW_STEREO");
+              one(MediaRecorder.AudioSource.UNPROCESSED,0x30,16000,"RAW_FRONT_BACK");
+              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_STEREO,48000,"VR_STEREO_48");
+              one(MediaRecorder.AudioSource.UNPROCESSED,AudioFormat.CHANNEL_IN_STEREO,48000,"RAW_STEREO_48");
               out("ALL_DONE");
-              System.exit(0);
             }
           }
           JAVA
+          cat > ProbeActivity.java <<'JAVA'
+          package local.y700.micprobe.temp20261222;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.util.Log;
+          public class ProbeActivity extends Activity {
+           private boolean launched=false;
+           @Override public void onCreate(Bundle b){super.onCreate(b);setShowWhenLocked(true);}
+           @Override public void onResume(){super.onResume();if(launched)return;launched=true;new Thread(()->{try{MicProbe.runAll(this);}catch(Throwable e){Log.i("Y700MicProbe","MIC_PROBE activity_error="+e.getClass().getSimpleName());}finally{runOnUiThread(()->finish());}},"mic-probe").start();}
+          }
+          JAVA
+          cat > AndroidManifest.xml <<'MANIFEST'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.y700.micprobe.temp20261222" android:versionCode="1" android:versionName="1">
+            <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <application android:label="Y700 Mic Probe (temporary)" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:allowBackup="false" android:supportsRtl="true">
+              <activity android:name=".ProbeActivity" android:exported="true" android:excludeFromRecents="true" android:noHistory="true"/>
+            </application>
+          </manifest>
+          MANIFEST
           sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           android="$(find "$sdk/platforms" -maxdepth 2 -name android.jar | sort -V | tail -1)"
-          d8="$(find "$sdk/build-tools" -maxdepth 2 -name d8 -type f | sort -V | tail -1)"
-          test -f "$android" && test -x "$d8"
-          javac -source 8 -target 8 -cp "$android" -d /tmp/y700-probe/classes /tmp/y700-probe/MicProbe.java
-          "$d8" --min-api 31 --lib "$android" --output /tmp/y700-probe/dex /tmp/y700-probe/classes/*.class
-          test -s /tmp/y700-probe/dex/classes.dex
+          bt="$(dirname "$(find "$sdk/build-tools" -maxdepth 2 -name d8 -type f | sort -V | tail -1)")"
+          javac -source 8 -target 8 -cp "$android" -d classes MicProbe.java ProbeActivity.java
+          "$bt/d8" --min-api 31 --lib "$android" --output dex $(find classes -name '*.class')
+          "$bt/aapt2" link -I "$android" --manifest AndroidManifest.xml -o unaligned.apk
+          zip -q -j unaligned.apk dex/classes.dex
+          "$bt/zipalign" -f 4 unaligned.apk aligned.apk
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore temp.p12 -storepass ProbeOnly123 -keypass ProbeOnly123 -alias probe -dname "CN=Temporary microphone diagnostic" -keyalg RSA -keysize 2048 -validity 2 >/dev/null 2>&1
+          "$bt/apksigner" sign --ks temp.p12 --ks-pass pass:ProbeOnly123 --key-pass pass:ProbeOnly123 --out probe.apk aligned.apk
+          "$bt/apksigner" verify probe.apk
+          test -s probe.apk
       - env:
           HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
           HA_URL: ${{ secrets.HA_URL }}
@@ -208,7 +229,7 @@ jobs:
                       raise RuntimeError("Terminal result timed out")
                   check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
                   assert "BASHOK" in check,"Existing Terminal lacks Bash"
-                  src="#!/bin/sh\nset -eu\nserial=\"$1\"\nhost=\"$2\"\nexpect=\"$3\"\nsh_y(){\n  bash -c '\n    set -e\n    exec 3<>\"/dev/tcp/$1/5037\"\n    send(){\n      LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3\n      IFS= read -r -N 4 -t 10 result <&3\n      test \"$result\" = OKAY\n    }\n    send \"host:transport:$2\"\n    send \"shell:$3\"\n    timeout 25 cat <&3\n  ' _ \"$host\" \"$serial\" \"$*\"\n}\n\ntest \"$(sh_y getprop ro.serialno | tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model | tr -d '\\r\\n')\" = \"TB320FC\"\nprintf '%s\\n' MIC_DEVICE_VERIFIED\nuid=\"$(sh_y id -u | tr -d '\\r\\n')\"\ncase \"$uid\" in 2000) printf 'MIC_PROBE shell_uid_ok\\n';; *) printf 'MIC_PROBE unexpected_uid\\n'; exit 1;; esac\ndir=\"$(sh_y 'mktemp -d /data/local/tmp/y700-mic.XXXXXX' | tr -d '\\r\\n')\"\ncase \"$dir\" in /data/local/tmp/y700-mic.*) printf 'MIC_PROBE tempdir_ok\\n';; *) printf 'MIC_PROBE tempdir_failed\\n'; exit 1;; esac\np=\"$dir/probe.dex\"\ntrap 'sh_y rm -f \"$p\" >/dev/null 2>&1 || true; sh_y rmdir \"$dir\" >/dev/null 2>&1 || true' EXIT\nsh_y \"printf '%s' 'DEX_BASE64' | base64 -d > $p && chmod 444 $p\" >/dev/null\nsh_y \"test -s $p && printf 'MIC_PROBE dex_staged\\\\n'; CLASSPATH=$p app_process /system/bin MicProbe\" | grep -E '^MIC_PROBE |^Error:|^Exception|^java\\.|^Caused by:' | head -100 || true\nprintf '\\nMIC_PROBE_WAKE_AFTER\\n'\nsh_y dumpsys audio | grep -E 'source client=VOICE_RECOGNITION.*pack:local.y700.googlevoice' | tail -1 | sed 's/^/MIC_PROBE /' || true\nprintf '%s\\n' MIC_PROBE_SCRIPT_DONE\n".encode("ascii").replace(b"DEX_BASE64",base64.b64encode(open("/tmp/y700-probe/dex/classes.dex","rb").read()))
+                  src="#!/bin/sh\nset -eu\nserial=\"$1\"\nhost=\"$2\"\nexpect=\"$3\"\npkg=local.y700.micprobe.temp20261222\ninstalled=0\nwoke=0\ndir=\"\"\nsh_y(){\n  bash -c '\n    set -e\n    exec 3<>\"/dev/tcp/$1/5037\"\n    send(){\n      LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3\n      IFS= read -r -N 4 -t 10 result <&3\n      test \"$result\" = OKAY\n    }\n    send \"host:transport:$2\"\n    send \"shell:$3\"\n    timeout 25 cat <&3\n  ' _ \"$host\" \"$serial\" \"$*\"\n}\n\ncleanup(){\n  if [ \"$installed\" = 1 ]; then\n    sh_y pm uninstall \"$pkg\" >/dev/null 2>&1 || true\n    if sh_y pm path \"$pkg\" | grep -q '^package:'; then printf 'MIC_PROBE cleanup_package_failed\\n'; else printf 'MIC_PROBE cleanup_package_removed\\n'; fi\n  fi\n  if [ -n \"$dir\" ]; then sh_y rm -f \"$dir/probe.apk\" >/dev/null 2>&1 || true; sh_y rmdir \"$dir\" >/dev/null 2>&1 || true; fi\n  if [ \"$woke\" = 1 ]; then sh_y input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true; fi\n}\ntrap cleanup EXIT\ntest \"$(sh_y getprop ro.serialno | tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model | tr -d '\\r\\n')\" = \"TB320FC\"\nprintf '%s\\n' MIC_DEVICE_VERIFIED\nif sh_y pm path \"$pkg\" | grep -q '^package:'; then printf 'MIC_PROBE unexpected_existing_package\\n'; exit 1; fi\nif sh_y dumpsys power | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON'; then original=on; else original=off; fi\ndir=\"$(sh_y 'mktemp -d /data/local/tmp/y700-mic.XXXXXX' | tr -d '\\r\\n')\"\ncase \"$dir\" in /data/local/tmp/y700-mic.*) ;; *) exit 1;; esac\np=\"$dir/probe.apk\"\nsh_y \"printf '%s' 'APK_BASE64' | base64 -d > $p && chmod 644 $p\" >/dev/null\nresult=\"$(sh_y pm install -g \"$p\")\"\nif ! printf '%s\\n' \"$result\" | grep -q 'Success'; then printf 'MIC_PROBE install_failed\\n'; exit 1; fi\ninstalled=1\nprintf 'MIC_PROBE temp_app_installed\\n'\n# No beep, no playback, no network; the app emits only aggregate sample metrics.\nlaunch(){\n sh_y am start -W --activity-no-animation -n \"$pkg/.ProbeActivity\" >/dev/null\n for x in 1 2 3 4 5; do\n    sleep 4\n    data=\"$(sh_y 'logcat -d -t 1000 -s Y700MicProbe:I' | grep -F 'MIC_PROBE ' || true)\"\n    if printf '%s\\n' \"$data\" | grep -q 'MIC_PROBE ALL_DONE'; then printf '%s\\n' \"$data\" | sed 's/^.*MIC_PROBE /MIC_PROBE /'; return 0; fi\n done\n printf '%s\\n' \"$data\" | sed -n 's/^.*MIC_PROBE /MIC_PROBE /p'\n return 1\n}\nif ! launch; then\n if [ \"$original\" = off ]; then\n    woke=1\n    sh_y input keyevent KEYCODE_WAKEUP >/dev/null\n    sleep 3\n    sh_y am force-stop \"$pkg\" >/dev/null\n    launch || true\n fi\nfi\ncleanup\ninstalled=0\ndir=\"\"\nwoke=0\nprintf 'MIC_PROBE_WAKE_AFTER\\n'\nsleep 2\nsh_y dumpsys audio | grep -E 'source client=VOICE_RECOGNITION.*pack:local.y700.googlevoice' | tail -1 | sed 's/^/MIC_PROBE /' || true\nprintf 'MIC_PROBE_SCRIPT_DONE\\n'\n".encode("ascii").replace(b"APK_BASE64",base64.b64encode(open("/tmp/y700-probe/probe.apk","rb").read()))
                   enc=base64.b64encode(src).decode()
                   ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
                   assert "FILEREADY" in ret,"Could not stage scoped settings script"
@@ -224,7 +245,7 @@ jobs:
                           ln=line.strip()
                           if ln.startswith(("MIC_DEVICE_VERIFIED","MIC_PROBE ","MIC_PROBE_WAKE_AFTER","MIC_PROBE_SCRIPT_DONE","SCRIPTEXIT ")):
                               print(ln,flush=True)
-                      assert "SCRIPTEXIT 0" in output and "MIC_PROBE_SCRIPT_DONE" in output,"Microphone diagnostic execution not verified"
+                      assert "SCRIPTEXIT 0" in output and "MIC_PROBE_SCRIPT_DONE" in output and "MIC_PROBE cleanup_package_removed" in output,"Microphone probe or cleanup not verified"
                   finally:
                       run('test -n "$td" && rm -f "$td/script.b64" "$td/run.sh" && rmdir "$td"')
               finally:
