@@ -1,0 +1,234 @@
+name: Test Y700 microphone channel mapping silently
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-dual-mic-probe-20261222.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - name: Compile scoped temporary Android probe
+        run: |
+          set -eu
+          mkdir -p /tmp/y700-probe/classes /tmp/y700-probe/dex
+          cat > /tmp/y700-probe/MicProbe.java <<'JAVA'
+          import android.content.Context;
+          import android.media.*;
+          import android.os.*;
+          import android.util.Pair;
+          import java.util.*;
+          public class MicProbe {
+            static Context ctx;
+            static void out(String s){ System.out.println("MIC_PROBE "+s); }
+            static void one(int source,int mask,String label){
+              AudioRecord a=null;
+              try{
+                int n=AudioRecord.getMinBufferSize(16000,mask,AudioFormat.ENCODING_PCM_16BIT);
+                if(n<=0){out(label+" unsupported_min_buffer="+n);return;}
+                AudioRecord.Builder builder=new AudioRecord.Builder().setAudioSource(source)
+                  .setAudioFormat(new AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(mask).build())
+                  .setBufferSizeInBytes(Math.max(n*2,8192));
+                if(ctx!=null && Build.VERSION.SDK_INT>=31)builder.setContext(ctx);
+                a=builder.build();
+                a.startRecording();
+                int channels=a.getChannelCount();
+                out(label+" state="+a.getRecordingState()+" channels="+channels+" rate="+a.getSampleRate()+" session="+a.getAudioSessionId());
+                AudioDeviceInfo d=a.getRoutedDevice();
+                if(d!=null)out(label+" routed_type="+d.getType()+" address="+d.getAddress());
+                try{
+                  List<MicrophoneInfo> mics=a.getActiveMicrophones();
+                  out(label+" active_mic_count="+mics.size());
+                  for(MicrophoneInfo m:mics){
+                    StringBuilder map=new StringBuilder();
+                    for(Pair<Integer,Integer> p:m.getChannelMapping())map.append(p.first).append(":").append(p.second).append(",");
+                    out(label+" mic="+m.getId()+" address="+m.getAddress()+" group="+m.getGroup()+" index="+m.getIndexInTheGroup()+" map="+map);
+                  }
+                }catch(Exception e){out(label+" mic_query_error="+e.getClass().getSimpleName());}
+                try{
+                 AudioRecordingConfiguration conf=a.getActiveRecordingConfiguration();
+                 if(conf!=null)out(label+" silenced="+conf.isClientSilenced()+" client_channels="+conf.getClientFormat().getChannelCount()+" device_channels="+conf.getFormat().getChannelCount());
+                }catch(Exception e){out(label+" config_error="+e.getClass().getSimpleName());}
+                short[] b=new short[channels*512]; long frames=0,equal=0,nonzero=0;double sx=0,sy=0,xx=0,yy=0,xy=0;
+                long deadline=SystemClock.elapsedRealtime()+850;
+                while(SystemClock.elapsedRealtime()<deadline){
+                  int got=a.read(b,0,b.length,AudioRecord.READ_NON_BLOCKING);
+                  if(got<0){out(label+" read_error="+got);break;}
+                  if(got==0){SystemClock.sleep(20);continue;}
+                  for(int i=0;i+channels<=got;i+=channels){
+                    double x=b[i],y=channels>1?b[i+1]:0;
+                    sx+=x; sy+=y;xx+=x*x;yy+=y*y;xy+=x*y;frames++;
+                    if(x==y)equal++;if(x!=0||y!=0)nonzero++;
+                  }
+                  Arrays.fill(b,(short)0);
+                }
+                if(frames>0){
+                  double vx=xx-sx*sx/frames,vy=yy-sy*sy/frames;
+                  double corr=vx>0&&vy>0?(xy-sx*sy/frames)/Math.sqrt(vx*vy):Double.NaN;
+                  out(String.format(Locale.US,"%s frames=%d nonzero=%d rms1=%.2f rms2=%.2f samePct=%.2f corr=%.5f",label,frames,nonzero,Math.sqrt(xx/frames),Math.sqrt(yy/frames),100.0*equal/frames,corr));
+                }else out(label+" no_frames");
+              }catch(Throwable e){out(label+" error="+e.getClass().getSimpleName());}
+              finally{if(a!=null){try{a.stop();}catch(Throwable ignored){}a.release();}}
+            }
+            public static void main(String[] args){
+              try{
+                if(Looper.myLooper()==null)Looper.prepareMainLooper();
+                Class<?> c=Class.forName("android.app.ActivityThread");
+                Object t=c.getMethod("systemMain").invoke(null);
+                Context system=(Context)c.getMethod("getSystemContext").invoke(t);
+                ctx=system.createPackageContext("com.android.shell",0);
+                out("shell_context_ready");
+              }catch(Throwable e){out("shell_context_error="+e.getClass().getSimpleName());}
+              out("sdk="+Build.VERSION.SDK_INT+" uid="+android.os.Process.myUid());
+              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_MONO,"VR_MONO");
+              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_STEREO,"VR_STEREO");
+              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_FRONT_BACK,"VR_FRONT_BACK");
+              one(MediaRecorder.AudioSource.MIC,AudioFormat.CHANNEL_IN_STEREO,"MIC_STEREO");
+              one(MediaRecorder.AudioSource.UNPROCESSED,AudioFormat.CHANNEL_IN_STEREO,"RAW_STEREO");
+              one(MediaRecorder.AudioSource.UNPROCESSED,AudioFormat.CHANNEL_IN_FRONT_BACK,"RAW_FRONT_BACK");
+              out("ALL_DONE");
+              System.exit(0);
+            }
+          }
+          JAVA
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          android="$(find "$sdk/platforms" -maxdepth 2 -name android.jar | sort -V | tail -1)"
+          d8="$(find "$sdk/build-tools" -maxdepth 2 -name d8 -type f | sort -V | tail -1)"
+          test -f "$android" && test -x "$d8"
+          javac -source 8 -target 8 -cp "$android" -d /tmp/y700-probe/classes /tmp/y700-probe/MicProbe.java
+          "$d8" --min-api 31 --lib "$android" --output /tmp/y700-probe/dex /tmp/y700-probe/classes/*.class
+          test -s /tmp/y700-probe/dex/classes.dex
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.37\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  src="#!/bin/sh\nset -eu\nserial=\"$1\"\nhost=\"$2\"\nexpect=\"$3\"\nsh_y(){\n  bash -c '\n    set -e\n    exec 3<>\"/dev/tcp/$1/5037\"\n    send(){\n      LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3\n      IFS= read -r -N 4 -t 10 result <&3\n      test \"$result\" = OKAY\n    }\n    send \"host:transport:$2\"\n    send \"shell:$3\"\n    timeout 25 cat <&3\n  ' _ \"$host\" \"$serial\" \"$*\"\n}\n\ntest \"$(sh_y getprop ro.serialno | tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model | tr -d '\\r\\n')\" = \"TB320FC\"\nprintf '%s\\n' MIC_DEVICE_VERIFIED\ntest \"$(sh_y id -u | tr -d '\\r\\n')\" = 2000\np=\"$(sh_y 'mktemp /data/local/tmp/y700-mic-XXXXXX.dex' | tr -d '\\r\\n')\"\ncase \"$p\" in /data/local/tmp/y700-mic-*.dex) ;; *) exit 1;; esac\ntrap 'sh_y rm -f \"$p\" >/dev/null 2>&1 || true' EXIT\nsh_y \"printf '%s' 'DEX_BASE64' | base64 -d > $p && chmod 444 $p\" >/dev/null\nsh_y \"CLASSPATH=$p app_process /system/bin MicProbe\" | grep -E '^MIC_PROBE ' || true\nprintf '\\nMIC_PROBE_WAKE_AFTER\\n'\nsh_y dumpsys audio | grep -E 'source client=VOICE_RECOGNITION.*pack:local.y700.googlevoice' | tail -1 | sed 's/^/MIC_PROBE /' || true\nprintf '%s\\n' MIC_PROBE_SCRIPT_DONE\n".encode("ascii").replace(b"DEX_BASE64",base64.b64encode(open("/tmp/y700-probe/dex/classes.dex","rb").read()))
+                  enc=base64.b64encode(src).decode()
+                  ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                  assert "FILEREADY" in ret,"Could not stage scoped settings script"
+                  try:
+                      for offset in range(0,len(enc),560):
+                          now=run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                          assert "CHUNKOK" in now
+                      current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                      assert "STAGEOK" in current,"Scoped script transfer mismatch"
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected))
+                      output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",230)
+                      for line in output.splitlines():
+                          ln=line.strip()
+                          if ln.startswith(("MIC_DEVICE_VERIFIED","MIC_PROBE ","MIC_PROBE_WAKE_AFTER","MIC_PROBE_SCRIPT_DONE","SCRIPTEXIT ")):
+                              print(ln,flush=True)
+                      assert "SCRIPTEXIT 0" in output and "MIC_PROBE_SCRIPT_DONE" in output,"Microphone diagnostic execution not verified"
+                  finally:
+                      run('test -n "$td" && rm -f "$td/script.b64" "$td/run.sh" && rmdir "$td"')
+              finally:
+                  if term:term.close()
+                  sock.close()
+          main()
+          PY
