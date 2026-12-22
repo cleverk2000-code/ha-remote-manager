@@ -104,10 +104,12 @@ jobs:
                       raise RuntimeError("Terminal result timed out")
                   check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
                   assert "BASHOK" in check,"Existing Terminal lacks Bash"
-                  out=run("for p in /addons /addons/local /config /homeassistant /addon_configs /share; do if test -d $p;then test -w $p && echo APT writable $p || echo APT readonly $p;fi;done")
+                  out=run("for p in /*addon* /*/*addon* /root/addons; do if test -d $p;then test -w $p && echo APT writable $p || echo APT readonly $p;fi;done")
                   for ln in out.splitlines():
                       if re.fullmatch("APT (writable|readonly) /[a-z_/]+",ln.strip()): print(ln.strip())
-                  print("APT slug",[(x['slug'],x.get('repository')=='local') for x in supervisor('/addons')['addons'] if 'ssh' in x['slug'] or 'photoframe' in x['slug']])
+                  print("APT maps",str(info.get("map"))[:500])
+                  print("APT installers",[x["slug"] for x in supervisor("/addons")["addons"] if "configurator" in x["slug"] or "vscode" in x["slug"] or "samba" in x["slug"]])
+                  print("APT cli", "CLIYES" in run("which ha >/dev/null && printf '\\n%s%s\\n' CLI YES"))
               finally:
                   if term:term.close()
                   sock.close()
