@@ -54,7 +54,7 @@ jobs:
                           "ariya-mel.tflite":"96fa0adccb6e8cf95cb14465409a1a2898ee4a96a85bb9ed3c7eb0e68bf163e8",
                           "ariya-embedding.tflite":"c0aea21eb84a4ce90a08c870da41b7a7173b45269e6a3207c71d67c40f3a59d8"
                       }.items():
-                          assert hashlib.sha256(z.read("assets/wake-models/"+name)).hexdigest()==digest
+                          assert hashlib.sha256(z.read(("assets/wake-models/" if name.endswith(".bin") else "assets/wake-ko/")+name)).hexdigest()==digest
                   print("EXACT_SIGNED_RELEASE_AND_THREE_MODEL_ASSETS_VERIFIED")
               else:
                   print("USING_EXISTING_HA_SIGNED_RELEASE_SHA256_INSTALLER")
@@ -96,7 +96,8 @@ jobs:
               for attempt in range(5):
                   time.sleep(4)
                   try: log=ha("logcat",{"lines":160}).get("log","")
-                  except urllib.error.HTTPError:
+                  except urllib.error.HTTPError as exc:
+                      if exc.code in (401,403,404):raise
                       if not launched:
                           ha("launch_app",{"app":"slideshow"})
                           launched=True
