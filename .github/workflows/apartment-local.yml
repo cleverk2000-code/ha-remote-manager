@@ -104,10 +104,10 @@ jobs:
                       raise RuntimeError("Terminal result timed out")
                   check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
                   assert "BASHOK" in check,"Existing Terminal lacks Bash"
-                  out=run("test -w /addons && printf '\\n%s%s\\n' LOCAL DIR; test ! -e /addons/apartment && printf '\\n%s%s\\n' PATH FREE")
-                  print("APT directory", "LOCALDIR" in out, "PATHFREE" in out)
-                  print("APT atlas",supervisor("/addons/e22a62a5_adb_server/info").get("state"))
-                  print("APT existing",any(x["slug"]=="local_apartment" for x in supervisor("/addons")["addons"]))
+                  out=run("for p in /addons /addons/local /config /homeassistant /addon_configs /share; do if test -d $p;then test -w $p && echo APT writable $p || echo APT readonly $p;fi;done")
+                  for ln in out.splitlines():
+                      if re.fullmatch("APT (writable|readonly) /[a-z_/]+",ln.strip()): print(ln.strip())
+                  print("APT slug",[(x['slug'],x.get('repository')=='local') for x in supervisor('/addons')['addons'] if 'ssh' in x['slug'] or 'photoframe' in x['slug']])
               finally:
                   if term:term.close()
                   sock.close()
