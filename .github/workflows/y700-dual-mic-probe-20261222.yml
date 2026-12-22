@@ -87,10 +87,10 @@ jobs:
               out("sdk="+Build.VERSION.SDK_INT+" uid="+android.os.Process.myUid());
               one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_MONO,"VR_MONO");
               one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_STEREO,"VR_STEREO");
-              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_FRONT_BACK,"VR_FRONT_BACK");
+              one(MediaRecorder.AudioSource.VOICE_RECOGNITION,0x30,"VR_FRONT_BACK");
               one(MediaRecorder.AudioSource.MIC,AudioFormat.CHANNEL_IN_STEREO,"MIC_STEREO");
               one(MediaRecorder.AudioSource.UNPROCESSED,AudioFormat.CHANNEL_IN_STEREO,"RAW_STEREO");
-              one(MediaRecorder.AudioSource.UNPROCESSED,AudioFormat.CHANNEL_IN_FRONT_BACK,"RAW_FRONT_BACK");
+              one(MediaRecorder.AudioSource.UNPROCESSED,0x30,"RAW_FRONT_BACK");
               out("ALL_DONE");
               System.exit(0);
             }
