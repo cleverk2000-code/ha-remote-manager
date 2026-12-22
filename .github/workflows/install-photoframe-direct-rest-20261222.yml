@@ -81,8 +81,8 @@ jobs:
               def run(line,timeout=40):
                   nonlocal n
                   n+=1; suffix=str(n)+"END"
-                  needle=(tag+suffix+":").encode()
-                  command="( "+line+" ); pf_rc=$?; printf '\\n%s%s:%s\\n' "+tag+" "+suffix+" \"$pf_rc\""
+                  needle=(tag+suffix).encode()
+                  command="( "+line+" ); pf_rc=$?; printf '\\nPFRC=%s\\n%s%s\\n' \"$pf_rc\" "+tag+" "+suffix
                   assert len(command)<970 and "\r" not in command and "\n" not in command
                   term.send_binary(b"0"+command.encode("ascii")+b"\r")
                   end=time.monotonic()+timeout;buf=b""
@@ -92,11 +92,22 @@ jobs:
                       if isinstance(raw,str):raw=raw.encode()
                       if raw[:1]!=b"0":continue
                       buf=(buf+raw[1:])[-80000:]
-                      m=re.search(re.escape(needle)+rb"(\d+)\r?\n",buf)
-                      if m:
-                          content=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf[:m.start()]).decode("utf-8","replace").replace("\r","")
-                          return int(m.group(1)),content
+                      if needle in buf:
+                          clean=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf[:buf.rindex(needle)]).decode("utf-8","replace").replace("\r","")
+                          values=re.findall(r"PFRC=(\d+)",clean)
+                          if not values:raise RuntimeError("Terminal exit status missing")
+                          return int(values[-1]),clean
                   raise RuntimeError("Terminal result timed out")
+              time.sleep(3)
+              # A read-only shell handshake tolerates initial ttyd startup delay; never retry writes.
+              for retry in range(2):
+                  try:
+                      rc,output=run("printf 'PFREADY\\n'",22)
+                      if rc==0 and "PFREADY" in output: break
+                  except (RuntimeError,websocket.WebSocketTimeoutException):
+                      if retry: raise
+              else: raise RuntimeError("Terminal handshake failed")
+              print("PFREST_TERMINAL_READY",flush=True)
               return term,run
           def checked(run,cmd,timeout=40):
               code,out=run(cmd,timeout)
