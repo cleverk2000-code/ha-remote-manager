@@ -95,11 +95,11 @@ jobs:
                                   result['statistics'][period]=call('recorder/statistics_during_period',start_time='2026-10-31T15:00:00Z',end_time='2026-12-01T15:00:00Z',statistic_ids=statids,period=period,types=['change','state','sum','mean','min','max'])
                               except Exception as e:result['errors'].append('statistics '+period+' '+type(e).__name__)
                   except Exception as e:result['errors'].append('statistics metadata '+type(e).__name__)
-                  import urllib.parse
+                  from urllib.parse import urlencode
                   histids=[s['entity_id'] for s in result['states'] if re.search(r'energy|electric|water|gas|heating|usage|cost|charge|fee|electricity|전기|수도|온수|난방|가스|사용량|요금',s['entity_id']+' '+str(s['attributes'].get('friendly_name','')),re.I)]
                   if histids:
                       try:
-                          q=urllib.parse.urlencode({'filter_entity_id':','.join(histids),'end_time':'2026-12-01T03:00:00+09:00','minimal_response':'','no_attributes':''})
+                          q=urlencode({'filter_entity_id':','.join(histids),'end_time':'2026-12-01T03:00:00+09:00','minimal_response':'','no_attributes':''})
                           req=urllib.request.Request(origin+'/api/history/period/2026-11-30T00:00:00%2B09:00?'+q,headers={'Authorization':'Bearer '+token})
                           with op.open(req,timeout=25) as rr: result['history']=json.loads(rr.read(3000000))
                       except Exception as e:result['errors'].append('history '+type(e).__name__)
