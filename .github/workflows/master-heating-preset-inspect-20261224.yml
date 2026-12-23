@@ -1,0 +1,57 @@
+name: Inspect bedroom heating MQTT preset discovery 
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/master-heating-preset-inspect-20261224.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,websocket
+          from urllib.parse import urlsplit
+          uri=urlsplit(os.environ['HA_URL'].strip())
+          assert uri.scheme=='https'
+          w=websocket.create_connection('wss://'+uri.netloc+'/api/websocket',timeout=12,redirect_limit=0)
+          assert json.loads(w.recv()).get('type')=='auth_required'
+          w.send(json.dumps(dict(type='auth',access_token=os.environ['HA_TOKEN'].strip())))
+          assert json.loads(w.recv()).get('type')=='auth_ok'
+          n=0
+          def call(typ,**kw):
+              global n
+              n+=1
+              w.send(json.dumps(dict(type=typ,id=n,**kw)))
+              x=json.loads(w.recv())
+              if not x.get('success'):
+                  print('WS_ERROR',typ,x.get('error',{}).get('code'))
+                  return {}
+              return x['result']
+          e=call('config/entity_registry/get',entity_id='climate.bestin_thermostats_2')
+          print('PLATFORM',e.get('platform'),'ORIGINAL_NAME',e.get('original_name'),'HAS_DEVICE',bool(e.get('device_id')))
+          if e.get('device_id') and e.get('platform')=='mqtt':
+              d=call('mqtt/debug_info',device_id=e['device_id'])
+              print('DEBUG_KEYS',list(d))
+              for ent in d.get('entities',[]):
+                  if ent.get('entity_id')!='climate.bestin_thermostats_2':continue
+                  print('ENTITY_KEYS',list(ent))
+                  disc=ent.get('discovery_data',{})
+                  print('DISC_KEYS',list(disc))
+                  p=disc.get('payload',{})
+                  if isinstance(p,str):p=json.loads(p)
+                  print('DISC_FIELDS',sorted(p))
+                  for k,v in p.items():
+                      if 'preset' in k or k in ('pr_modes','pr_mode_cmd_t','pr_mode_stat_t','pr_mode_val_tpl','modes','mode_cmd_t','mode_stat_t','optimistic','opt'):
+                          print('PRESET_FIELD',k,json.dumps(v,ensure_ascii=False))
+                  subscriptions=ent.get('subscriptions',[])
+                  for sub in subscriptions:
+                      if 'preset' in sub.get('topic','') or 'mode' in sub.get('topic',''):
+                          print('SUB',sub.get('topic'),'messages',len(sub.get('messages',[])))
+          w.close()
+          PY
