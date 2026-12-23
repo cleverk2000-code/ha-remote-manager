@@ -1,0 +1,146 @@
+name: Keep existing departure lighting and set four heating rooms to away
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/away-heat-preset-install-20261224.yml']
+permissions: {}
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,urllib.request,urllib.error,hashlib,copy,time
+          from urllib.parse import urlsplit
+          base=os.environ['HA_URL'].strip().rstrip('/')
+          assert urlsplit(base).scheme=='https'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def req(path,data=None,raw=False):
+              r=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip(),'Content-Type':'application/json'})
+              with op.open(r,timeout=20) as q:
+                  b=q.read()
+                  return b.decode() if raw else json.loads(b)
+          def hashof(x):return hashlib.sha256(json.dumps(x,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          awayid='1794581479489'
+          scheduleid='1794131877514'
+          path=lambda ident:'/api/config/automation/config/'+ident
+          old=req(path(awayid)); olds=req(path(scheduleid))
+          assert hashof(old)=='ce4902d6770d5156e34300d6017b8deac8598c47ab192f9d09b5e3fb92ab95fb','Away automation drift'
+          assert hashof(olds)=='bdfff1e7ccd999aea2838564d81a8826f651d5ca5d16162c94e462e4339a7713','Schedule automation drift'
+          c=copy.deepcopy(old);h=copy.deepcopy(olds)
+          acts=c['actions'];dep=acts[5]['then']
+          heating=acts[3]['variables']['heating_entities']
+          assert heating==['climate.bestin_thermostats_'+str(i) for i in range(1,5)]
+          cond=lambda v:{'condition':'template','value_template':v}
+          def bad(e):return "(not is_state("+e+", 'heat') or (state_attr("+e+", 'temperature') | float(-999) | round(1)) != 16.0)"
+          def wrongtemp(e):return "(state_attr("+e+", 'temperature') | float(-999) | round(1)) != 16.0"
+          def j(expr):return "{{ "+expr+" }}"
+          def wait(expr):return {'wait_template':j(expr),'timeout':{'milliseconds':2000},'continue_on_timeout':True}
+          def service(name,e,data):return {'action':'climate.'+name,'target':{'entity_id':j(e)},'data':data,'continue_on_error':True}
+          def away_attempt(e):
+              return [
+                {'if':[cond(j(wrongtemp(e)))],
+                 'then':[service('set_preset_mode',e,{'preset_mode':'away'}),wait('not ('+wrongtemp(e)+')')]},
+                {'if':[cond(j("is_state("+e+", 'off') and not ("+wrongtemp(e)+")"))],
+                 'then':[service('set_hvac_mode',e,{'hvac_mode':'heat'}),wait("is_state("+e+", 'heat')")]}
+              ]
+          r=dep[3]['repeat']['sequence'][1]['repeat']
+          assert r['sequence'][0]['data']=={'hvac_mode':'off'}
+          r['while'][0]['value_template']=j('repeat.index <= 3 and '+bad('current_entity'))
+          r['sequence']=away_attempt('current_entity')
+          dep[6]['variables']['retry_off_entities']="{% set ns = namespace(ids=[]) %} {% for e in all_lights + heating_entities + purifier_fans %}{% if (e in heating_entities and "+bad('e')+") or (e not in heating_entities and not is_state(e, 'off')) %}{% set ns.ids = ns.ids + [e] %}{% endif %}{% endfor %} {{ ns.ids }}"
+          rr=dep[7]['repeat']['sequence'][1]
+          rr['if'][0]['value_template']=j("(retry_entity in heating_entities and "+bad('retry_entity')+") or (retry_entity not in heating_entities and not is_state(retry_entity, 'off'))")
+          branches=rr['then'][0]['choose']
+          assert branches[1]['sequence'][0]['data']=={'hvac_mode':'off'}
+          branches[1]['sequence']=away_attempt('retry_entity')
+          dep[8]['variables']['remaining_climates']="{% set ns = namespace(ids=[]) %}{% for e in heating_entities %}{% if "+bad('e')+" %}{% set ns.ids = ns.ids + [e] %}{% endif %}{% endfor %}{{ ns.ids }}"
+          # Schedule OFF events must not undo the away temperature; return-time
+          # historical plan uses the same rows irrespective of away_ok.
+          rows=h['actions'][0]['variables']['heating_schedule']
+          changed=0
+          for row in rows:
+              if row.get('away_ok'):
+                  assert all(s['mode']=='off' for s in row['steps'])
+                  row['away_ok']=False;changed+=1
+          assert changed==3
+          # Existing return plan selects modes by schedule. Preserve this plan;
+          # for OFF rooms restore their original saved setpoint as well, since
+          # the away workflow now changes even the target of rooms that were off.
+          ret=acts[6]['then'][6]['parallel'][0]['sequence']
+          seq=ret[3]['then'][0]['repeat']['sequence']
+          assert seq[0]['variables']['desired_temp']=="{{ repeat.item.temp | default(none) }}"
+          snaptemp="((saved_parts[heating_entities.index(repeat.item.entity) + 1][1:] | int(0)) / 10)"
+          seq[0]['variables']['desired_temp']=j("repeat.item.temp if repeat.item.mode == 'heat' else "+snaptemp)
+          seq[2]['if'][0]['value_template']=j("is_state(current_entity, desired_mode)")
+          seq[2]['then'][0]['repeat']['while'][0]['value_template']=j("repeat.index <= 3 and is_state(current_entity, desired_mode) and (state_attr(current_entity,'temperature') | float(-999) | round(1)) != (desired_temp | float | round(1))")
+          failed=ret[5]['variables']['failed_restore']
+          oldtest="(step.mode == 'heat' and\n           (state_attr(e,'temperature') | float(-999) | round(1)) != (step.temp | float | round(1)))"
+          assert oldtest in failed
+          newtest="((state_attr(e,'temperature') | float(-999) | round(1)) != ((step.temp | float) if step.mode == 'heat' else ((saved_parts[heating_entities.index(e) + 1][1:] | int(0)) / 10)) | round(1))"
+          # ensure parentheses for the filtered desired temp
+          newtest="((state_attr(e,'temperature') | float(-999) | round(1)) != (((step.temp | float) if step.mode == 'heat' else ((saved_parts[heating_entities.index(e) + 1][1:] | int(0)) / 10)) | round(1)))"
+          ret[5]['variables']['failed_restore']=failed.replace(oldtest,newtest,1)
+          # Check all edits are within exact heating paths; automated lighting,
+          # fan, triggers, snapshot and other actions must remain byte-equivalent.
+          def diffs(a,b,p=()):
+              if type(a)!=type(b):yield p;return
+              if isinstance(a,dict):
+                  if set(a)!=set(b):yield p;return
+                  for k in a:yield from diffs(a[k],b[k],p+(k,))
+              elif isinstance(a,list):
+                  if len(a)!=len(b):yield p;return
+                  for i,(x,y) in enumerate(zip(a,b)):yield from diffs(x,y,p+(i,))
+              elif a!=b:yield p
+          allowed=[('actions',5,'then',3),('actions',5,'then',6,'variables','retry_off_entities'),('actions',5,'then',7,'repeat','sequence',1,'if'),('actions',5,'then',7,'repeat','sequence',1,'then',0,'choose',1,'sequence'),('actions',5,'then',8,'variables','remaining_climates'),('actions',6,'then',6,'parallel',0,'sequence',3,'then',0,'repeat','sequence',0,'variables','desired_temp'),('actions',6,'then',6,'parallel',0,'sequence',3,'then',0,'repeat','sequence',2),('actions',6,'then',6,'parallel',0,'sequence',5,'variables','failed_restore')]
+          d=list(diffs(old,c));assert d and all(any(p[:len(x)]==x for x in allowed) for p in d),d
+          sd=list(diffs(olds,h));assert len(sd)==3 and all(p[:4]==('actions',0,'variables','heating_schedule') and p[-1]=='away_ok' for p in sd),sd
+          print('HEATING_ONLY_DIFFS',len(d),len(sd))
+          # Verify the exact HA template syntax using the live renderer.
+          def render(template):return req('/api/template',{'template':template},raw=True).strip()
+          for e in heating:
+              x=req('/api/states/'+e)
+              assert 'away' in x['attributes'].get('preset_modes',[])
+              expected=x['state']!='heat' or float(x['attributes'].get('temperature',-999))!=16
+              got=render("{% set current_entity = '"+e+"' %}"+j(bad('current_entity')))
+              assert got.lower()==str(expected).lower(),got
+          pre="{% set heating_entities = "+json.dumps(heating)+" %}{% set saved_parts = ['v2','H240','O235','H230','O220','1234','0'] %}"
+          got=render(pre+"{% set repeat = {'item':{'entity':'"+heating[1]+"','mode':'off'}} %}"+seq[0]['variables']['desired_temp'])
+          assert float(got)==23.5,got
+          got=render(pre+"{% set repeat = {'item':{'entity':'"+heating[0]+"','mode':'heat','temp':24}} %}"+seq[0]['variables']['desired_temp'])
+          assert float(got)==24,got
+          got=render(pre+"{% set heating_plan_ok=true %}{% set heating_restore_steps=[{'entity':'"+heating[1]+"','mode':'off'}] %}{% set purifier_fans=[] %}"+ret[5]['variables']['failed_restore'])
+          assert isinstance(got,str)
+          print('HA_TEMPLATES_VALIDATED')
+          # No live trigger; only configuration update. Avoid reloading an
+          # automation currently executing and do not modify while away.
+          flags=[req('/api/states/input_boolean.'+i)['state'] for i in ('away_active','away_processing')]
+          assert flags==['off','off'], 'Away processing/active; no config write'
+          auto_states=[x for x in req('/api/states') if x['entity_id'].startswith('automation.') and x['attributes'].get('id') in (awayid,scheduleid)]
+          assert len(auto_states)==2 and all(x['state']=='on' and x['attributes'].get('current',0)==0 for x in auto_states),'Existing automation running or disabled'
+          applied=[]
+          try:
+              for ident,new,previous in [(scheduleid,h,olds),(awayid,c,old)]:
+                  assert req(path(ident))==previous,'Config changed during write'
+                  applied.append((ident,previous))
+                  res=req(path(ident),new)
+                  assert res.get('result')=='ok',res
+                  assert req(path(ident))==new,'Readback mismatch'
+              final=[x for x in req('/api/states') if x['entity_id'].startswith('automation.') and x['attributes'].get('id') in (awayid,scheduleid)]
+              assert len(final)==2 and all(x['state']=='on' for x in final)
+              print('CONFIG_APPLIED_VERIFIED',len(applied),'away_schedule_guard',changed,'lighting_unchanged=true','no_runtime_trigger=true')
+          except BaseException:
+              for ident,previous in reversed(applied):
+                  try:
+                      res=req(path(ident),previous)
+                      print('ROLLBACK',ident,req(path(ident))==previous)
+                  except Exception:
+                      print('ROLLBACK_FAILED',ident)
+              raise
+          PY
