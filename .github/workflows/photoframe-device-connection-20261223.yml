@@ -1,0 +1,93 @@
+name: Read PhotoFrame latest device connection
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/photoframe-device-connection-20261223.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  slug='local_photoframe'
+                  res=supervisor('/addons/'+slug+'/info')
+                  assert res.get('state')=='started'
+                  apppath,key=connect_ingress(slug,res)
+                  st=json.loads(admin(apppath,key,'api/state'))
+                  d=json.loads(admin(apppath,key,'api/seeed-diagnose',b'{}',st['session']))
+                  from datetime import datetime,timezone,timedelta
+                  kst=timezone(timedelta(hours=9))
+                  def shown(v):
+                      if type(v) in (int,float):
+                          try:return datetime.fromtimestamp(v/1000 if v>10**12 else v, kst).isoformat()
+                          except (OverflowError,ValueError,OSError):return None
+                      if isinstance(v,str) and re.fullmatch(r'[0-9TZv.+: -]{1,35}',v):return v
+                      return None
+                  timefields=('last_seen','last_online_time','last_online_at','last_heartbeat','last_active_at','last_sync_time','last_refresh_time','last_update','update_time','updated_at','sync_time','active_time')
+                  print('FRAME_READONLY version',res.get('version'),'checked',datetime.now(kst).isoformat(),'matched',d.get('device_match'),'fields',json.dumps({x:shown(d[x]) for x in timefields if x in d}),'status',json.dumps({x:d.get(x) for x in ('online_status','online','is_online','status','device_status','actual_interval','target_interval','actual_deep_sleep_enabled','target_deep_sleep_enabled') if x in d}),'last_sent',shown(st.get('seeed',{}).get('last_sent')),flush=True)
+                  assert d.get('device_match') is True
+              finally:
+                  if term:term.close()
+                  sock.close()
+          main()
+          PY
