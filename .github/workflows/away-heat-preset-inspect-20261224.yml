@@ -1,0 +1,62 @@
+name: Inspect existing away and return heating automation actions
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/away-heat-preset-inspect-20261224.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,urllib.request,urllib.error,re
+          from urllib.parse import urlsplit,quote
+          base=os.environ['HA_URL'].strip().rstrip('/')
+          assert urlsplit(base).scheme=='https'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def req(path):
+              r=urllib.request.Request(base+path,headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip()})
+              with op.open(r,timeout=15) as q:return json.load(q)
+          states=req('/api/states')
+          autos=[x for x in states if x['entity_id'].startswith('automation.')]
+          def walk(x,p=''):
+              if isinstance(x,dict):
+                  yield p,x
+                  for k,v in x.items():yield from walk(v,p+'/'+str(k))
+              if isinstance(x,list):
+                  for i,v in enumerate(x):yield from walk(v,p+'/'+str(i))
+          for x in autos:
+              name=x['attributes'].get('friendly_name','')
+              if not re.search('외출|귀가|재실|난방',name):continue
+              ident=x['attributes'].get('id')
+              if not ident:continue
+              try:c=req('/api/config/automation/config/'+quote(str(ident),safe=''))
+              except urllib.error.HTTPError as err:
+                  print('READ_ERROR',err.code);continue
+              raw=json.dumps(c,ensure_ascii=False)
+              if not re.search('bestin_thermostats|away_heating_snapshot|oeculmodeuseuwici|climate\\.',raw):continue
+              print('AUTO',json.dumps({'id':ident,'alias':name,'state':x['state']},ensure_ascii=False))
+              for p,node in walk(c):
+                  svc=node.get('action',node.get('service'))
+                  if isinstance(svc,str) and ('climate.' in svc or 'input_text.set_value'==svc):
+                      target=node.get('target',{})
+                      data=node.get('data',{})
+                      print('ACTION',p,json.dumps({'service':svc,'target':target,'data':data},ensure_ascii=False))
+                  elif isinstance(node.get('entity_id'),str) and node.get('entity_id')=='switch.bogdo_oeculmodeuseuwici':
+                      print('AWAY_SWITCH',p, {k:v for k,v in node.items() if k in ('platform','trigger','condition','to','from','state','entity_id')})
+                  elif isinstance(svc,str) and ('script.' in svc):
+                      print('SCRIPT',p,svc)
+              if 'away_heating_snapshot' in raw:
+                  for p,node in walk(c):
+                      if 'variables' in node:
+                          for k,v in node['variables'].items():
+                              if isinstance(v,str) and re.search('climate\\.|away_heating_snapshot',v):print('HEAT_VARIABLE',p,k,v)
+              print('AUTO_END')
+          PY
