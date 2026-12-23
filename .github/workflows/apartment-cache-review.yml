@@ -1,4 +1,4 @@
-name: Review HA apartment limited billing check
+name: Review HA apartment cache only
 on:
   push:
     branches: [main]
@@ -10,7 +10,7 @@ concurrency:
 jobs:
   configure:
     runs-on: ubuntu-latest
-    timeout-minutes: 19
+    timeout-minutes: 14
     steps:
       - run: python -m pip install --quiet websocket-client==1.8.0
       - env:
@@ -63,33 +63,14 @@ jobs:
                   req=urllib.request.Request(origin+path+'state',headers={'Cookie':cookie})
                   with op.open(req,timeout=15) as r:
                       state=json.load(r)
-                  def snapshot():
-                      with op.open(req,timeout=15) as ans:return json.load(ans)
-                  def summary(s):
-                      rows={m:x for m,x in s.get('fees',{}).items() if x.get('source')=='아파트아이'}
-                      print("CACHE bills",len(rows),any(m<str(s.get('today',''))[:7] for m in rows),any(x.get('total') is not None for x in rows.values()),any(x.get('items') for x in rows.values()),bool(s.get("connected")),bool(s.get("busy")))
-                      txt=str(s.get('status',''))
-                      print('CACHE flags', [k for k in ['403','401','429','500','503','404','로그인','미확인','형식','갱신','제한','연결','인증','고지월','상세','실패','HTTP','중단','미응답','완료','오류','없음','조회'] if k in txt])
-                      print('CACHE previous',len(s.get('months',[]))>=2 and txt.startswith(s['months'][-2]))
-                  def ok(s):
-                      return s.get('connected') and not s.get('busy') and not s.get('fees') and not any(k in str(s.get('status')) for k in ['429','503','403','401','제한'])
-                  summary(state)
-                  delay=max(0,int(state.get('aftersync',0)-time.time())+2)
-                  print('CACHE cooldown',delay)
-                  if ok(state) and delay<910 and os.environ.get('GITHUB_RUN_ATTEMPT')=='1':
-                      if delay:
-                          time.sleep(delay)
-                          state=snapshot()
-                      if ok(state) and state.get('aftersync',0)<=time.time():
-                          q=urllib.request.Request(origin+path+'act',data=b'{"action":"sync"}',headers={'X-App':state['token'],'Content-Type':'application/json','Cookie':cookie})
-                          try:
-                              with op.open(q,timeout=15) as ans: print('CACHE sync',ans.status)
-                              for _ in range(16):
-                                  time.sleep(5)
-                                  state=snapshot()
-                                  if not state['busy']:break
-                          except urllib.error.HTTPError as err:print("CACHE HTTP",err.code)
-                          summary(state)
+                  code=re.fullmatch(r'조회 중단 · HTTP ([1-5][0-9]{2})',str(state.get('status','')))
+                  print('CACHE last HTTP',code.group(1) if code else 'none')
+                  print('CACHE sync limit',state.get("aftersync",0)>time.time())
+                  print('CACHE prior sync','aftersync' in state)
+                  print('CACHE prior history','afterhistory' in state)
+                  print('CACHE cached',bool(state.get("fees")),bool(state.get("visits")),bool(state.get("connected")))
+                  print('CACHE fav empty', '0/0건' in str(state.get('status')))
+                  print('CACHE response flags',bool(state.get('busy')),bool(state.get("policy")),bool(state.get("manual_reports")))
               finally:
                   sock.close()
           main()
