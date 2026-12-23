@@ -1,0 +1,277 @@
+name: Enable and verify Y700 beamforming with explicit display wake and sleep
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-beam-enable-sleep-2-7-44.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.44\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  # Talk only to the already paired, serial-verified tablet through Atlas.
+                  adb_protocol = 'set -e; exec 3<>"/dev/tcp/$1/5037"; send(){ LC_ALL=C printf "%04x%s" "${#1}" "$1" >&3; IFS= read -r -N 4 -t 8 result <&3; test "$result" = OKAY; }; send "host:transport:$2"; send "shell:$3"; timeout 25 cat <&3'
+                  def sh(command, timeout=32):
+                      line="bash -c "+shlex.quote(adb_protocol)+" _ "+" ".join(shlex.quote(v) for v in (host,adb_serial,command))
+                      # Shell function needs no extra ; around its body and must remain one terminal line.
+                      ans=run(line,timeout)
+                      return ans.split("\n",1)[-1]
+                  pkg="local.y700.googlevoice"
+                  base_component=pkg+"/local.y700.sensevoice."
+                  settings=base_component+"DirectVoiceActivity"
+                  entry=base_component+"MainActivity"
+                  dump="/data/local/tmp/y700-beam-ui-"+os.environ["GITHUB_RUN_ID"]+".xml"
+                  assert re.fullmatch(r"/data/local/tmp/y700-beam-ui-[0-9]+\.xml",dump)
+                  def focus():
+                      rows=[l for l in sh("dumpsys window | grep -F mCurrentFocus=").splitlines() if re.match(r"^\s*mCurrentFocus=",l)]
+                      return rows[-1] if rows else ""
+                  def asleep():
+                      pwr=sh("dumpsys power | grep -E 'mWakefulness=|mInteractive=|Display Power: state='")
+                      rows="\n".join(l for l in pwr.splitlines() if re.match(r"^\s*(mWakefulness=|mInteractive=|Display Power: state=)",l))
+                      ds=sh("dumpsys display | grep -E 'mDisplayState=|mCommittedState=|mHardwareDisplayState=' | head -14")
+                      panels=re.findall(r'm(?:DisplayState|CommittedState|HardwareDisplayState)=(?:OFF|ON|DOZE_SUSPEND|DOZE|UNKNOWN)\b', "\n".join(l for l in ds.splitlines() if "dumpsys" not in l))
+                      return ("Display Power: state=OFF" in rows or any(x.endswith("=OFF") for x in panels)) and not any(x in rows for x in ("mWakefulness=Awake","mInteractive=true","Display Power: state=ON"))
+                  def sleep_screen():
+                      for i in range(3):
+                          if asleep():return True
+                          sh("input keyevent KEYCODE_SLEEP")
+                          time.sleep(1.2)
+                      return asleep()
+                  def open_settings():
+                      # KEYCODE_WAKEUP is idempotent; do not mistake Lenovo's Dozing for awake.
+                      sh("input keyevent KEYCODE_WAKEUP")
+                      time.sleep(1.5)
+                      sh("wm dismiss-keyguard")
+                      start=sh("am start -W -n "+settings)
+                      print("SETTINGS_INTENT_STATUS", "ok" if re.search(r"(?m)^\s*Status:\s*ok\b",start) else "unknown",flush=True)
+                      for i in range(3):
+                          f=focus()
+                          if settings in f:return
+                          time.sleep(.65)
+                      print("SETTINGS_FOCUS_CHECK","fotoo" if "com.bo.fotoo" in focus() else "not_settings",flush=True)
+                      raise RuntimeError("Settings is not foreground; no blind input")
+                  from html import unescape
+                  def nodes():
+                      sh("rm -f "+dump+"; uiautomator dump "+dump+" >/dev/null 2>&1",32)
+                      s=sh("sed 's/></>\\n</g' "+dump+" | grep -F 'package=\""+pkg+"\"' | grep -E 'android.widget.(ScrollView|Spinner|CheckedTextView|Button|TextView|ListView)' | tail -70")
+                      found=[]
+                      for n in re.findall(r'(<node\s+[^>]*>)',s):
+                          a=dict(re.findall(r'([-\w]+)="([^"]*)"',n))
+                          if a.get("package")!=pkg:continue
+                          bounds=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",a.get("bounds",""))
+                          if bounds:found.append((unescape(a.get("text","")),a.get("class",""),tuple(map(int,bounds.groups()))))
+                      return found
+                  def locate(pred,tries=10):
+                      for _ in range(tries):
+                          q=nodes()
+                          matches=[n for n in q if pred(n)]
+                          if matches:return matches[0]
+                          if settings not in focus():raise RuntimeError("Lost settings foreground")
+                          scroll=next((n for n in q if n[1]=="android.widget.ScrollView"),None)
+                          if not scroll:raise RuntimeError("Settings list not found")
+                          l,t,r,b=scroll[2]
+                          x=(l+r)//2
+                          sh("input swipe %d %d %d %d 360"%(x,int(t+.76*(b-t)),x,int(t+.45*(b-t))))
+                      raise RuntimeError("Requested setting not visible")
+                  def tap(n):
+                      l,t,r,b=n[2]
+                      assert r>l and b>t
+                      sh("input tap %d %d"%((l+r)//2,(t+b)//2))
+                      time.sleep(.3)
+                  normal="모노 잡음 억제 · 빔포밍 끔"
+                  beam="정면 빔포밍 켜기 · 48kHz 내장 마이크"
+                  profiles={normal,"기존 입력","스테레오 채널 검증 + 잡음 억제 · 선택",beam}
+                  trial_default="기본 음성인식 모노"
+                  trial_beam="정면 빔포밍 · 시험"
+                  def pick(selected,desired):
+                      if selected[0]==desired:return
+                      tap(selected)
+                      match=next((n for n in nodes() if n[0]==desired),None)
+                      if not match:raise RuntimeError("Expected option absent in spinner")
+                      tap(match)
+                      if not any(n[0]==desired for n in nodes()):raise RuntimeError("Selected option not read back")
+                  def posix_time():
+                      return int(next(l.strip() for l in sh("date +%s").splitlines() if l.strip().isdigit()))
+                  def restore_frame():
+                      # Same normal app launcher; it reads existing settings, never alters other toggles.
+                      sh("am start -W -n "+entry)
+                      time.sleep(1.7)
+                      if "com.bo.fotoo" in focus():
+                          print("FOTOO_FOREGROUND_VERIFIED",flush=True)
+                      elif settings in focus():
+                          sh("input keyevent KEYCODE_BACK")
+                          print("FOTOO_EXISTING_SETTINGS_NOT_CHANGED",flush=True)
+                  ready=False
+                  stable=False
+                  original=None
+                  changed=False
+                  display_off=False
+                  start_ts=0
+                  try:
+                      assert any(x.strip()==expected for x in sh("getprop ro.serialno").splitlines()),"Wrong tablet transport"
+                      print("VERIFIED_2_7_44_UI",flush=True)
+                      open_settings()
+                      selected=locate(lambda n:n[0] in profiles)
+                      original=selected[0]
+                      changed=original!=beam
+                      pick(selected,beam)
+                      print("BEAMFORMING_SETTING_ON_READBACK",flush=True)
+                      trial=locate(lambda n:n[0] in (trial_default,trial_beam))
+                      pick(trial,trial_beam)
+                      button=locate(lambda n:n[0]=="호출어 시험 · 20초" and n[1]=="android.widget.Button")
+                      start_ts=posix_time()
+                      tap(button)
+                      # Lower the display's on-time. The silent wake test runs in a foreground service.
+                      restore_frame()
+                      display_off=sleep_screen()
+                      print("SCREEN_OFF_DURING_TEST",display_off,flush=True)
+                      for _ in range(10):
+                          time.sleep(2)
+                          log=sh("logcat -d -v epoch -s Y700AFE:I | grep -E 'AFE_(ROUTE_READY|STREAM_STABLE|FALLBACK|START_RETRY)' | tail -25")
+                          for l in log.splitlines():
+                              m=re.match(r"^\s*(\d{9,})\.\d+.+?(AFE_[A-Z_]+ .*?)\s*$",l)
+                              if not m or int(m[1])<start_ts-1:continue
+                              event=m[2]
+                              if re.fullmatch(r"AFE_ROUTE_READY route=beamform_raw attempt=[12] source=9 channels=2 rate=48000",event):
+                                  if not ready:print(event,flush=True)
+                                  ready=True
+                              if re.fullmatch(r"AFE_STREAM_STABLE route=beamform_raw valid_frames=600 signal_seen=(true|false) input_hz=48000",event):
+                                  if not stable:print(event,flush=True)
+                                  stable=True
+                          if ready and stable:break
+                      if not (ready and stable) and changed:
+                          open_settings()
+                          pick(locate(lambda n:n[0] in profiles),original)
+                          changed=False
+                          print("ORIGINAL_VOICE_PROFILE_RESTORED",flush=True)
+                          restore_frame()
+                  except Exception as exc:
+                      print("SILENT_UI_CHECK_INCOMPLETE",type(exc).__name__,__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno,flush=True)
+                      if original is not None and changed:
+                          try:
+                              open_settings()
+                              pick(locate(lambda n:n[0] in profiles),original)
+                              changed=False
+                              print("ORIGINAL_VOICE_PROFILE_RESTORED",flush=True)
+                              restore_frame()
+                          except Exception:print("VOICE_PROFILE_RESTORE_NOT_VERIFIED",flush=True)
+                  finally:
+                      try:sh("rm -f "+dump)
+                      except Exception:pass
+                      try:display_off=sleep_screen()
+                      except Exception:display_off=False
+                      print("SCREEN_OFF_FINAL_VERIFIED",display_off,flush=True)
+                  print("RESULT",json.dumps({"ready":ready,"stable":stable,"screen_off":display_off,"beam_selected":(ready and stable) or (original==beam)}),flush=True)
+                  assert display_off,"Final display off not verified"
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
