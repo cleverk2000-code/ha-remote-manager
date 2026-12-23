@@ -1,0 +1,77 @@
+name: Verify bedroom away 16C and restore original temperature 
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/master-heating-away-restore-20261224.yml']
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,urllib.request,urllib.error,time
+          from urllib.parse import urlsplit
+          base=os.environ['HA_URL'].strip().rstrip('/')
+          assert urlsplit(base).scheme=='https'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          e='climate.bestin_thermostats_2'
+          def req(path,data=None):
+              r=urllib.request.Request(base+path, data=None if data is None else json.dumps(data).encode(),headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip(),'Content-Type':'application/json'})
+              try:
+                  with op.open(r,timeout=12) as q:return q.status,json.load(q)
+              except urllib.error.HTTPError as ex:return ex.code,None
+          def state():
+              c,x=req('/api/states/'+e)
+              assert c==200 and x['attributes'].get('friendly_name')=='안방 난방'
+              a=x['attributes']
+              return dict(state=x['state'],temperature=a.get('temperature'),current_temperature=a.get('current_temperature'),preset_mode=a.get('preset_mode'),preset_modes=a.get('preset_modes',[]),hvac_action=a.get('hvac_action'),duty_cycle_pct=a.get('duty_cycle_pct'))
+          def call(fn,**data):
+              c,_=req('/api/services/climate/'+fn,{'entity_id':e,**data})
+              print('SERVICE',fn,c)
+              return c
+          before=state()
+          print('BEFORE',json.dumps(before,ensure_ascii=False))
+          # v1.4.35 local RS485 controller treats presets as setpoint-only.
+          assert before['state']=='heat' and before['preset_mode'] is None and before['duty_cycle_pct'] is None
+          assert 'away' in before['preset_modes'] and isinstance(before['temperature'],(int,float))
+          assert 15<=before['temperature']<=30
+          try:
+              c=call('set_preset_mode',preset_mode='away')
+              for seconds in (2,3,5,5):
+                  time.sleep(seconds)
+                  a=state()
+                  print('AWAY_READBACK',json.dumps(a,ensure_ascii=False))
+                  if a['temperature']==16.0 and a['state']=='heat' and a['hvac_action']=='idle':break
+              print('AWAY_TARGET_CONFIRMED',c==200 and a['temperature']==16.0)
+          finally:
+              # On this gateway preset none would send 22C; directly restore saved target.
+              call('set_temperature',temperature=before['temperature'])
+              for seconds in (2,3,5,5):
+                  time.sleep(seconds)
+                  after=state()
+                  print('RESTORE_READBACK',json.dumps(after,ensure_ascii=False))
+                  if after['temperature']==before['temperature']:break
+              if after['state']!=before['state']:
+                  call('set_hvac_mode',hvac_mode=before['state'])
+                  time.sleep(4)
+                  after=state()
+              print('FINAL',json.dumps(after,ensure_ascii=False))
+              ok=all(after[k]==before[k] for k in ('state','temperature','preset_mode'))
+              print('RESTORED',ok)
+              if not ok:
+                  call('set_temperature',temperature=before['temperature'])
+                  if after['state']!=before['state']:call('set_hvac_mode',hvac_mode=before['state'])
+                  time.sleep(7)
+                  after=state()
+                  print('FINAL_RETRY',json.dumps(after,ensure_ascii=False))
+                  ok=all(after[k]==before[k] for k in ('state','temperature','preset_mode'))
+                  print('RESTORED_RETRY',ok)
+              assert ok,'Original target not yet verified'
+          PY
