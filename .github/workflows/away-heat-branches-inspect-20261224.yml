@@ -1,0 +1,53 @@
+name: Read exact existing heating-only automation branches
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/away-heat-branches-inspect-20261224.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,urllib.request,urllib.error,hashlib,re
+          from urllib.parse import urlsplit
+          base=os.environ['HA_URL'].strip().rstrip('/')
+          assert urlsplit(base).scheme=='https'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def req(path):
+              r=urllib.request.Request(base+path,headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip()})
+              with op.open(r,timeout=15) as q:return json.load(q)
+          c=req('/api/config/automation/config/1794581479489')
+          print('HASH',hashlib.sha256(json.dumps(c,sort_keys=True,ensure_ascii=False).encode()).hexdigest())
+          acts=c['actions']
+          def out(label,v):print(label,json.dumps(v,ensure_ascii=False))
+          out('DEPART_HEAT',acts[5]['then'][3])
+          out('DEPART_RETRY',acts[5]['then'][7])
+          for i,node in enumerate(acts[5]['then']):
+              raw=json.dumps(node,ensure_ascii=False)
+              if i not in (3,7) and re.search('heating_|heat_|thermostat|climate\\.',raw):
+                  out('DEPART_RELATED_'+str(i),node)
+          # Heating snapshot, not any unrelated secrets or household messages
+          for i,node in enumerate(acts[4]['choose']):
+              if 'new_snapshot' in json.dumps(node,ensure_ascii=False):
+                  for j,x in enumerate(node['sequence']):
+                      if 'variables' in x:
+                          variables={k:v for k,v in x['variables'].items() if re.search('heating|thermostat|snapshot|climate|room',k,re.I) or re.search('climate\\.',str(v))}
+                          if variables:out('SNAPSHOT_VARIABLE_'+str(j),variables)
+          out('RETURN_HEAT',acts[6]['then'][6]['parallel'][0])
+          h=req('/api/config/automation/config/1794131877514')
+          for key in ('conditions','condition'):
+              if key in h:
+                  out('SCHEDULE_CONDITIONS',h[key])
+          for i,node in enumerate(h.get('actions',[])[:6]):
+              raw=json.dumps(node,ensure_ascii=False)
+              if 'away' in raw or 'oecul' in raw or '외출' in raw:
+                  out('SCHEDULE_AWAY_GUARD_'+str(i),node)
+          PY
