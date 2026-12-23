@@ -1,0 +1,108 @@
+name: Install verified Y700 2.7.44
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-install-2-7-44.yml']
+permissions:
+  contents: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Check exact release and model assets, install via existing HA service
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -u - <<'PY'
+          import hashlib,io,json,os,re,sys,time,urllib.request,urllib.error,zipfile
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          def main():
+              version="2.7.44"
+              commit="bb52a26a4fedf1055680377a1acc85d3bb51bed4"
+              repo="cleverk2000-code/y700-voice-ha-apk"
+              relurl="https://api.github.com/repos/"+repo+"/releases/tags/google-v"+version
+              # Wait for the already authorized, separately running signed release build.
+              for attempt in range(48):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(relurl,headers={"User-Agent":"Y700-release-check","Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"}),timeout=30) as response:
+                          rel=json.load(response)
+                      break
+                  except urllib.error.HTTPError as exc:
+                      if exc.code!=404 or attempt==47: raise
+                      time.sleep(15)
+              assert rel["target_commitish"]==commit and not rel["draft"] and not rel["prerelease"],"Unexpected release"
+              print("EXACT_RELEASE_METADATA_VERIFIED")
+              name="Y700-GoogleVoice-"+version+".apk"
+              asset=next(a for a in rel["assets"] if a["name"]==name)
+              assert asset["state"]=="uploaded" and re.fullmatch(r"sha256:[a-f0-9]{64}",asset.get("digest") or ""), "Missing signed asset digest"
+              url="https://github.com/"+repo+"/releases/download/google-v"+version+"/"+name
+              assert asset["browser_download_url"]==url
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"Y700-release-check"}),timeout=90) as response:
+                      apk=response.read(70000001)
+              except urllib.error.URLError as exc:
+                  print("PUBLIC_ASSET_CHECK_UNAVAILABLE",getattr(exc,"code",type(exc).__name__))
+                  apk=None
+              if apk is not None:
+                  assert len(apk)==asset["size"] and len(apk)<70000000
+                  assert "sha256:"+hashlib.sha256(apk).hexdigest()==asset["digest"]
+                  with zipfile.ZipFile(io.BytesIO(apk)) as z:
+                      assert "lib/arm64-v8a/liby700voiceafe.so" in z.namelist()
+                      assert "assets/third_party/SpeexDSP-COPYING.txt" in z.namelist()
+                      print("NATIVE_AFE_AND_LICENSE_PACKAGED")
+                      for name,digest in {
+                          "ariya-weights-v1.bin":"46e182a6ea3bdda4bbcae929f8e53a545cfa4579f9aef9cccd4664bdae668e33",
+                          "ariya-mel.tflite":"96fa0adccb6e8cf95cb14465409a1a2898ee4a96a85bb9ed3c7eb0e68bf163e8",
+                          "ariya-embedding.tflite":"c0aea21eb84a4ce90a08c870da41b7a7173b45269e6a3207c71d67c40f3a59d8"
+                      }.items():
+                          assert hashlib.sha256(z.read(("assets/wake-models/" if name.endswith(".bin") else "assets/wake-ko/")+name)).hexdigest()==digest
+                  print("EXACT_SIGNED_RELEASE_AND_THREE_MODEL_ASSETS_VERIFIED")
+              else:
+                  print("USING_EXISTING_HA_SIGNED_RELEASE_SHA256_INSTALLER")
+              origin=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and origin.scheme=="https" and origin.hostname and not (origin.username or origin.password or origin.query or origin.fragment) and origin.path in ("","/")
+              root="https://"+origin.netloc
+              expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+              op=urllib.request.build_opener(NoRedirect())
+              def ha(service,payload,timeout=35):
+                  req=urllib.request.Request(root+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=timeout) as res:
+                      return json.load(res)["service_response"]
+              def status():
+                  st=ha("status",{})
+                  assert st.get("hardware_serial")==expected and st.get("model")=="TB320FC","Unexpected device"
+                  return st["slideshow"]
+              before=status()
+              assert re.fullmatch(r"versionName=2\.\d+\.\d+",before) and tuple(map(int,before.split("=")[1].split(".")))<=(2,7,44),"Unexpected version"
+              print("VERIFIED_BEFORE",before)
+              if before!="versionName="+version:
+                  try:
+                      result=ha("install_apk",{"version":version,"confirm":True},180)
+                      assert result.get("installed") and result.get("version_requested")==version
+                      assert result.get("sha256") in (asset["digest"],asset["digest"].removeprefix("sha256:"))
+                      print("SIGNED_INSTALL_OK")
+                  except (TimeoutError,urllib.error.URLError) as exc:
+                      if getattr(exc,"code",None) in (401,403,404):raise
+                      print("INSTALL_RESPONSE_UNCERTAIN_VERIFYING")
+              for attempt in range(5):
+                  if status()=="versionName="+version:
+                      print("INSTALLED_VERSION_VERIFIED",version)
+                      break
+                  time.sleep(5)
+              else:raise RuntimeError("Installation not verified")
+              print("READY_FOR_SILENT_UI_CHECK")
+          try: main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              sys.exit(1)
+          PY
