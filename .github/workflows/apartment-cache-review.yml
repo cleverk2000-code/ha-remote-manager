@@ -1,4 +1,4 @@
-name: Review HA apartment cache only
+name: Verify updated apartment and perform one billing request
 on:
   push:
     branches: [main]
@@ -10,7 +10,7 @@ concurrency:
 jobs:
   configure:
     runs-on: ubuntu-latest
-    timeout-minutes: 14
+    timeout-minutes: 19
     steps:
       - run: python -m pip install --quiet websocket-client==1.8.0
       - env:
@@ -61,16 +61,56 @@ jobs:
                   print('CACHE version',info.get('version'),info.get('state'))
                   path,cookie=connect_ingress(slug,info)
                   req=urllib.request.Request(origin+path+'state',headers={'Cookie':cookie})
-                  with op.open(req,timeout=15) as r:
-                      state=json.load(r)
-                  print('CACHE available relogin',bool(state.get('stored')))
-                  print('CACHE remaining',max(0,int(state.get('aftersync',0)-time.time())))
-                  print('CACHE sync limit',state.get("aftersync",0)>time.time())
-                  print('CACHE prior sync','aftersync' in state)
-                  print('CACHE prior history','afterhistory' in state)
-                  print('CACHE cached',bool(state.get("fees")),bool(state.get("visits")),bool(state.get("connected")))
-                  print('CACHE fav empty', '0/0건' in str(state.get('status')))
-                  print('CACHE response flags',bool(state.get('busy')),bool(state.get("policy")),bool(state.get("manual_reports")))
+                  def snapshot():
+                      with op.open(req,timeout=15) as ans:return json.load(ans)
+                  for attempt in range(7):
+                      try:
+                          state=snapshot()
+                          break
+                      except urllib.error.HTTPError as e:
+                          print('CACHE HA state HTTP',e.code)
+                          if e.code not in (502,503,504) or attempt==6:
+                              raise RuntimeError('HA app ingress unavailable') from None
+                          time.sleep(5)
+                  print('CACHE connected before',bool(state.get('connected')),bool(state.get('stored')),bool(state.get('visits')))
+                  assert info.get('version')=='1.2.1' and not state.get('busy')
+                  assert os.environ.get('GITHUB_RUN_ATTEMPT')=='1'
+                  def invoke(action):
+                      state=snapshot()
+                      assert not state.get('busy')
+                      q=urllib.request.Request(origin+path+'act',data=json.dumps(dict(action=action)).encode(),headers={'Cookie':cookie,'Content-Type':'application/json','X-App':state['token']})
+                      try:
+                          with op.open(q,timeout=15) as ans:assert ans.status==200
+                      except urllib.error.HTTPError as err:
+                          print('CACHE HA act HTTP',err.code)
+                          raise RuntimeError('HA declined action') from None
+                      for _ in range(18):
+                          time.sleep(2)
+                          state=snapshot()
+                          if not state.get('busy'):return state
+                      raise RuntimeError('action timeout')
+                  if not state.get('connected') and not state.get('summaryAttempt'):
+                      assert state.get('stored')
+                      delay=max(0,int(state.get('loginAfter',0)-time.time())+2)
+                      assert delay<=65
+                      if delay:time.sleep(delay)
+                      state=invoke('login')
+                  print('CACHE connected',bool(state.get('connected')))
+                  if state.get('connected') and not state.get('summaryAttempt'):
+                      delay=max(0,int(state.get('aftersync',0)-time.time())+2)
+                      assert delay<=910
+                      if delay:
+                          print('CACHE waiting cooldown',delay)
+                          time.sleep(delay)
+                      state=invoke('summary-test')
+                  report=state.get('summaryCheck',{})
+                  print('CACHE result',report.get('shape'),report.get('month'),report.get('total'),report.get('due'))
+                  print('CACHE fields',report.get('fields'))
+                  print('CACHE present',report.get('present'),report.get('energy'))
+                  code=re.fullmatch(r'조회 중단 · HTTP ([1-5][0-9]{2})',str(state.get('status','')))
+                  print('CACHE http error',code.group(1) if code else 'none')
+                  print('CACHE summary status',bool(report),bool(state.get('connected')),bool(state.get('fees')),bool(state.get('summaryAttempt')),bool(state.get('visits')))
+                  if not report:print('CACHE failure',next((k for k in ['인증','요청 제한','연결','형식','서버에서 요청','로그인'] if k in str(state.get('status',''))),'other'))
               finally:
                   sock.close()
           main()
