@@ -1,0 +1,28 @@
+name: Inspect remaining elevator test heating action
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/elevator-heating-off-inspect-20261224.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,urllib.request
+          from urllib.parse import urlsplit
+          base=os.environ['HA_URL'].strip().rstrip('/')
+          assert urlsplit(base).scheme=='https'
+          def req(path):
+              r=urllib.request.Request(base+path,headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip()})
+              with urllib.request.urlopen(r,timeout=15) as q:return json.load(q)
+          c=req('/api/config/automation/config/1796488471400')
+          print('HEAT_ACTION',json.dumps(c['actions'][3],ensure_ascii=False))
+          for t in c.get('triggers',[]):
+              print('TRIGGER',json.dumps({k:v for k,v in t.items() if k in ('trigger','platform','entity_id','id','to','from','event_type')},ensure_ascii=False))
+          print('ENABLED_ACTIVE',[(x['state'],x['attributes'].get('current',0)) for x in req('/api/states') if x['entity_id'].startswith('automation.') and str(x['attributes'].get('id'))=='1796488471400'])
+          PY
