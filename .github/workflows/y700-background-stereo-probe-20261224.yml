@@ -1,0 +1,397 @@
+name: Test Y700 48kHz microphone foreground-service routes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-background-stereo-probe-20261224.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - name: Build temporary isolated microphone test app
+        run: |
+          set -eu
+          mkdir -p /tmp/y700-probe/classes /tmp/y700-probe/dex
+          cd /tmp/y700-probe
+          cat > MicProbe.java <<'JAVA'
+          package local.y700.micprobe.bgstereo20261224;
+          import android.content.Context;
+          import android.media.*;
+          import android.media.audiofx.AcousticEchoCanceler;
+          import android.media.audiofx.AudioEffect;
+          import android.media.audiofx.AutomaticGainControl;
+          import android.media.audiofx.NoiseSuppressor;
+          import android.os.*;
+          import android.util.Pair;
+          import java.util.*;
+          
+          public final class MicProbe {
+            static final StringBuilder REPORT = new StringBuilder();
+            static final long READ_MS = 1280;
+            static final int RATE = 48000;
+            static final int WARMUP_FRAMES = 7680;
+            static final double GAIN5 = Math.pow(10.0,5.0/20.0);
+            static void out(String s) {
+              REPORT.append("MIC_PROBE ").append(s).append("\n");
+              android.util.Log.i("Y700MicProbe", "MIC_PROBE "+s);
+            }
+            static String effectNames(List<AudioEffect.Descriptor> effects) {
+              if (effects==null || effects.isEmpty()) return "none";
+              SortedSet<String> names=new TreeSet<>();
+              int others=0;
+              for (AudioEffect.Descriptor e:effects) {
+                if (e==null) continue;
+                if(AudioEffect.EFFECT_TYPE_AEC.equals(e.type))names.add("AEC");
+                else if(AudioEffect.EFFECT_TYPE_NS.equals(e.type))names.add("NS");
+                else if(AudioEffect.EFFECT_TYPE_AGC.equals(e.type))names.add("AGC");
+                else others++;
+              }
+              if(others>0)names.add("other:"+others);
+              return names.isEmpty()?"none":String.join(",",names);
+            }
+            static void cfg(AudioRecord a,String label) {
+              AudioDeviceInfo d=a.getRoutedDevice();
+              if(d!=null)out(label+" routed_type="+d.getType());
+              try {
+                List<MicrophoneInfo> mics=a.getActiveMicrophones();
+                out(label+" active_mic_count="+mics.size());
+                for(MicrophoneInfo m:mics){
+                  StringBuilder map=new StringBuilder();
+                  for(Pair<Integer,Integer> p:m.getChannelMapping())map.append(p.first).append(":").append(p.second).append(",");
+                  out(label+" mic="+m.getId()+" group="+m.getGroup()+" index="+m.getIndexInTheGroup()+" map="+map);
+                }
+              }catch(Exception e){out(label+" mic_query_error="+e.getClass().getSimpleName());}
+              try {
+                AudioRecordingConfiguration c=a.getActiveRecordingConfiguration();
+                if(c==null){out(label+" config_unavailable");return;}
+                AudioFormat client=c.getClientFormat(),device=c.getFormat();
+                out(label+" silenced="+c.isClientSilenced()+" requested_source="+c.getClientAudioSource()+" device_source="+c.getAudioSource()
+                  +" client_channels="+client.getChannelCount()+" device_channels="+device.getChannelCount()
+                  +" client_rate="+client.getSampleRate()+" device_rate="+device.getSampleRate()
+                  +" client_mask=0x"+Integer.toHexString(client.getChannelMask())
+                  +" device_mask=0x"+Integer.toHexString(device.getChannelMask())+" client_index_mask=0x"+Integer.toHexString(client.getChannelIndexMask())+" device_index_mask=0x"+Integer.toHexString(device.getChannelIndexMask()));
+                out(label+" reported_client_effects="+effectNames(c.getClientEffects())
+                  +" reported_device_effects="+effectNames(c.getEffects()));
+              }catch(Exception e){out(label+" config_error="+e.getClass().getSimpleName());}
+            }
+          
+            static final class InputSummary {
+              long seen=0,frames=0,bothEqual=0;
+              final int channels;
+              final long[] rawSaturated, hypotheticalGain5;
+              final int[] peak;
+              final double[] sum,squares;
+              double cross=0;
+              InputSummary(int c){
+                channels=c;
+                rawSaturated=new long[c];hypotheticalGain5=new long[c];peak=new int[c];sum=new double[c];squares=new double[c];
+              }
+              void add(short[] b,int got){
+                if(got%channels!=0)return;
+                for(int i=0;i+channels<=got;i+=channels){
+                  if(++seen<=WARMUP_FRAMES)continue;
+                  frames++;
+                  for(int ch=0;ch<channels;ch++){
+                    int x=b[i+ch];sum[ch]+=x;squares[ch]+=(double)x*x;
+                    peak[ch]=Math.max(peak[ch],Math.abs(x));
+                    if(x==32767||x==-32768)rawSaturated[ch]++;
+                    long scaled=Math.round(x*GAIN5);
+                    if(scaled>32767||scaled<-32768)hypotheticalGain5[ch]++;
+                  }
+                  if(channels==2){
+                    cross+=(double)b[i]*b[i+1];
+                    if(b[i]==b[i+1])bothEqual++;
+                  }
+                }
+              }
+              void report(String label){
+                if(frames==0){out(label+" no_usable_frames");return;}
+                for(int i=0;i<channels;i++){
+                  double rms=Math.sqrt(squares[i]/frames);
+                  double rmsDb=rms>0?20*Math.log10(rms/32768.0):Double.NEGATIVE_INFINITY;
+                  out(String.format(Locale.US,"%s channel=%d frames=%d rms=%.2f rms_dbfs=%.2f peak=%d raw_saturated=%d predicted_plus5_clipped=%d",
+                    label,i,frames,rms,rmsDb,peak[i],rawSaturated[i],hypotheticalGain5[i]));
+                }
+                if(channels==2){
+                  double vx=squares[0]-sum[0]*sum[0]/frames,vy=squares[1]-sum[1]*sum[1]/frames;
+                  double corr=vx>0&&vy>0?(cross-sum[0]*sum[1]/frames)/Math.sqrt(vx*vy):Double.NaN;
+                  out(String.format(Locale.US,"%s stereo_corr=%.6f identical_samples_pct=%.2f",label,corr,100.0*bothEqual/frames));
+                }
+              }
+            }
+            static void one(Context ctx,int source,int mask,boolean index,String label){
+              AudioRecord a=null;
+              short[] b=null;
+              try{
+                int n=AudioRecord.getMinBufferSize(RATE,index?AudioFormat.CHANNEL_IN_STEREO:mask,AudioFormat.ENCODING_PCM_16BIT);
+                if(n<=0){out(label+" unsupported_min_buffer="+n);return;}
+                AudioFormat.Builder fmt=new AudioFormat.Builder().setSampleRate(RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT);
+                if(index)fmt.setChannelIndexMask(mask); else fmt.setChannelMask(mask);
+                AudioRecord.Builder builder=new AudioRecord.Builder().setAudioSource(source)
+                  .setAudioFormat(fmt.build())
+                  .setBufferSizeInBytes(Math.max(n*2,4096));
+                if(Build.VERSION.SDK_INT>=31)builder.setContext(ctx);
+                a=builder.build();
+                if(a.getState()!=AudioRecord.STATE_INITIALIZED){out(label+" uninitialized");return;}
+                a.startRecording();
+                int channels=a.getChannelCount();
+                out(label+" state="+a.getRecordingState()+" channels="+channels+" rate="+a.getSampleRate());
+                if(channels<1||channels>2||a.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING)return;
+                InputSummary summary=new InputSummary(channels);
+                b=new short[channels*960];
+                long deadline=SystemClock.elapsedRealtime()+READ_MS;
+                while(SystemClock.elapsedRealtime()<deadline){
+                  int got=a.read(b,0,b.length,AudioRecord.READ_NON_BLOCKING);
+                  if(got<0){out(label+" read_error="+got);break;}
+                  if(got==0){SystemClock.sleep(10);continue;}
+                  summary.add(b,got);
+                  Arrays.fill(b,(short)0);
+                }
+                cfg(a,label);summary.report(label);
+              }catch(RuntimeException e){out(label+" error="+e.getClass().getSimpleName());}
+              finally{
+                if(b!=null)Arrays.fill(b,(short)0);
+                if(a!=null){try{a.stop();}catch(RuntimeException ignored){}a.release();}
+              }
+            }
+            public static void runAll(Context context){
+              AudioManager manager=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
+              out("app_context_ready sdk="+Build.VERSION.SDK_INT+" audio_manager_mode_unchanged="+manager.getMode());
+              out("effect_available_aec="+AcousticEchoCanceler.isAvailable()+" effect_available_ns="+NoiseSuppressor.isAvailable()
+                +" effect_available_agc="+AutomaticGainControl.isAvailable()+" effects_not_forced=true");
+              out("unprocessed_supported="+manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED));
+              one(context,MediaRecorder.AudioSource.UNPROCESSED,AudioFormat.CHANNEL_IN_STEREO,false,"RAW_STEREO_48K_BG");
+              one(context,MediaRecorder.AudioSource.UNPROCESSED,0x3,true,"RAW_INDEX_48K_BG");
+              one(context,MediaRecorder.AudioSource.CAMCORDER,AudioFormat.CHANNEL_IN_STEREO,false,"CAM_STEREO_48K_BG");
+              one(context,MediaRecorder.AudioSource.VOICE_RECOGNITION,AudioFormat.CHANNEL_IN_STEREO,false,"VR_STEREO_48K_BG");
+              out("audio_manager_mode_after="+manager.getMode());
+              out("ALL_DONE");
+            }
+          }
+          JAVA
+          cat > ProbeActivity.java <<'JAVA'
+          package local.y700.micprobe.bgstereo20261224;
+          import android.app.Activity;
+          import android.os.Bundle;
+          public class ProbeActivity extends Activity {
+           @Override public void onCreate(Bundle b){super.onCreate(b);setShowWhenLocked(true);}
+          }
+          JAVA
+          cat > ProbeService.java <<'JAVA'
+          package local.y700.micprobe.bgstereo20261224;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ServiceInfo;
+          import android.os.*;
+          import java.util.concurrent.CountDownLatch;
+          public class ProbeService extends Service {
+            static final CountDownLatch READY = new CountDownLatch(1);
+            static volatile ProbeService instance;
+            @Override public void onCreate() {
+              super.onCreate();
+              NotificationManager nm=getSystemService(NotificationManager.class);
+              NotificationChannel c=new NotificationChannel("probe","Temporary silent microphone test",NotificationManager.IMPORTANCE_LOW);
+              c.setSound(null,null);
+              c.enableVibration(false);
+              nm.createNotificationChannel(c);
+              Notification n=new Notification.Builder(this,"probe").setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("Temporary microphone diagnostic").setOngoing(true).setOnlyAlertOnce(true).build();
+              startForeground(17,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+              instance=this;
+              READY.countDown();
+            }
+            @Override public IBinder onBind(Intent i){return null;}
+            @Override public void onDestroy(){instance=null;stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
+          }
+          JAVA
+          cat > ProbeInstrumentation.java <<'JAVA'
+          package local.y700.micprobe.bgstereo20261224;
+          import android.app.*;
+          import android.content.*;
+          import android.os.Bundle;
+          public class ProbeInstrumentation extends Instrumentation {
+           @Override public void onCreate(Bundle b){super.onCreate(b);start();}
+           @Override public void onStart(){
+             Activity a=null;
+             Bundle result=new Bundle();
+             String extra="";
+             try {
+                Intent i=new Intent(getTargetContext(),ProbeActivity.class);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                a=startActivitySync(i);
+                waitForIdleSync();
+                final Activity live=a;
+                runOnMainSync(()->live.startForegroundService(new Intent(live,ProbeService.class)));
+                if(!ProbeService.READY.await(8,java.util.concurrent.TimeUnit.SECONDS))throw new IllegalStateException();
+                final ProbeService svc=ProbeService.instance;
+                if(svc==null)throw new IllegalStateException();
+                runOnMainSync(()->live.finish());
+                a=null;
+                android.os.SystemClock.sleep(1600);
+                MicProbe.out("foreground_microphone_service_ready=true activity_finished="+live.isFinishing());
+                MicProbe.runAll(svc);
+                svc.stopSelf();
+             } catch(Throwable e){extra="MIC_PROBE instrumentation_error="+e.getClass().getSimpleName()+"\n";}
+             finally {
+                if(a!=null){final Activity fin=a;runOnMainSync(()->fin.finish());}
+                result.putString("stream","\n"+MicProbe.REPORT.toString()+extra);
+                finish(Activity.RESULT_OK,result);
+             }
+           }
+          }
+          JAVA
+          cat > AndroidManifest.xml <<'MANIFEST'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.y700.micprobe.bgstereo20261224" android:versionCode="1" android:versionName="1">
+            <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <application android:label="Y700 Capture Probe (temporary)" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:allowBackup="false" android:supportsRtl="true">
+              <service android:name=".ProbeService" android:exported="false" android:foregroundServiceType="microphone"/>
+              <activity android:name=".ProbeActivity" android:exported="false" android:excludeFromRecents="true"/>
+            </application>
+            <instrumentation android:name=".ProbeInstrumentation" android:targetPackage="local.y700.micprobe.bgstereo20261224" android:label="Silent mic test"/>
+          </manifest>
+          MANIFEST
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          android="$(find "$sdk/platforms" -maxdepth 2 -name android.jar | sort -V | tail -1)"
+          bt="$(dirname "$(find "$sdk/build-tools" -maxdepth 2 -name d8 -type f | sort -V | tail -1)")"
+          javac -source 8 -target 8 -cp "$android" -d classes MicProbe.java ProbeActivity.java ProbeService.java ProbeInstrumentation.java
+          "$bt/d8" --min-api 31 --lib "$android" --output dex $(find classes -name '*.class')
+          "$bt/aapt2" link -I "$android" --manifest AndroidManifest.xml -o unaligned.apk
+          zip -q -j unaligned.apk dex/classes.dex
+          "$bt/zipalign" -f 4 unaligned.apk aligned.apk
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore temp.p12 -storepass ProbeOnly123 -keypass ProbeOnly123 -alias probe -dname "CN=Temporary microphone diagnostic" -keyalg RSA -keysize 2048 -validity 2 >/dev/null 2>&1
+          "$bt/apksigner" sign --ks temp.p12 --ks-pass pass:ProbeOnly123 --key-pass pass:ProbeOnly123 --out probe.apk aligned.apk
+          "$bt/apksigner" verify probe.apk
+          test -s probe.apk
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.43\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  src="#!/bin/sh\nset -eu\nserial=\"$1\"\nhost=\"$2\"\nexpect=\"$3\"\npkg=local.y700.micprobe.bgstereo20261224\ninstalled=0\nwoke=0\ndir=\"\"\nsh_y(){\n  bash -c '\n    set -e\n    exec 3<>\"/dev/tcp/$1/5037\"\n    send(){\n      LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3\n      IFS= read -r -N 4 -t 10 result <&3\n      test \"$result\" = OKAY\n    }\n    send \"host:transport:$2\"\n    send \"shell:$3\"\n    timeout 75 cat <&3\n  ' _ \"$host\" \"$serial\" \"$*\"\n}\nwake_state(){\n  if sh_y dumpsys audio | grep -Eq 'source client=VOICE_RECOGNITION.*pack:local.y700.googlevoice'; then\n    printf '%s\\n' \"MIC_PROBE slideshow_wake_$1=voice_recognition\"\n  else\n    printf '%s\\n' \"MIC_PROBE slideshow_wake_$1=not_observed\"\n  fi\n}\ncleanup(){\n  if [ \"$installed\" = 1 ]; then\n    sh_y pm uninstall \"$pkg\" >/dev/null 2>&1 || true\n    if sh_y pm path \"$pkg\" | grep -q '^package:'; then printf 'MIC_PROBE cleanup_package_failed\\n'; else printf 'MIC_PROBE cleanup_package_removed\\n'; fi\n  fi\n  if [ -n \"$dir\" ]; then\n    sh_y rm -f \"$dir/probe.apk\" >/dev/null 2>&1 || true\n    sh_y rmdir \"$dir\" >/dev/null 2>&1 || true\n  fi\n  if [ \"$woke\" = 1 ]; then sh_y input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true; fi\n}\ntrap cleanup EXIT\ntest \"$(sh_y getprop ro.serialno | tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model | tr -d '\\r\\n')\" = \"TB320FC\"\nprintf '%s\\n' MIC_DEVICE_VERIFIED\nif sh_y pm path \"$pkg\" | grep -q '^package:'; then printf 'MIC_PROBE unexpected_existing_package\\n'; exit 1; fi\nwake_state before\nif sh_y dumpsys power | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON'; then original=on; else original=off; fi\ndir=\"$(sh_y 'mktemp -d /data/local/tmp/y700-mic2.XXXXXX' | tr -d '\\r\\n')\"\nprintf '%s\\n' \"$dir\" | grep -Eq '^/data/local/tmp/y700-mic2\\.[A-Za-z0-9]{6}$'\np=\"$dir/probe.apk\"\nsh_y \"printf '%s' 'APK_BASE64' | base64 -d > $p && chmod 644 $p\" >/dev/null\ninstalled=1\nresult=\"$(sh_y pm install -g \"$p\")\"\nif ! printf '%s\\n' \"$result\" | grep -q 'Success'; then printf 'MIC_PROBE install_failed\\n'; exit 1; fi\nprintf 'MIC_PROBE temp_app_installed\\n'\n# Aggregate statistics only. No saved/played audio, no STT and no Internet permission.\nif [ \"$original\" = off ]; then\n    woke=1\n    sh_y input keyevent KEYCODE_WAKEUP >/dev/null\n    sleep 2\nfi\nreport=\"$(sh_y am instrument -w -r \"$pkg/.ProbeInstrumentation\" 2>&1 || true)\"\nprintf '%s\\n' \"$report\" | grep -E '^MIC_PROBE |^INSTRUMENTATION_(CODE|FAILED|ABORTED|RESULT)[ :]' | sed 's/^INSTRUMENTATION_/MIC_PROBE INSTRUMENTATION_/' | head -n 180 || true\nprintf '%s\\n' \"$report\" | grep -q '^MIC_PROBE ALL_DONE'\ncleanup\ninstalled=0\ndir=\"\"\nwoke=0\nsleep 2\nwake_state after\nprintf 'MIC_PROBE_SCRIPT_DONE\\n'\n".encode("ascii").replace(b"APK_BASE64",base64.b64encode(open("/tmp/y700-probe/probe.apk","rb").read()))
+                  enc=base64.b64encode(src).decode()
+                  ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                  assert "FILEREADY" in ret,"Could not stage scoped settings script"
+                  try:
+                      for offset in range(0,len(enc),560):
+                          now=run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                          assert "CHUNKOK" in now
+                      current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                      assert "STAGEOK" in current,"Scoped script transfer mismatch"
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected))
+                      output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",230)
+                      for line in output.splitlines():
+                          ln=line.strip()
+                          if ln.startswith(("MIC_DEVICE_VERIFIED","MIC_PROBE ","MIC_PROBE_WAKE_AFTER","MIC_PROBE_SCRIPT_DONE","SCRIPTEXIT ")):
+                              print(ln,flush=True)
+                      assert "SCRIPTEXIT 0" in output and "MIC_PROBE_SCRIPT_DONE" in output and "MIC_PROBE cleanup_package_removed" in output and "MIC_PROBE ALL_DONE" in output,"Microphone probe or cleanup not verified"
+                  finally:
+                      run('test -n "$td" && rm -f "$td/script.b64" "$td/run.sh" && rmdir "$td"')
+              finally:
+                  if term:term.close()
+                  sock.close()
+          main()
+          PY
