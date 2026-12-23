@@ -69,40 +69,32 @@ jobs:
                           except urllib.error.URLError:
                               if payload is not None or attempt:raise
                               time.sleep(1)
-                  slug='local_apartment'
-                  app=supervisor('/addons/'+slug+'/info')
-                  path,cookie=connect_ingress(slug,app)
-                  stored=json.loads(admin(path,cookie,'state'))
-                  month='2026-11'
-                  result={'bill':stored.get('fees',{}).get(month,{}),'report':stored.get('manual_reports',{}).get(month,{}),'sources':stored.get('report_sources',{}).get(month,{}),'bill_items':stored.get('combined_records',{}).get(month,{}).get('items',{}),'states':[],'statistics':{},'history':[],'errors':[]}
+                  result={'prefs':{},'states':[],'stats':{},'errors':[]}
+                  try:result['prefs']=call('energy/get_prefs')
+                  except Exception as e:result['errors'].append('energy prefs '+type(e).__name__)
                   states=call('get_states')
-                  def related(x):
-                      e=x.get('entity_id','')
-                      n=str(x.get('attributes',{}).get('friendly_name',''))
-                      return e.startswith('sensor.') and ('bestin' in e.lower() or '베스틴' in n or 'bestin' in n.lower())
+                  def select(e,s=''):
+                      return e.startswith(('sensor.','input_number.','number.')) and bool(re.search(r'(cost|price|fee|tariff|요금|단가|전기료|수도료|난방비|급탕비)',e+' '+s,re.I))
+                  def collect_ids(v):
+                      if isinstance(v,dict):
+                          for k,x in v.items():
+                              if isinstance(x,str) and (k.startswith('stat_') or k.startswith('entity_')):yield x
+                              else:yield from collect_ids(x)
+                      elif isinstance(v,list):
+                          for x in v:yield from collect_ids(x)
+                  pref_ids=set(collect_ids(result['prefs']))
                   for x in states:
-                      if related(x):
-                          result['states'].append({k:x[k] for k in ('entity_id','state','attributes','last_changed','last_updated') if k in x})
-                  ids=[s['entity_id'] for s in result['states']]
+                      e=x.get('entity_id','');a=x.get('attributes',{});n=str(a.get('friendly_name',''))
+                      if select(e,n) or e in pref_ids:
+                          result['states'].append({'entity_id':e,'state':x.get('state'),'name':n,'unit':a.get('unit_of_measurement'),'device_class':a.get('device_class')})
+                  ids={x['entity_id'] for x in result['states']} | pref_ids
                   try:
                       meta=call('recorder/list_statistic_ids')
-                      meta=[r for r in meta if r.get('statistic_id') in ids or 'bestin' in str(r.get('statistic_id','')).lower()]
-                      result['statistics']['meta']=meta
-                      statids=[r['statistic_id'] for r in meta]
-                      if statids:
-                          for period in ('month','day'):
-                              try:
-                                  result['statistics'][period]=call('recorder/statistics_during_period',start_time='2026-10-31T15:00:00Z',end_time='2026-12-01T15:00:00Z',statistic_ids=statids,period=period,types=['change','state','sum','mean','min','max'])
-                              except Exception as e:result['errors'].append('statistics '+period+' '+type(e).__name__)
-                  except Exception as e:result['errors'].append('statistics metadata '+type(e).__name__)
-                  from urllib.parse import urlencode
-                  histids=[s['entity_id'] for s in result['states'] if re.search(r'energy|electric|water|gas|heating|usage|cost|charge|fee|electricity|전기|수도|온수|난방|가스|사용량|요금',s['entity_id']+' '+str(s['attributes'].get('friendly_name','')),re.I)]
-                  if histids:
-                      try:
-                          q=urlencode({'filter_entity_id':','.join(histids),'end_time':'2026-12-01T03:00:00+09:00','minimal_response':'','no_attributes':''})
-                          req=urllib.request.Request(origin+'/api/history/period/2026-11-30T00:00:00%2B09:00?'+q,headers={'Authorization':'Bearer '+token})
-                          with op.open(req,timeout=25) as rr: result['history']=json.loads(rr.read(3000000))
-                      except Exception as e:result['errors'].append('history '+type(e).__name__)
+                      meta=[r for r in meta if r.get('statistic_id') in ids or select(str(r.get('statistic_id','')),str(r.get('name','')))]
+                      result['meta']=meta
+                      statids=[r['statistic_id'] for r in meta if r.get('has_sum')]
+                      if statids:result['stats']=call('recorder/statistics_during_period',start_time='2026-10-31T15:00:00Z',end_time='2026-12-01T15:00:00Z',statistic_ids=statids,period='day',types=['change','sum','state'])
+                  except Exception as e:result['errors'].append('cost statistics '+type(e).__name__)
                   from cryptography.hazmat.primitives import serialization,hashes
                   from cryptography.hazmat.primitives.asymmetric import padding
                   from cryptography.hazmat.primitives.ciphers.aead import AESGCM
