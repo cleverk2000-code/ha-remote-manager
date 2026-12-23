@@ -1,0 +1,41 @@
+name: Inspect return snapshot and heating schedule guards
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/away-heat-restore-guards-20261224.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,urllib.request,hashlib,re
+          from urllib.parse import urlsplit
+          base=os.environ['HA_URL'].strip().rstrip('/')
+          assert urlsplit(base).scheme=='https'
+          def req(path):
+              r=urllib.request.Request(base+path,headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip()})
+              with urllib.request.urlopen(r,timeout=15) as q:return json.load(q)
+          c=req('/api/config/automation/config/1794581479489')
+          h=req('/api/config/automation/config/1794131877514')
+          def out(k,v):print(k,json.dumps(v,ensure_ascii=False))
+          out('AWAY_HASH',hashlib.sha256(json.dumps(c,sort_keys=True,ensure_ascii=False).encode()).hexdigest())
+          out('SCHEDULE_HASH',hashlib.sha256(json.dumps(h,sort_keys=True,ensure_ascii=False).encode()).hexdigest())
+          acts=c['actions']
+          for i,a in enumerate(acts[:5]):
+              if 'variables' in a:
+                  out('VARS_'+str(i),{k:v for k,v in a['variables'].items() if re.search('heat|away|snapshot',k)})
+          out('DEPART_IF',acts[5]['if'])
+          out('RETURN_IF',acts[6]['if'])
+          for i,a in enumerate(acts[5]['then'][9:]):
+              if 'remaining_climates' in json.dumps(a,ensure_ascii=False):out('DEPART_VERIFY_'+str(i+9),a)
+          for i,a in enumerate(acts[6]['then'][:6]):
+              if 'variables' in a:out('RETURN_VARS_'+str(i),{k:v for k,v in a['variables'].items() if re.search('heat|snapshot|saved|valid',k)})
+          for path in ('/api/states/input_boolean.away_active','/api/states/input_boolean.away_processing'):
+              x=req(path);print('GUARD_STATE',x['entity_id'],x['state'])
+          PY
