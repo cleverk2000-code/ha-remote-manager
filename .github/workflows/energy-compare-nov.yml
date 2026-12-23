@@ -1,0 +1,119 @@
+name: November energy comparison
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/energy-compare-nov.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0 cryptography
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  slug='local_apartment'
+                  app=supervisor('/addons/'+slug+'/info')
+                  path,cookie=connect_ingress(slug,app)
+                  stored=json.loads(admin(path,cookie,'state'))
+                  month='2026-11'
+                  result={'bill':stored.get('fees',{}).get(month,{}),'report':stored.get('manual_reports',{}).get(month,{}),'sources':stored.get('report_sources',{}).get(month,{}),'bill_items':stored.get('combined_records',{}).get(month,{}).get('items',{}),'states':[],'statistics':{},'history':[],'errors':[]}
+                  states=call('get_states')
+                  def related(x):
+                      e=x.get('entity_id','')
+                      n=str(x.get('attributes',{}).get('friendly_name',''))
+                      return e.startswith('sensor.') and ('bestin' in e.lower() or '베스틴' in n or 'bestin' in n.lower())
+                  for x in states:
+                      if related(x):
+                          result['states'].append({k:x[k] for k in ('entity_id','state','attributes','last_changed','last_updated') if k in x})
+                  ids=[s['entity_id'] for s in result['states']]
+                  try:
+                      meta=call('recorder/list_statistic_ids')
+                      meta=[r for r in meta if r.get('statistic_id') in ids or 'bestin' in str(r.get('statistic_id','')).lower()]
+                      result['statistics']['meta']=meta
+                      statids=[r['statistic_id'] for r in meta]
+                      if statids:
+                          for period in ('month','day'):
+                              try:
+                                  result['statistics'][period]=call('recorder/statistics_during_period',start_time='2026-10-31T15:00:00Z',end_time='2026-12-01T15:00:00Z',statistic_ids=statids,period=period,types=['change','state','sum','mean','min','max'])
+                              except Exception as e:result['errors'].append('statistics '+period+' '+type(e).__name__)
+                  except Exception as e:result['errors'].append('statistics metadata '+type(e).__name__)
+                  import urllib.parse
+                  histids=[s['entity_id'] for s in result['states'] if re.search(r'energy|electric|water|gas|heating|usage|cost|charge|fee|electricity|전기|수도|온수|난방|가스|사용량|요금',s['entity_id']+' '+str(s['attributes'].get('friendly_name','')),re.I)]
+                  if histids:
+                      try:
+                          q=urllib.parse.urlencode({'filter_entity_id':','.join(histids),'end_time':'2026-12-01T03:00:00+09:00','minimal_response':'','no_attributes':''})
+                          req=urllib.request.Request(origin+'/api/history/period/2026-11-30T00:00:00%2B09:00?'+q,headers={'Authorization':'Bearer '+token})
+                          with op.open(req,timeout=25) as rr: result['history']=json.loads(rr.read(3000000))
+                      except Exception as e:result['errors'].append('history '+type(e).__name__)
+                  from cryptography.hazmat.primitives import serialization,hashes
+                  from cryptography.hazmat.primitives.asymmetric import padding
+                  from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                  import base64,zlib
+                  public=serialization.load_pem_public_key(base64.b64decode('LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FROEFNSUlCQ2dLQ0FRRUFxNmlwbVhoNHJZcGE0SzZ1ZzQ5dQpqR3dnSTlvZ1RpNldsZ1pXTmNadFpqWmg2R3Z1TFhNeVp1YUtZNFc1N1cxOFZJK0tkWEFxTnhvOGw2UkZTM3ZUCkoyVmpLRnFNTVlJMXYrMkFQYVdJVVlFdk45TGp0cWd6ZlVPSVIwQlpKZ2lOL2pEeTdBazB6TDRsTDN6Ym53Q1MKL3VaeWZ2bS9YNlJxWGg1QWlMTkk3Ri9tQzUrQWtwK0xTbmwvbmhRYnFVL1BVREFlcWM3LzREWjk1TGpSN2ZILwpseG83eHkyWXBtOFo4S2dsMG1QbTY4UmFoWE9ONHlMNEJKTjdaeFo0S253dy95NjEvMGkrVHd2TnZwSTZBMjBFCkVmQkxoVGpSNmFLenpXWVhCWCswdlZFN2V6NWNpSEVPd3FWR0dXM3hUcVd1cFh1bFRxTE1BSnh1Z1BXd0E3dDMKMHdJREFRQUIKLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg=='))
+                  key=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
+                  cipher=AESGCM(key).encrypt(nonce,zlib.compress(json.dumps(result,ensure_ascii=False).encode()),None)
+                  wrap=public.encrypt(key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+                  payload=base64.b64encode(wrap+nonce+cipher).decode()
+                  for i in range(0,len(payload),3000):print('NOVENERGY '+payload[i:i+3000],flush=True)
+              finally:
+                  sock.close()
+          main()
+          PY
