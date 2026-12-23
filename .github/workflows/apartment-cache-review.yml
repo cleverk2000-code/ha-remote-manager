@@ -63,19 +63,28 @@ jobs:
                   req=urllib.request.Request(origin+path+'state',headers={'Cookie':cookie})
                   with op.open(req,timeout=15) as r:
                       state=json.load(r)
-                  def exists(key):return bool(state.get(key))
-                  for k in ['connected','busy','fees','favorites','visits','remaining','reports','policy','pending']:
-                      print('CACHE',k,exists(k))
-                  visits=state.get('visits',[])
-                  for k in ['canCancel','id','kind','detail','date','car']:
-                      print('CACHE visit',k,any(isinstance(v,dict) and v.get(k) for v in visits))
-                  fees=state.get('fees',{})
-                  if isinstance(fees,dict):
-                      for k in ['items','meta','total']:
-                          print('CACHE bill',k,any(isinstance(v,dict) and v.get(k) is not None and v.get('source')=='아파트아이' for v in fees.values()))
-                  for k in ['profile','pay001','energy','service','discount','next']:
-                      print('CACHE report',k,bool((state.get('reports') or {}).get(k)))
-                  print('CACHE status',next((k for k in ['403','401','500','429','즐겨찾기','관리비','실패','만료','조회 결과','조회 중단','미확인'] if k in str(state.get('status',''))),'other'))
+                  html=op.open(urllib.request.Request(origin+path,headers={'Cookie':cookie}),timeout=12).read().decode()
+                  for name in ['sync','service','profile','verify','payments','manual-report','combinedRecordView','bookNow','cancelVisits']:
+                      print("CACHE ui",name,("act('"+name+"'") in html or ("function "+name+"(") in html)
+                  for name in ['manual_schema','combined_schema','combined_records','manual_reports','manual_visits']:
+                      print("CACHE local",name,bool(state.get(name)))
+                  for name in ['carInDate','carOutDate','parkedTimeLong','parkedTime','discountTime','calcTime']:
+                      print("CACHE field",name,any((i.get("detail") or {}).get(name)!=None for i in state.get("visits",[])))
+                  st=str(state.get("status",""))
+                  print("CACHE fav", '0/0건' in st, '0/' in st, '형식' in st,'실패' in st)
+                  if "act('sync')" in html and state.get("connected") and not state.get("busy") and not state.get("fees") and not any(x in st for x in ['429','503','제한']):
+                      try:
+                          q=urllib.request.Request(origin+path+'act',data=b'{"action":"sync"}',headers={'X-App':state['token'],'Content-Type':'application/json','Cookie':cookie})
+                          with op.open(q,timeout=15) as ans:print("CACHE sync",ans.status)
+                          for _ in range(10):
+                              time.sleep(5)
+                              with op.open(req,timeout=12) as resp:state=json.load(resp)
+                              if not state.get('busy'):break
+                      except urllib.error.HTTPError as exc:print('CACHE HTTP',exc.code)
+                  print('CACHE bills',bool(state.get('fees')),any(x.get('items') for x in state.get('fees',{}).values()),bool(state.get('connected')),bool(state.get('busy')))
+                  st=str(state.get('status',''))
+                  for i,k in enumerate(['403','401','429','500','503','404','로그인','미확인','형식','갱신','제한','연결','인증','고지월','상세','실패']):
+                      if k in st:print('CACHE reason',i)
               finally:
                   sock.close()
           main()
