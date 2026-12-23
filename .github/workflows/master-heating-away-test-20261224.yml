@@ -1,0 +1,91 @@
+name: Test bedroom heating away preset and restore
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/master-heating-away-test-20261224.yml']
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,urllib.request,urllib.error,time,re
+          from urllib.parse import urlsplit
+          base=os.environ['HA_URL'].strip().rstrip('/')
+          assert urlsplit(base).scheme=='https'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def req(path,data=None):
+              r=urllib.request.Request(base+path, data=None if data is None else json.dumps(data).encode(),headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip(),'Content-Type':'application/json'})
+              try:
+                  with op.open(r,timeout=12) as q:return q.status,json.load(q)
+              except urllib.error.HTTPError as e:return e.code,None
+          code,allst=req('/api/states')
+          assert code==200 and isinstance(allst,list)
+          climate=[x for x in allst if x['entity_id'].startswith('climate.')]
+          def view(x):
+              a=x['attributes']
+              return dict(entity_id=x['entity_id'],name=a.get('friendly_name'),state=x['state'],temperature=a.get('temperature'),current_temperature=a.get('current_temperature'),preset_mode=a.get('preset_mode'),preset_modes=a.get('preset_modes',[]),hvac_modes=a.get('hvac_modes',[]),supported_features=a.get('supported_features'),hvac_action=a.get('hvac_action'))
+          for x in climate:print('CLIMATE',json.dumps(view(x),ensure_ascii=False))
+          candidates=[x for x in climate if '안방' in x['attributes'].get('friendly_name','')]
+          if len(candidates)!=1:
+              print('RESULT exact_target_not_unique')
+              raise SystemExit(0)
+          e=candidates[0]['entity_id']
+          def state():
+              c,x=req('/api/states/'+e)
+              assert c==200
+              return view(x)
+          def call(fn,**data):
+              c,_=req('/api/services/climate/'+fn,{'entity_id':e,**data})
+              print('SERVICE',fn,'http',c)
+              return c
+          before=state()
+          print('BEFORE',json.dumps(before,ensure_ascii=False))
+          if before['state'] not in ('heat','off') or before['temperature'] is None:
+              print('RESULT unsafe_or_unavailable_initial_state')
+              raise SystemExit(0)
+          presets=before['preset_modes'] or []
+          away=next((p for p in presets if str(p).lower() in ('away','외출')),None)
+          if away is None and (presets or before['preset_mode'] is not None):
+              print('RESULT no_advertised_away_preset')
+              raise SystemExit(0)
+          if away and before['preset_mode']==away:
+              print('RESULT already_away_no_change')
+              raise SystemExit(0)
+          if away and before['preset_mode'] not in presets:
+              print('RESULT cannot_reliably_restore_original_preset')
+              raise SystemExit(0)
+          result=None
+          try:
+              result=call('set_preset_mode',preset_mode=away or 'away')
+              time.sleep(2)
+              a=state()
+              print('AFTER_2S',json.dumps(a,ensure_ascii=False))
+              time.sleep(5)
+              a=state()
+              print('AFTER_7S',json.dumps(a,ensure_ascii=False))
+              print('RESULT', 'away_confirmed' if a['preset_mode']==away and away is not None else 'rejected_or_not_applied')
+          finally:
+              now=state()
+              if now['preset_mode']!=before['preset_mode'] and before['preset_mode'] is not None:
+                  call('set_preset_mode',preset_mode=before['preset_mode'])
+                  time.sleep(2)
+              now=state()
+              if now['temperature']!=before['temperature']:
+                  call('set_temperature',temperature=before['temperature'])
+                  time.sleep(2)
+              now=state()
+              if now['state']!=before['state']:
+                  call('set_hvac_mode',hvac_mode=before['state'])
+                  time.sleep(3)
+              final=state()
+              print('FINAL',json.dumps(final,ensure_ascii=False))
+              print('RESTORED',all(final[k]==before[k] for k in ('state','temperature','preset_mode')))
+          PY
