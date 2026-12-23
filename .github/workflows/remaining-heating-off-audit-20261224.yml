@@ -1,0 +1,56 @@
+name: Check remaining enabled heating OFF automation paths
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/remaining-heating-off-audit-20261224.yml']
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,urllib.request,urllib.error,re,concurrent.futures
+          from urllib.parse import urlsplit,quote
+          base=os.environ['HA_URL'].strip().rstrip('/')
+          assert urlsplit(base).scheme=='https'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          def req(path):
+              r=urllib.request.Request(base+path,headers={'Authorization':'Bearer '+os.environ['HA_TOKEN'].strip()})
+              with urllib.request.build_opener(NoRedirect()).open(r,timeout=12) as q:return json.load(q)
+          states=req('/api/states')
+          active=[x for x in states if x['entity_id'].startswith('automation.') and x['state']=='on' and x['attributes'].get('id')]
+          def walk(x,p=''):
+              if isinstance(x,dict):
+                  yield p,x
+                  for k,v in x.items():yield from walk(v,p+'/'+str(k))
+              elif isinstance(x,list):
+                  for i,v in enumerate(x):yield from walk(v,p+'/'+str(i))
+          def audit(x):
+              ident=x['attributes']['id']
+              try:c=req('/api/config/automation/config/'+quote(str(ident),safe=''))
+              except Exception:return ('READ_ERROR',str(ident))
+              result=[]
+              for p,n in walk(c):
+                  service=n.get('action',n.get('service'))
+                  if not isinstance(service,str):continue
+                  data=n.get('data') or {}
+                  if not isinstance(data,dict):continue
+                  if service=='climate.turn_off' or (service in ('climate.set_hvac_mode','climate.set_temperature') and str(data.get('hvac_mode',''))=='off'):
+                      result.append((p,'direct_off'))
+                  elif service=='climate.set_hvac_mode' and '{{' in str(data.get('hvac_mode','')):
+                      result.append((p,'template_mode'))
+                  elif service in ('homeassistant.turn_off','homeassistant.toggle') and 'climate.' in json.dumps(n):
+                      result.append((p,'generic_climate_off'))
+              if result:return ('MATCH',x['attributes'].get('friendly_name'),ident,result)
+              return ('NO_MATCH',)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as tp:results=list(tp.map(audit,active))
+          for item in results:
+              if item[0]!='NO_MATCH':print(*item)
+          print('ACTIVE_AUDITED',len(active),'ERRORS',sum(x[0]=='READ_ERROR' for x in results))
+          PY
