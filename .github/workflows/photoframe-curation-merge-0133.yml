@@ -1,0 +1,187 @@
+name: PhotoFrame independent daily recommendation save 0.1.33
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/photoframe-curation-merge-0133.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: photoframe-curation-merge
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - name: Patch only daily recommendation merge and verify installed state
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PYDEPLOY'
+          import base64, gzip, hashlib, io, json, os, re, shlex, tarfile, time, urllib.error, urllib.request, websocket
+          from urllib.parse import urlsplit
+          from pathlib import Path
+          uri=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/")
+          origin="https://"+uri.netloc
+          wsorigin="wss://"+uri.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          op=urllib.request.build_opener(NoRedirect())
+          def rest(path, data=None, auth=True, timeout=25):
+              headers={"Accept":"application/json"}
+              if auth: headers["Authorization"]="Bearer "+token
+              if data is not None:headers["Content-Type"]="application/json"
+              req=urllib.request.Request(origin+path,data=data,headers=headers)
+              with op.open(req,timeout=timeout) as r:return r.status,r.read(1024*1024)
+          def open_core():
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              assert json.loads(sock.recv()).get("type")=="auth_required"
+              sock.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(sock.recv()).get("type")=="auth_ok"
+              n=0
+              def call(typ,**params):
+                  nonlocal n
+                  n+=1;sock.send(json.dumps({"id":n,"type":typ,**params}))
+                  while True:
+                      ans=json.loads(sock.recv())
+                      if ans.get("id")==n:
+                          if not ans.get("success"):raise RuntimeError("HA gateway request failed: "+str(ans.get("error",{}).get("code","unknown")))
+                          return ans["result"]
+              def sup(endpoint,method="get",timeout=30):
+                  sock.settimeout(timeout+15)
+                  result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                  return result.get("data",result)
+              return sock,call,sup
+          def open_term(call,sup):
+              info=sup("/addons/core_ssh/info")
+              assert info.get("state")=="started" and info.get("ingress"),"Existing terminal not available"
+              path=info.get("ingress_entry","").rstrip("/")+"/"
+              assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path)
+              try: sess=call("hassio/ingress/session",slug="core_ssh")["session"]
+              except RuntimeError: sess=sup("/ingress/session","post")["session"]
+              assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+              cookie="ingress_session="+sess
+              def get(suffix):
+                  r=urllib.request.Request(origin+path+suffix,headers={"Cookie":cookie})
+                  with op.open(r,timeout=20) as res:return res.read(1024*1024)
+              assert b"ttyd" in get("").lower()
+              a=json.loads(get("token")).get("token","")
+              assert isinstance(a,str) and len(a)<1024
+              term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+              term.send_binary(json.dumps({"AuthToken":a,"columns":180,"rows":24}).encode())
+              tag="PFREST"+os.environ["GITHUB_RUN_ID"]+"X"
+              n=0
+              def run(line,timeout=40):
+                  nonlocal n
+                  n+=1; suffix=str(n)+"END"
+                  needle=(tag+suffix).encode()
+                  command="( "+line+" ); pf_rc=$?; printf '\\nPFRC=%s\\n%s%s\\n' \"$pf_rc\" "+tag+" "+suffix
+                  assert len(command)<970 and "\r" not in command and "\n" not in command
+                  term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                  end=time.monotonic()+timeout;buf=b""
+                  while time.monotonic()<end:
+                      term.settimeout(max(.3,end-time.monotonic()))
+                      raw=term.recv()
+                      if isinstance(raw,str):raw=raw.encode()
+                      if raw[:1]!=b"0":continue
+                      buf=(buf+raw[1:])[-80000:]
+                      if needle in buf:
+                          clean=re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf[:buf.rindex(needle)]).decode("utf-8","replace").replace("\r","")
+                          values=re.findall(r"PFRC=(\d+)",clean)
+                          if not values:raise RuntimeError("Terminal exit status missing")
+                          return int(values[-1]),clean
+                  raise RuntimeError("Terminal result timed out")
+              time.sleep(3)
+              # A read-only shell handshake tolerates initial ttyd startup delay; never retry writes.
+              for retry in range(2):
+                  try:
+                      rc,output=run("printf 'PFREADY\\n'",22)
+                      if rc==0 and "PFREADY" in output: break
+                  except (RuntimeError,websocket.WebSocketTimeoutException):
+                      if retry: raise
+              else: raise RuntimeError("Terminal handshake failed")
+              print("PFREST_TERMINAL_READY",flush=True)
+              return term,run
+          def checked(run,cmd,timeout=40):
+              code,out=run(cmd,timeout)
+              if code:raise RuntimeError("Scoped terminal operation failed")
+              return out
+          def copy(run,name,content):
+              assert re.fullmatch(r"/tmp/pfrest-[0-9]+/[a-zA-Z0-9_.-]+",name)
+              encoded=base64.b64encode(content).decode()
+              temp=name+".b64"
+              checked(run,"umask 077 && : > "+temp)
+              for pos in range(0,len(encoded),580):
+                  checked(run,"printf %s "+shlex.quote(encoded[pos:pos+580])+" >> "+temp)
+              digest=hashlib.sha256(content).hexdigest()
+              checked(run,"base64 -d "+temp+" > "+name+" && printf '%s  %s\\n' "+digest+" "+name+" | sha256sum -c - >/dev/null && rm -f "+temp)
+          PATCH = "            if existing.get(\"fingerprint\")!=row[\"fingerprint\"]:\n                if existing.get(\"date\")==row[\"date\"]:\n                    # A staged bundle is immutable per field, but a separate\n                    # word/art job may fill the still-missing field before sync.\n                    if (not stage or existing.get(\"art_date\")!=row[\"art_date\"] or\n                        existing.get(\"fingerprint\")==self.cache.get(\"curation_applied_\"+key)):\n                        raise ValueError(\"오늘 준비한 추천이 이미 있습니다.\")\n                    present={k for k in (\"words\",\"artworks\") if k in existing}\n                    incoming={k for k in (\"words\",\"artworks\") if k in row}\n                    if any(existing[k]!=row[k] for k in present & incoming):\n                        raise ValueError(\"이미 준비한 추천은 변경할 수 없습니다.\")\n                    if not incoming-present:\n                        return self.curation_policy(n)[key]\n                    merged={k:v for k,v in existing.items() if k not in (\"fingerprint\",\"received_at\")}\n                    for field in incoming-present:\n                        merged[field]=row[field]\n                        if field==\"artworks\":merged[\"slots\"]=row[\"slots\"]\n                    import hashlib\n                    stamp=json.dumps(merged,sort_keys=True,ensure_ascii=False,separators=(\",\",\":\")).encode()\n                    merged[\"fingerprint\"]=hashlib.sha256(stamp).hexdigest()\n                    row=merged\n                row[\"received_at\"]=n.isoformat()\n                self.curation[key]=row\n                persist(self.path/\"curation.json\",self.curation)\n                self.pending.add(\"curation\");self.condition.set()\n"
+          AWK = "$0 == \"            if existing.get(\\\"fingerprint\\\")!=row[\\\"fingerprint\\\"]:\" {\n  if ((getline line)<=0 || line != \"                if existing.get(\\\"date\\\")==row[\\\"date\\\"]:\") exit 43\n  if ((getline line)<=0 || line != \"                    raise ValueError(\\\"오늘 준비한 추천이 이미 있습니다.\\\")\") exit 43\n  if ((getline line)<=0 || line != \"                row[\\\"received_at\\\"]=n.isoformat()\") exit 43\n  if ((getline line)<=0 || line != \"                self.curation[key]=row\") exit 43\n  if ((getline line)<=0 || line != \"                persist(self.path/\\\"curation.json\\\",self.curation)\") exit 43\n  if ((getline line)<=0 || line != \"                self.pending.add(\\\"curation\\\");self.condition.set()\") exit 43\n  while ((getline line < patch)>0) print line\n  close(patch); replaced++; next\n}\n{print}\nEND {if(replaced!=1) exit 42}\n"
+          
+          SLUG="local_photoframe"
+          def panel(call,sup,info):
+              path=info.get("ingress_entry","").rstrip("/")+"/"
+              assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path)
+              try: session=call("hassio/ingress/session",slug=SLUG)["session"]
+              except RuntimeError: session=sup("/ingress/session","post")["session"]
+              assert re.fullmatch(r"[A-Za-z0-9_.~-]+",session)
+              def policy():
+                  req=urllib.request.Request(origin+path+"api/curation-policy",headers={"Cookie":"ingress_session="+session})
+                  with op.open(req,timeout=20) as r:
+                      p=json.load(r)
+                  return {k:p[k] for k in ("stage","date","art_date","sync","providers")}
+              return policy
+          def main():
+              s,c,sup=open_core()
+              term=None
+              rid=os.environ["GITHUB_RUN_ID"]
+              assert re.fullmatch(r"[0-9]+",rid)
+              prefix="/tmp/pfrest-"+rid
+              dst="/local_apps/photoframe_app"
+              backup="/config/.photoframe-curation-"+rid+".tgz"
+              try:
+                  pf=sup("/addons/"+SLUG+"/info")
+                  assert pf.get("version")=="0.1.32" and pf.get("state")=="started"
+                  before=panel(c,sup,pf)()
+                  assert before["stage"]["date"]==before["date"] and before["stage"]["artworks"]==9 and before["stage"]["status"]=="waiting_sync"
+                  print("BEFORE",pf["version"],"ART",before["stage"]["artworks"],"WORDS",before["stage"]["words"],flush=True)
+                  term,run=open_term(c,sup)
+                  checked(run,"umask 077 && mkdir "+prefix+" && test -f "+dst+"/src/main.py && test ! -L "+dst+"/src/main.py && grep -q '^version: \"0.1.32\"$' "+dst+"/config.yaml")
+                  copy(run,prefix+"/merge.txt",PATCH.encode("utf8"))
+                  copy(run,prefix+"/merge.awk",AWK.encode("utf8"))
+                  checked(run,"awk -v patch="+prefix+"/merge.txt -f "+prefix+"/merge.awk "+dst+"/src/main.py > "+prefix+"/main.new && grep -Fq 'incoming-present' "+prefix+"/main.new")
+                  checked(run,"sed 's/^version: \"0.1.32\"$/version: \"0.1.33\"/' "+dst+"/config.yaml > "+prefix+"/config.new && grep -q '^version: \"0.1.33\"$' "+prefix+"/config.new")
+                  checked(run,"test ! -e "+backup+" && (umask 077; set -C; tar -czf - -C "+dst+" src/main.py config.yaml > "+backup+") && tar -tzf "+backup+" >/dev/null")
+                  checked(run,"cp "+prefix+"/main.new "+dst+"/src/main.py && cp "+prefix+"/config.new "+dst+"/config.yaml")
+                  print("PATCHED_ONLY_MAIN_AND_VERSION",flush=True)
+                  term.close();term=None
+                  sup("/store/reload","post",100)
+                  st=sup("/store/addons/"+SLUG)
+                  assert "0.1.33" in (st.get("version_latest"),st.get("version")),"Source update not detected"
+                  sup("/store/addons/"+SLUG+"/update","post",650)
+                  after=sup("/addons/"+SLUG+"/info")
+                  assert after.get("version")=="0.1.33","Update not installed"
+                  if after.get("state")!="started":
+                      sup("/addons/"+SLUG+"/start","post",90)
+                      after=sup("/addons/"+SLUG+"/info")
+                  assert after.get("state")=="started"
+                  for i in range(30):
+                      try:
+                          final=panel(c,sup,after)()
+                          assert final["stage"]["date"]==before["stage"]["date"] and final["stage"]["art_date"]==before["stage"]["art_date"] and final["stage"]["artworks"]==before["stage"]["artworks"]
+                          assert final["providers"]==before["providers"] and final["sync"]["configured"]==before["sync"]["configured"]
+                          print("INSTALLED",after["version"],"ART_PRESERVED",final["stage"]["artworks"],"WORDS",final["stage"]["words"],flush=True)
+                          return
+                      except (OSError,ValueError,TimeoutError):
+                          time.sleep(3)
+                  raise RuntimeError("App policy unreachable after update")
+              finally:
+                  if term:term.close()
+                  try:s.close()
+                  except:pass
+          if __name__=="__main__":main()
+          PYDEPLOY
