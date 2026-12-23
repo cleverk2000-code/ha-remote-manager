@@ -65,6 +65,19 @@ jobs:
                       state=json.load(r)
                   code=re.fullmatch(r'조회 중단 · HTTP ([1-5][0-9]{2})',str(state.get('status','')))
                   print('CACHE last HTTP',code.group(1) if code else 'none')
+                  template="""{% set ns=namespace(n=0,valid=0) %}
+                  {% for e in states.sensor %}
+                  {% if e.entity_id in integration_entities('apti') or (e.entity_id ~ ' ' ~ e.name) | regex_search('관리비|아파트아이|apti_|apartment_fee|management_fee|maintenance_fee',ignorecase=True) %}
+                  {% set ns.n=ns.n+1 %}
+                  {% if is_number(e.state) %}{% set ns.valid=ns.valid+1 %}{% endif %}
+                  {% endif %}
+                  {% endfor %}
+                  {{ [ns.n,ns.valid] | to_json }}"""
+                  probe=urllib.request.Request(origin+'/api/template',data=json.dumps({'template':template}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+                  try:
+                      with op.open(probe,timeout=15) as answer: counts=json.load(answer)
+                      if isinstance(counts,list) and len(counts)==2 and all(type(v) is int for v in counts):print('CACHE related sensors, numeric',*counts)
+                  except Exception: print('CACHE sensor check unavailable')
                   print('CACHE sync limit',state.get("aftersync",0)>time.time())
                   print('CACHE prior sync','aftersync' in state)
                   print('CACHE prior history','afterhistory' in state)
