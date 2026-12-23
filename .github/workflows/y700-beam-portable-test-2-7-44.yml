@@ -1,0 +1,47 @@
+name: Verify portable Y700 beamforming JVM tests
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-beam-portable-test-2-7-44.yml']
+permissions: {}
+jobs:
+  signal-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          mkdir -p src/main/kotlin/local/y700/sensevoice src/test/kotlin/local/y700/sensevoice
+          base=https://raw.githubusercontent.com/cleverk2000-code/y700-voice-ha-apk/bb52a26a4fedf1055680377a1acc85d3bb51bed4/app/src
+          for file in WakeBeamformer.kt WakeFrontEnd.kt WakeMicTrial.kt WakeTuning.kt; do
+            curl -fsSL --retry 2 "$base/main/java/local/y700/sensevoice/$file" -o "src/main/kotlin/local/y700/sensevoice/$file"
+          done
+          curl -fsSL --retry 2 "$base/test/java/local/y700/sensevoice/WakeBeamformerTest.kt" -o src/test/kotlin/local/y700/sensevoice/WakeBeamformerTest.kt
+          cat > pom.xml <<'POM'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>y700.test</groupId><artifactId>beam</artifactId><version>1</version>
+            <properties><maven.compiler.source>17</maven.compiler.source><maven.compiler.target>17</maven.compiler.target></properties>
+            <dependencies>
+              <dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>2.0.21</version></dependency>
+              <dependency><groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version><scope>test</scope></dependency>
+            </dependencies>
+            <build><plugins>
+              <plugin>
+                <groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-maven-plugin</artifactId><version>2.0.21</version>
+                <configuration><jvmTarget>17</jvmTarget></configuration>
+                <executions>
+                  <execution><id>compile-kotlin</id><phase>compile</phase><goals><goal>compile</goal></goals><configuration><sourceDirs><sourceDir>src/main/kotlin</sourceDir></sourceDirs></configuration></execution>
+                  <execution><id>test-kotlin</id><phase>test-compile</phase><goals><goal>test-compile</goal></goals><configuration><sourceDirs><sourceDir>src/test/kotlin</sourceDir></sourceDirs></configuration></execution>
+                </executions>
+              </plugin>
+              <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.5.2</version></plugin>
+            </plugins></build>
+          </project>
+          POM
+          mvn -B -ntp -Dtest=WakeBeamformerTest test
