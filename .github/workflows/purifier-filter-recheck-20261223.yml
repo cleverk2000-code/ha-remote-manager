@@ -1,0 +1,151 @@
+name: Compare purifier filter state and retry scoped reset
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/purifier-filter-recheck-20261223.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,re,urllib.request,urllib.error,datetime,time
+          from urllib.parse import urlsplit, urlencode, quote
+          base=os.environ["HA_URL"].strip().rstrip("/")
+          token=os.environ["HA_TOKEN"].strip()
+          u=urlsplit(base)
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.path or u.query or u.fragment)
+          assert os.environ.get("GITHUB_RUN_ATTEMPT")=="1"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def req(path,data=None):
+           r=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+           try:
+            with op.open(r,timeout=35) as resp:
+             raw=resp.read(4000000).decode()
+             try:return resp.status,json.loads(raw)
+             except ValueError:return resp.status,raw
+           except urllib.error.HTTPError as e:return e.code,None
+           except (urllib.error.URLError,TimeoutError):return 0,None
+          def checked(path,data=None):
+           code,value=req(path,data);assert code==200,(path.split("?")[0].split("/")[1],code)
+           return value
+          def report(label,x):print(label,json.dumps(x,ensure_ascii=True,separators=(',',':')),flush=True)
+          sv={x["domain"]:x.get("services",{}) for x in checked("/api/services")}
+          report("SERVICES",[n for n in ("send_command","get_properties","call_action","set_miot_property") if n in sv.get("xiaomi_miot",{})])
+          pattern=re.compile(r"^fan\.zhimi_(v6|mb5|m1|mp4)_([A-Za-z0-9]+)_air_purifier(?:_\d+)?$")
+          states=checked("/api/states")
+          targets=[]
+          for f in states:
+           eid=f.get("entity_id","");m=pattern.match(eid)
+           if not m or f.get("state") in ("unavailable","unknown"):continue
+           root="zhimi_"+m[1]+"_"+m[2]
+           t="{{ [area_name('"+eid+"'), device_attr('"+eid+"','model'), device_attr('"+eid+"','sw_version'), state_attr('"+eid+"','friendly_name')] | to_json }}"
+           raw=checked("/api/template",{"template":t})
+           vals=json.loads(raw) if isinstance(raw,str) else raw
+           area,model,fw,name=vals
+           label=None
+           for alias,word in [("living","\uac70\uc2e4"),("master","\uc548\ubc29"),("childA","\ud574\ub2f4"),("childB","\ud558\ub298")]:
+            if word in str(area) or word in str(name):label=alias;break
+           if not label:label="unknown-"+m[1]
+           fields={}
+           for s in states:
+            sid=s.get("entity_id","")
+            if sid.startswith("sensor."+root+"_") and re.search(r"filter.*(life|used|left|time|hour)",sid):
+             kind=sid[len("sensor."+root+"_"):]
+             fields[kind]=sid
+           buttons=[s["entity_id"] for s in states if s["entity_id"].startswith("button."+root+"_") and "reset_filter" in s["entity_id"] and s["state"]!="unavailable"]
+           targets.append(dict(label=label,model=m[1],reported_model=model if isinstance(model,str) and re.fullmatch(r"[\w. -]{1,64}",model) else None,fw=fw if isinstance(fw,str) and re.fullmatch(r"[\w. -]{1,32}",fw) else None,eid=eid,fields=fields,buttons=buttons))
+          assert len(targets)==4 and len({t['label'] for t in targets})==4,"unique purifier identity check"
+          def values(t,ss):
+           byid={s["entity_id"]:s for s in ss}
+           return {k:(byid.get(e,{}).get("state") if re.fullmatch(r"\d+(?:\.\d+)?|unavailable|unknown",str(byid.get(e,{}).get("state"))) else None) for k,e in t["fields"].items()}
+          def read(t):
+           return values(t,[checked("/api/states/"+id) for id in t["fields"].values()])
+          def safe(x):
+           if isinstance(x,dict):
+            out={}
+            for k,v in x.items():
+             if k in ('code','siid','piid','aiid','value','result','service_response','success','message','error','results','response') or re.fullmatch(r"prop\.\d+\.\d+",str(k)):
+              val=safe(v)
+              if val is not None:out[k]=val
+             elif isinstance(v,(list,dict)): 
+              val=safe(v)
+              if val:out.setdefault("nested",[]).append(val)
+            return out
+           if isinstance(x,list):return [safe(i) for i in x][:30]
+           if type(x) in (int,float,bool):return x
+           if isinstance(x,str) and re.fullmatch(r"ok|not_support|not supported|unsupported|success|fail|error|-?\d+(?:\.\d+)?",x,re.I):return x
+           return None
+          def call(t,domain,name,args,resp=True):
+           if name not in sv.get(domain,{}):return {"unavailable":True}
+           status,res=req("/api/services/"+domain+"/"+name+("?return_response" if resp else ""),{"entity_id":t["eid"],**args})
+           return {"http":status,"reply":safe(res.get("service_response",res) if isinstance(res,dict) else None)}
+          def query(t):
+           if t['model'] in ('v6','m1'):
+            return call(t,"xiaomi_miot","send_command",{"method":"get_prop","params":["filter1_life","f1_hour_used"]})
+           return call(t,"xiaomi_miot","get_properties",{"mapping":[{"siid":4,"piid":1},{"siid":4,"piid":3}],"update_entity":False})
+          def complete(vals):
+           lives=[float(v) for k,v in vals.items() if "life" in k and v and re.fullmatch(r"\d+(?:\.\d+)?",v)]
+           return bool(lives and all(v>=99 for v in lives))
+          for t in targets:
+           before=values(t,states)
+           report("BEFORE",{k:t[k] for k in ("label","model","reported_model","fw")}|{"fields":before,"reset_button_count":len(t["buttons"]),"fan_state":next(s["state"] for s in states if s["entity_id"]==t["eid"])})
+           # Read exact previous sensor transitions, no unrelated device history.
+           if t["label"] in ("living","childA","master"):
+            ids=[v for k,v in t["fields"].items() if "life" in k or "used" in k]
+            if ids:
+             start=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).replace(hour=17,minute=25,second=0,microsecond=0)
+             code,history=req("/api/history/period/"+quote(start.isoformat(),safe="")+"?"+urlencode({"filter_entity_id":",".join(ids),"minimal_response":"true","no_attributes":"true"}))
+             out=[]
+             if code==200 and isinstance(history,list):
+              for rows in history:
+               if not rows:continue
+               e=rows[0].get("entity_id")
+               field=next((k for k,v in t["fields"].items() if v==e),"unknown")
+               changes=[]
+               for row in rows:
+                s=row.get("state");stamp=row.get("last_changed") or row.get("last_updated")
+                if re.fullmatch(r"\d+(?:\.\d+)?|unknown|unavailable",str(s)) and (not changes or changes[-1][1]!=s):
+                 if isinstance(stamp,str):stamp=datetime.datetime.fromisoformat(stamp.replace("Z","+00:00")).astimezone(datetime.timezone(datetime.timedelta(hours=9))).strftime("%H:%M:%S")
+                 changes.append([stamp,s])
+               out.append([field,changes[-12:]])
+             report("HISTORY",{"label":t["label"],"http":code,"transitions":out})
+           report("DIRECT",{"label":t["label"],"result":query(t)})
+          # Only two user-requested purifiers, no changes to settings or other devices.
+          for t in targets:
+           if t["label"] not in ("living","childA"):continue
+           if complete(read(t)):
+            report("SKIP",{"label":t["label"],"why":"filter already ~100%"});continue
+           opts=[]
+           if t["model"] in ("mb5","mp4"):
+            opts.append(("miot_reset","xiaomi_miot","call_action",{"siid":4,"aiid":1,"params":[0]}))
+            if len(t["buttons"])==1:opts.append(("reset_button","button","press",{}))
+           elif t["model"] in ("v6","m1"):
+            opts.append(("legacy_reset1","xiaomi_miot","send_command",{"method":"reset_filter1","params":[]}))
+            opts.append(("legacy_reset_alias","xiaomi_miot","send_command",{"method":"reset_filter","params":[]}))
+            if len(t["buttons"])==1:opts.append(("reset_button","button","press",{}))
+            if "fan_reset_filter" in sv.get("xiaomi_miio",{}):opts.append(("ha_miio_reset","xiaomi_miio","fan_reset_filter",{}))
+           for label,domain,method,args in opts:
+            if label=="reset_button":
+             code,_=req("/api/services/button/press",{"entity_id":t["buttons"][0]});result={"http":code}
+            else:result=call(t,domain,method,args,domain=="xiaomi_miot")
+            time.sleep(3)
+            req("/api/services/homeassistant/update_entity",{"entity_id":[t["eid"],*t["fields"].values()]})
+            time.sleep(4)
+            vals=read(t)
+            report("RESET",{"label":t["label"],"method":label,"response":result,"after":vals,"direct":query(t)})
+            if complete(vals):break
+          time.sleep(15)
+          for t in targets:
+           if t["label"] in ("living","childA","master"):report("AFTER",{"label":t["label"],"fields":read(t),"direct":query(t)})
+          PY
