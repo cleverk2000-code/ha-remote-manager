@@ -1,0 +1,150 @@
+name: Restore original apartment server and verify local image
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apartment-september-restore.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  slug='local_apartment'
+                  def api(path,body=None,t=60):
+                      args=dict(endpoint=path,method="post",timeout=t)
+                      if body is not None:args['data']=body
+                      sock.settimeout(t+20)
+                      return call('supervisor/api',**args)
+                  def checked(line):
+                      if 'APPDONE' not in run(line+" && printf '\\n%s%s\\n' APP DONE"):raise RuntimeError("stage failed")
+                  def show():
+                      result=supervisor('/addons/'+slug+'/info')
+                      print('APT app',result.get('state'),result.get('version'),result.get('ingress'),result.get('ingress_panel'),flush=True)
+                      return result
+                  old=show()
+                  assert old['version']=='1.3.6' and old['state']=='started'
+                  apppath,key=connect_ingress(slug,old)
+                  before=json.loads(admin(apppath,key,'state'))
+                  assert not before['busy']
+                  assert os.environ.get('GITHUB_RUN_ATTEMPT')=='1'
+                  orig='5f2bbf9837a8a13050f7a3b6b184ca8d58fe095ad570a9330eb7151fc5a0b2cd'
+                  tmp='3630bdeb183fd51bca40e49552d8eefa157f4073847db2c04081f93bf7c62bfc'
+                  def rebuild():
+                      api('/addons/'+slug+'/rebuild',{},t=360)
+                      for i in range(18):
+                          try:
+                              data=supervisor('/addons/'+slug+'/info')
+                              if data['state']=='stopped' and i==2:api('/addons/'+slug+'/start',t=80)
+                              if data['state']=='started':
+                                  p,c=connect_ingress(slug,data)
+                                  s=json.loads(admin(p,c,'state'))
+                                  return p,c,s
+                          except (RuntimeError,urllib.error.URLError):pass
+                          time.sleep(3)
+                      raise RuntimeError('App not ready')
+                  checked('cd /local_apps/apartment && test ! -L server.py && grep -q 1.3.6 config.yaml')
+                  checked('if ! echo "'+orig+'  server.py" | sha256sum -c - >/dev/null 2>&1; then echo "'+tmp+'  server.py" | sha256sum -c - && for f in /tmp/aptcheck.????????/original; do if test -f "$f" && test ! -L "$f" && echo "'+orig+'  $f" | sha256sum -c - >/dev/null 2>&1; then cp -p "$f" server.py.restore && mv server.py.restore server.py; break; fi; done; fi; echo "'+orig+'  server.py" | sha256sum -c -')
+                  print('SEPT verified original source',flush=True)
+                  p,c,end=rebuild()
+                  try:admin(p,c,'sept-status')
+                  except urllib.error.HTTPError as err:assert err.code==404
+                  else:raise RuntimeError('Check original image')
+                  print('SEPT restored',end['connected'],end['fees']==before['fees'],end.get('rules')==before.get('rules'),end.get('monthly_billing')==before.get('monthly_billing'),sorted(m for m in end['fees'] if re.fullmatch('2026-[01][0-9]',m)),flush=True)
+                  checked('for f in /tmp/aptcheck.????????/original; do if test -f "$f" && test ! -L "$f" && echo "'+orig+'  $f" | sha256sum -c - >/dev/null 2>&1 && echo "'+tmp+'  ${f%/*}/probe" | sha256sum -c - >/dev/null 2>&1; then rm -f "$f" "${f%/*}/src.b64" "${f%/*}/probe"; rmdir "${f%/*}"; fi; done')
+              finally:
+                  if term:term.close()
+                  sock.close()
+          main()
+          PY
