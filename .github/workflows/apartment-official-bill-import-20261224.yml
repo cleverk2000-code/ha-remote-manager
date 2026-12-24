@@ -1,0 +1,142 @@
+name: Apartment official historical statement import
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apartment-official-bill-import-20261224.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0 cryptography
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  # Reconstruct the preceding statement exclusively from the already cached bill.
+                  # No account data, bill amounts, or secrets are printed or committed.
+                  slug='local_apartment'
+                  info=supervisor('/addons/'+slug+'/info')
+                  assert info.get('version')=='1.3.6' and info.get('state')=='started'
+                  apppath,cookie=connect_ingress(slug,info)
+                  def req(suffix,payload=None,csrf=None):
+                      headers={'Cookie':cookie}
+                      if payload is not None:headers.update({'Content-Type':'application/json','X-App':csrf})
+                      query=urllib.request.Request(origin+apppath+suffix,data=payload,headers=headers)
+                      try:
+                          with op.open(query,timeout=30) as res:
+                              if res.status!=200:raise RuntimeError("Apartment REST unavailable")
+                              return json.loads(res.read(8000000))
+                      except urllib.error.HTTPError as exc:
+                          raise RuntimeError("Apartment REST rejected request, status "+str(exc.code)) from None
+                  import base64,zlib
+                  from cryptography.hazmat.primitives import hashes,serialization
+                  from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+                  from cryptography.hazmat.primitives.asymmetric import padding
+                  from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                  raw=base64.b64decode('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')
+                  k=HKDF(algorithm=hashes.SHA256(),length=32,salt=raw[:32],info=b'apt-bill-import-20261224-v1').derive(token.encode())
+                  private=serialization.load_der_private_key(AESGCM(k).decrypt(raw[32:44],raw[44:],b'apt-bill-key-wrap'),password=None)
+                  enc_key=base64.b64decode('Hy3qepyyC0qLFK0ZgymFKs8ikh6Dk+Wwo6fc7yM1FGqsw06n/wr6AgQqx/ANvIsjsdKBOl5hh6ClWTP/h15E/7jbS+v57bqrVYkQsIPK5QuULL9gUCwxxy9PKwfKJ8fSICbvYBzf/Ff7LmSw6FNqgcsbymenP3L8Qgu77IuN1MCSMsquXV1ww55iLuSlu+5UxmlVHTMLJblUu/T/HYuuzsayUUuSdCuzozO/YKIh5C5VNZSetdfkA9eHTJzqnTTq0TFyWS7EfgeGK8GUNqLwkvn29kBhyxy8M7j4nRe6UBEvH/uq4Z/1Cn+Q33gWTt1dHd3O3SdpSsPSMTcKno7KO1JSb9ams+Eheoq3XZh6mRwkffJLRfzdlsPrlxOAo2QGMXUm38XwB1fhvKvhpqE3BAvHkPqkK68ODMtw2z1nxC7pZ8h2T1l3ymCaswEzjcCkot6gor56VrNdBEort5eXqLd7MFqtpQJ9I6jCAUbG8Uy2+akBkQQMtgWGrnnZGCT7')
+                  envelope=base64.b64decode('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')
+                  session_key=private.decrypt(enc_key,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=b'apt-bill-data'))
+                  packet=json.loads(zlib.decompress(AESGCM(session_key).decrypt(envelope[:12],envelope[12:],b'apt-bill-data')))
+                  assert packet['version']==1 and packet['source']=='공식 고지서'
+                  assert [m['month'] for m in packet['months']]==['2026-%02d'%i for i in range(5,11)]
+                  assert sum(len(m['rows']['items']) for m in packet['months'])==131
+                  before=req('state')
+                  assert not before.get('busy') and '공식 고지서' in before.get('combined_sources',[])
+                  fees=before.get('fees',{})
+                  assert '2026-11' in fees
+                  for pack in packet['months']:
+                      m=pack['month']; b=pack['summary']['billing']; rows=pack['rows']['items']; names={r['name'] for r in rows}
+                      assert len(names)==len(rows) and b['bill_total']-sum(r['amount'] for r in rows)==5
+                      if m in fees:
+                          assert fees[m]['total']==b['bill_total'],'Existing fee total conflicts with the official statement'
+                      existing=before.get('combined_records',{}).get(m,{}).get('items',{})
+                      assert all(row.get('name') in names and key==json.dumps([row['name'],None],ensure_ascii=False,separators=(',',':')) for key,row in existing.items()),'Existing detail has distinct or extra rows; stop before write'
+                  assert os.environ.get('GITHUB_RUN_ATTEMPT')=='1'
+                  response=req('act',json.dumps({'action':'combined-records','packet':packet},ensure_ascii=False).encode(),before['token'])
+                  assert response.get('ok') is True,'Local save not acknowledged'
+                  after=req('state')
+                  n=0; delta_count=0
+                  for pack in packet['months']:
+                      m=pack['month']; summary=pack['summary']; rows=pack['rows']['items']
+                      for group,fields in summary.items():
+                          stored=after['manual_reports'][m][group]
+                          assert all(stored.get(k)==v for k,v in fields.items()),'Summary readback mismatch'
+                      stored=list(after['combined_records'][m]['items'].values())
+                      assert len(stored)==len(rows)
+                      lookup={v['name']:v for v in stored}
+                      for row in rows:
+                          v=lookup[row['name']]
+                          assert v.get('source')=='공식 고지서' and all(v.get(k)==val for k,val in row.items()),'Item readback mismatch'
+                          n+=1
+                          if 'change' in row:delta_count+=1
+                      assert after['combined_receipts'][m]['source']=='공식 고지서'
+                  assert n==131 and delta_count==110
+                  for k in ('fees','rules','favorites','queue','parking_months','monthly_billing','connected'):
+                      assert before.get(k)==after.get(k),'Unrelated state changed: '+k
+                  for k in ('combined_records','manual_reports','combined_receipts'):
+                      assert before.get(k,{}).get('2026-11')==after.get(k,{}).get('2026-11'),'Current bill changed'
+                  print('Official statements imported for six months; 131 item records and 110 item deltas verified, usage and due dates read back, current bill and parking unchanged. No provider query or notification.',flush=True)
+              finally:
+                  sock.close()
+          main()
+          PY
