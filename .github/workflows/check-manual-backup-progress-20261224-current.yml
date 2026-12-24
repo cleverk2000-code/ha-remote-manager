@@ -1,0 +1,42 @@
+name: Check live HA backup progress
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-manual-backup-progress-20261224-current.yml']
+permissions: {}
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,datetime as dt,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=90,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"):raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d["result"]
+          def info():
+              d=ws("backup/info")
+              assert not d.get("agent_errors"),"Backup storage query failed"
+              return d
+          d=info()
+          print("LIVE_BACKUP_PROGRESS",d["state"],json.dumps([{k:b.get(k) for k in ("name","date","with_automatic_settings")} for b in d["backups"]],ensure_ascii=False))
+          w.close()
+          PY
