@@ -1,0 +1,128 @@
+name: Replace verified local manual HA backup Dec 24 noon
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/replace-verified-manual-backup-20261224-noon.yml']
+permissions: {}
+concurrency:
+  group: ha-manual-backup
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,datetime as dt,urllib.request
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=90,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1;w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"):raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d["result"]
+          def info():
+              d=ws("backup/info")
+              assert not d.get("agent_errors"),"Backup storage query failed"
+              return d
+          def summary(b):
+              return {k:b.get(k) for k in ("backup_id","name","date","with_automatic_settings","agents","database_included","homeassistant_included","folders","addons","failed_addons","failed_folders","failed_agent_ids")}
+          assert os.environ.get('GITHUB_RUN_ATTEMPT')=='1', 'Rerun blocked to prevent duplicate backup and deletion'
+          before=info()
+          for _ in range(24):
+              if before["state"]=="idle":break
+              time.sleep(5);before=info()
+          assert before["state"]=="idle","Backup manager busy; no old backup removed"
+          all_manual=[b for b in before["backups"] if b.get("with_automatic_settings") is False]
+          agents=["hassio.local"]
+          manual=[b for b in all_manual if set(b.get("agents") or {})==set(agents)]
+          oldids={b["backup_id"] for b in manual}
+          print("OLD_LOCAL_MANUAL_COUNT",len(oldids),"OTHER_MANUAL_PRESERVED",len(all_manual)-len(manual),flush=True)
+          available={a["agent_id"] for a in ws("backup/agents/info")["agents"]}
+          assert set(agents)<=available
+          cfg=ws("backup/config/info")["config"]
+          password=cfg.get("create_backup",{}).get("password")
+          assert isinstance(password,str) and password,"Configured encryption key missing"
+          assert "hassio" in ws("get_config").get("components",[])
+          from urllib.error import HTTPError
+          import re
+          folders=["share","addons/local","ssl"]
+          # Only include media once the running Supervisor is confirmed not to recurse into NAS mounts.
+          try:
+              rr=ws("supervisor/api",endpoint="/supervisor/info",method="get")
+              version=rr.get("data",rr)["version"]
+              assert re.fullmatch(r"[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,3}",version)
+              url="https://raw.githubusercontent.com/home-assistant/supervisor/"+version+"/supervisor/backups/backup.py"
+              with urllib.request.urlopen(url,timeout=12) as res: code=res.read(150000).decode()
+              assert all(t in code for t in ("self.sys_mounts.media_mounts","mount.local_where","if full_path in excluded_paths"))
+              folders.append("media")
+              print("SUPERVISOR_VERIFIED_NETWORK_MOUNTS_EXCLUDED",version,flush=True)
+          except Exception:
+              print("MEDIA_SKIPPED_TO_AVOID_NAS_CONTENT",flush=True)
+          try:
+              rr=ws("supervisor/api",endpoint="/host/info",method="get")
+              free=rr.get("data",rr).get("disk_free")
+          except Exception:
+              free=None
+          if isinstance(free,(float,int)):
+              print("HOST_DISK_FREE_GB",free,flush=True)
+              assert free>=3,"Not enough space to stage backup safely"
+          print("SELECTED_FOLDERS",folders,flush=True)
+          assert all(set(b.get("folders") or []).issubset(folders) for b in manual),"Replacement lacks folders present in previous backup; no backups removed"
+          # Compare against currently installed add-ons, not retired historical add-ons.
+          try:
+              inventory=ws("supervisor/api",endpoint="/addons",method="get")
+              entries=inventory.get("data",inventory)["addons"]
+              current={a["slug"] for a in entries if a.get("installed",True)}
+          except Exception:
+              current={a["slug"] for b in manual for a in b.get("addons",[])}
+              print("Inventory API unavailable; verifying against prior manual backup add-ons",flush=True)
+          assert current,"Could not determine installed add-ons; old backups retained"
+          print("CURRENT_ADDON_COUNT",len(current),flush=True)
+          name="Manual Full Backup "+dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S")
+          ws("backup/generate",agent_ids=agents,include_all_addons=True,include_database=True,include_homeassistant=True,include_folders=folders,name=name,password=password)
+          print("BACKUP_STARTED",name,flush=True)
+          known={b["backup_id"] for b in before["backups"]}
+          for _ in range(145):
+              time.sleep(5);d=info()
+              candidates=[b for b in d["backups"] if b["backup_id"] not in known and b["name"]==name and b.get("with_automatic_settings") is False]
+              if d["state"]=="idle" and candidates:
+                  assert len(candidates)==1,"New manual backup not unique; all old backups retained"
+                  new=candidates[0];break
+          else:raise RuntimeError("Backup still running; all old backups retained")
+          print("NEW_MANUAL_CANDIDATE",bool(new.get("homeassistant_included")),bool(new.get("database_included")),len(new.get("addons",[])),flush=True)
+          assert new["homeassistant_included"] and new["database_included"]
+          assert set(folders)<=set(new.get("folders",[]))
+          assert set(agents)==set(new["agents"]) and all(new["agents"][a]["size"]>0 for a in agents)
+          assert not any(new.get(k) for k in ("failed_addons","failed_folders","failed_agent_ids"))
+          assert current<=set(a["slug"] for a in new.get("addons",[])),"Currently installed add-ons missing; old backups retained"
+          assert all(new["agents"][a]["protected"] for a in agents)
+          current_by_id={b["backup_id"]:b for b in d["backups"]}
+          assert oldids<=current_by_id.keys()
+          assert all(current_by_id[k].get("with_automatic_settings") is False and set(current_by_id[k].get("agents") or {})==set(agents) for k in oldids),"Manual backup scope changed; no backups removed"
+          for oldid in sorted(oldids):
+              res=ws("backup/delete",backup_id=oldid)
+              assert not res.get("agent_errors")
+          after=info()
+          final_by_id={b["backup_id"]:b for b in after["backups"]}
+          assert new["backup_id"] in final_by_id and oldids.isdisjoint(final_by_id)
+          assert final_by_id[new["backup_id"]]["agents"][agents[0]]["size"]==new["agents"][agents[0]]["size"]
+          assert (known-oldids)<=set(b["backup_id"] for b in after["backups"])
+          print("ALL_OLD_MANUALS_DELETED_NEW_VERIFIED","deleted",len(oldids),flush=True)
+          print("FINAL_BACKUP_VERIFIED",new["agents"][agents[0]]["size"],len(new.get("addons",[])),len(known-oldids),flush=True)
+          w.close()
+          PY
