@@ -1,0 +1,167 @@
+name: Apartment read-only energy audit 1.3.9
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apartment-energy-api-audit-139.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0 cryptography
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  slug='local_apartment'
+                  def api(path,body=None,t=60):
+                      args=dict(endpoint=path,method="post",timeout=t)
+                      if body is not None:args['data']=body
+                      sock.settimeout(t+20)
+                      return call('supervisor/api',**args)
+                  def checked(line):
+                      if 'APPDONE' not in run(line+" && printf '\\n%s%s\\n' APP DONE"):raise RuntimeError("stage failed")
+                  def show():
+                      result=supervisor('/addons/'+slug+'/info')
+                      print('APT app',result.get('state'),result.get('version'),result.get('ingress'),result.get('ingress_panel'),flush=True)
+                      return result
+                  old=show()
+                  assert old['version']=='1.3.8' and old['state']=='started'
+                  apppath,key=connect_ingress(slug,old)
+                  before=json.loads(admin(apppath,key,'state'))
+                  assert not before['busy'] and before['connected'] and os.environ.get('GITHUB_RUN_ATTEMPT')=='1'
+                  assert time.time()>=max(before.get('aftersync',0),before.get('afterhistory',0),before.get('afterreport-sync',0))
+                  checked("dst=/local_apps/apartment && test -d $dst && test ! -L $dst && grep -q '^version: \"1.3.8\"' $dst/config.yaml && td=$(mktemp -d /tmp/aptaudit.XXXXXXXX)")
+                  checked("cd \"$dst\" && printf '%s\\n' 'd4b88d21a93d464473ee338234fe0361f9007248c5cc263191828f268c019ddb  server.py' '49aadfe29af6e2fdedef92792869a5dc7f6fff770d70e9bba18c4b6b457e9b55  config.yaml' | sha256sum -c -")
+                  enc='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'
+                  for i in range(0,len(enc),720):
+                      checked("printf '%s' '"+enc[i:i+720]+"' >> \"$td/src.b64\"")
+                  backup="/config/.apartment-energy-audit-v138-"+os.environ["GITHUB_RUN_ID"]+".tgz"
+                  checked("base64 -d \"$td/src.b64\" > \"$td/a.tgz\" && (printf '%s  %s\\n' '6fadb2fb8fba925da4112ff92cc90363cf6835f9dccc58fa2876c33b71eb69b9' \"$td/a.tgz\" | sha256sum -c -) && test ! -e "+backup+" && (umask 077; tar -czf "+backup+" -C \"$dst\" config.yaml server.py) && tar -xzf \"$td/a.tgz\" -C \"$dst\"")
+                  checked("cd \"$dst\" && printf '%s\\n' 'ba00688856725abe3d77cac384f2cfda786c4c7e6e63500f251e33a064875d2b  server.py' '10852c378151f35b04c3425a16a97c53c5a9e41ca289dc936078a4cfd3c315bd  config.yaml' | sha256sum -c -")
+                  api('/store/reload',t=160)
+                  assert supervisor('/store/addons/'+slug).get('version_latest')=='1.3.9'
+                  api('/store/addons/'+slug+'/update',t=520)
+                  for attempt in range(24):
+                      try:
+                          res=show()
+                          if res['state']!='started':
+                              api('/addons/'+slug+'/start',t=100);time.sleep(4)
+                              continue
+                          apppath,key=connect_ingress(slug,res)
+                          html=admin(apppath,key,'')
+                          after=json.loads(admin(apppath,key,'state'))
+                          break
+                      except urllib.error.URLError:
+                          if attempt==23:raise
+                          time.sleep(5)
+                  assert res['version']=='1.3.9' and res['state']=='started' and not after['busy']
+                  assert hashlib.sha256(html).hexdigest()=='01a96abd48764fcbd53fc314121376a2d287483a3c54ccc124fe5cd8f770c26b'
+                  for k in ('manual_reports','fees','combined_records','combined_receipts','favorites','parking_months','queue','rules','monthly_billing','connected','energy_comparisons'):
+                      assert before.get(k)==after.get(k),'Cached state changed: '+k
+                  request=urllib.request.Request(origin+apppath+'act',data=b'{"action":"energy-api-audit"}',headers={'Cookie':key,'Content-Type':'application/json','X-App':after['token']})
+                  with op.open(request,timeout=30) as rr:
+                      assert rr.status==200 and json.loads(rr.read(100000)).get('ok') is True
+                  for attempt in range(30):
+                      time.sleep(5)
+                      final=json.loads(admin(apppath,key,'state'))
+                      if not final.get('busy'):break
+                  assert not final.get('busy')
+                  results=final.get('energyApiAudit',{})
+                  for k in ('manual_reports','fees','combined_records','combined_receipts','favorites','parking_months','queue','rules','monthly_billing','energy_comparisons'):
+                      assert before.get(k)==final.get(k),'Cached state changed: '+k
+                  print('AUDIT_SCHEMA_ONLY',json.dumps(results,ensure_ascii=True),flush=True)
+                  print('AUDIT_COMPLETE no values logged, no login or parking',flush=True)
+              finally:
+                  if term:term.close()
+                  sock.close()
+          main()
+          PY
