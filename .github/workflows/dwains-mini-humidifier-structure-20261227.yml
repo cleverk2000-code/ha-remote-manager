@@ -1,0 +1,86 @@
+name: Inspect actual mounted humidifier card internals
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-mini-humidifier-structure-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          src=raw("/local/community/mini-humidifier/mini-humidifier-bundle.js").decode()
+          for k in ("entity__info__name_wrap","mh-target_humidifier__state","ctl-wrap","mh-target-humidity"):
+              i=src.find(k);print("PLUGIN_SNIP",k,src[max(0,i-220):i+550])
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > structure.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();await page.goto(base.origin+'/dwains-more/home#agibang_2',{waitUntil:'domcontentloaded',timeout:60000});
+            const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+            const wrapper=root.locator('[data-room-card-id="card:00-room-humidifier.yaml"]').first();await wrapper.waitFor({state:'attached',timeout:45000});await wrapper.scrollIntoViewIfNeeded();
+            await page.getByText('해담이방 가습기',{exact:true}).first().waitFor({state:'attached',timeout:30000});
+            const data=await wrapper.evaluate(w=>{
+              const out=[],roots=[w];
+              while(roots.length){const r=roots.pop();for(const el of r.querySelectorAll('*')){
+                if(el.shadowRoot)roots.push(el.shadowRoot);
+                if(el.shadowRoot?.querySelector('.mh-humidifier__core')||el.shadowRoot?.querySelector('.mh-target_humidifier')){
+                  const sr=el.shadowRoot,nodes=[];
+                  for(const n of sr.querySelectorAll('*')){
+                    if(!n.className||typeof n.className!=='string')continue;
+                    const b=n.getBoundingClientRect(),s=getComputedStyle(n);
+                    nodes.push({tag:n.tagName,cls:n.className,rect:[b.x,b.y,b.width,b.height],display:s.display,position:s.position,margin:s.margin,flex:s.flex});
+                  }
+                  out.push({tag:el.tagName,html:sr.innerHTML.slice(0,9000),nodes});
+                }
+              }}return out;
+            });console.log('ACTUAL_MINI_STRUCTURE',JSON.stringify(data));assert(data.length>=1);
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node structure.cjs
