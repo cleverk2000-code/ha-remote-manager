@@ -1,0 +1,72 @@
+name: Inspect study lamp and existing bulk-off sequences
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-study-lamp-inspect-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          keys=("switch.zigbee_switch_switch_3","sensor.zigbee_switch_power_3","switch.haneulibang_haneulibang_peulreogeu_socket")
+          for key in keys:
+              s=states[key];print("LAMP_INPUT",key,s["state"],s["attributes"].get("unit_of_measurement"))
+          conf=ws("dwains_more/configuration/get")
+          for key in keys:
+              print("DISPLAY",key,json.dumps(conf.get("entities",{}).get(key,{}),ensure_ascii=False))
+          print("GROUP",json.dumps(conf["area_cards"]["agibang"]["dd-dwain-study-group.yaml"],ensure_ascii=False))
+          print("LIGHTS",json.dumps(conf["area_cards"]["agibang"]["entities.yaml"],ensure_ascii=False))
+          print("HA_VERSION",api("/api/config")["version"])
+          print("existing_study_lights",[e for e in states if e.startswith("light.") and ("study" in e or "seutaendeu" in e)])
+          for e,s in states.items():
+              if not e.startswith(("automation.","script.")):continue
+              name=s["attributes"].get("friendly_name","")
+              if not any(x in name for x in ("소등","외출","조명","스탠드","귀가")):continue
+              if e.startswith("automation."):
+                  aid=s["attributes"].get("id")
+                  if not aid:continue
+                  p="/api/config/automation/config/"+str(aid)
+              else:p="/api/config/script/config/"+e.split(".",1)[1]
+              try: cfg=api(p)
+              except Exception:continue
+              st=json.dumps(cfg,ensure_ascii=False)
+              if keys[0] in st or "states.light" in st or "light.turn_off" in st or "light.turn_on" in st:
+                  print("EXISTING",json.dumps({"id":e,"path":p,"name":name,"plug":keys[0] in st,"dynamic":"states.light" in st,"sequence":cfg.get("actions",cfg.get("sequence",[])) if keys[0] in st else []},ensure_ascii=False))
+          w.close()
+          PY
