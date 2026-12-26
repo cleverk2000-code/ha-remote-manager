@@ -1,0 +1,55 @@
+name: Verify compact bathroom laundry dashboard UI
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-laundry-bathroom-verify-20261226.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const specs=[
+             {area:'mein_cimsil',title:'안방 조명',names:['조명1','조명2','무드등','화장대','드레스룸','화장실 1','화장실 2']},
+             {area:'geosil',title:'거실 조명',names:['조명','간접등','무드등']},
+             {area:'bogdo',title:'복도 조명',names:['복도','화장실 1','화장실 2'],environment:['sensor.hwajangsilmosyeonsenseo_humidity','sensor.hwajangsilmosyeonsenseo_temperature']},
+             {area:'setagsil',environment:['sensor.setagsilmosyeonsenseo_humidity','sensor.setagsilmosyeonsenseo_temperature'],tiles:[['cover.setagsilcangmun_window','창문'],['light.setagsiljeondeung_switch','조명'],['binary_sensor.setagsilmosyeonsenseo_presence','재실']]}
+            ];
+            for(const spec of specs){
+             const page=await context.newPage();await page.goto(base.origin+'/dwains-more/home#'+spec.area,{waitUntil:'domcontentloaded',timeout:60000});
+             if(spec.title)await page.getByText(spec.title,{exact:true}).first().waitFor({state:'attached',timeout:40000});
+             if(spec.environment)await page.getByText('습도',{exact:true}).first().waitFor({state:'attached',timeout:40000});
+             const info=await page.evaluate(()=>{
+              const stack=[document],groups=[],tiles=[],sensors=[];
+              while(stack.length){for(const el of stack.pop().querySelectorAll('*')){
+               if(el.shadowRoot)stack.push(el.shadowRoot);
+               const c=el._config||el.config||{};
+               if(el.tagName==='HUI-ENTITIES-CARD')groups.push({title:c.title||'',rows:(c.entities||[]).map(x=>({id:x.entity||x,name:x.name}))});
+               if(el.tagName==='HUI-TILE-CARD')tiles.push({id:c.entity,name:c.name,primary:c.primary});
+               if(el.tagName==='HUI-SENSOR-CARD')sensors.push(c.entity);
+               if(el.tagName.startsWith('DDMORE-DUAL-PLUG-CARD'))tiles.push({id:c.entity,name:c.name});
+              }}return {groups,tiles,sensors};
+             });
+             if(spec.title){const group=info.groups.find(x=>x.title===spec.title);assert(group);assert.deepEqual(group.rows.map(x=>x.name),spec.names);}
+             if(spec.environment){const group=info.groups.find(x=>spec.environment.every(e=>x.rows.some(r=>r.id===e)));assert(group);assert.deepEqual(group.rows.map(x=>x.name),['습도','온도']);assert(!spec.environment.some(x=>info.sensors.includes(x)||info.tiles.some(t=>t.id===x)));}
+             if(spec.tiles){for(const [id,name] of spec.tiles){const tile=info.tiles.find(t=>t.id===id);assert(tile&& (tile.name===name||JSON.stringify(tile.primary).includes(name)),JSON.stringify(tile));}assert(info.tiles.some(t=>t.id==='switch.setagsil_plug_power_active'&&t.name==='음식물처리기'));}
+             console.log('COMPACT_ROOM_VERIFIED',spec.area);await page.close();
+            }
+            console.log('ALL_COMPACT_ROOMS_VERIFIED');
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node verify.cjs
