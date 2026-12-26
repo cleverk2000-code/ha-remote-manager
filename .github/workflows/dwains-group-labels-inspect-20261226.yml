@@ -1,0 +1,57 @@
+name: Inspect Dwains lighting and purifier groups
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-group-labels-inspect-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          conf=ws("dwains_more/configuration/get")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          areas={a["area_id"]:a["name"] for a in ws("config/area_registry/list")}
+          for area,cards in conf.get("area_cards",{}).items():
+              for filename,card in cards.items():
+                  if card.get("type")!="entities": continue
+                  rows=card.get("entities",[])
+                  ids=[r if isinstance(r,str) else r.get("entity","") for r in rows]
+                  if not any(e.startswith("light.") or "air_purifier" in e or "jeondeung" in e or "mudeudeung" in e for e in ids): continue
+                  print("CARD",json.dumps({"area":area,"area_name":areas.get(area),"filename":filename,"title":card.get("title"),"rows":[{"id":e,"name":r.get("name") if isinstance(r,dict) else None,"friendly":states.get(e,{}).get("attributes",{}).get("friendly_name")} for e,r in zip(ids,rows)]},ensure_ascii=False))
+          w.close()
+          PY
