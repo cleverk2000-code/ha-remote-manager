@@ -1,0 +1,96 @@
+name: Inspect humidifier slider structure and purifier filter sensors
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-humidifier-purifier-inspect-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          conf=ws("dwains_more/configuration/get")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          reg=ws("config/entity_registry/list")
+          for a in ("geosil","mein_cimsil","agibang_2","agibang"):
+              for f,c in conf["area_cards"][a].items():
+                  if "humidifier" in c.get("type","") or str(c.get("title","")).endswith(" 공기청정기"):
+                      print("GROUP",json.dumps({"area":a,"file":f,"card":c},ensure_ascii=False))
+                      if str(c.get("title","")).endswith(" 공기청정기"):
+                          fan=next((r["entity"] for r in c["entities"] if r["entity"].startswith("fan.") and "air_purifier" in r["entity"]),None)
+                          device=next(r.get("device_id") for r in reg if r["entity_id"]==fan)
+                          for r in reg:
+                              if r.get("device_id")!=device or not r["entity_id"].startswith("sensor."):continue
+                              e=r["entity_id"];s=states.get(e,{})
+                              if "filter" in e.lower() or "필터" in str(r.get("original_name")):
+                                  print("FILTER",json.dumps({"area":a,"id":e,"name":s.get("attributes",{}).get("friendly_name"),"original_name":r.get("original_name"),"state":s.get("state"),"unit":s.get("attributes",{}).get("unit_of_measurement"),"disabled":r.get("disabled_by")},ensure_ascii=False))
+          print("MINI_RESOURCE",json.dumps([r.get("url") for r in ws("lovelace/resources") if "humidifier" in str(r.get("url","")).lower()]))
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > inspect-mini.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();await page.goto(base.origin+'/dwains-more/home#agibang_2',{waitUntil:'domcontentloaded',timeout:60000});
+            const card=page.locator('mini-humidifier');await card.first().waitFor({state:'attached',timeout:45000});await page.waitForTimeout(1500);
+            const result=await card.first().evaluate(el=>{
+             const root=el.shadowRoot;
+             const rect=n=>{const r=n.getBoundingClientRect();return [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)]};
+             const out=[];
+             const walk=(sr,depth)=>{if(depth>3)return;for(const n of sr.querySelectorAll('*')){
+               if(n.tagName==='STYLE'||n.tagName==='SVG'||n.tagName==='PATH')continue;
+               if(n.className&&typeof n.className==='string'||['HA-SLIDER','HA-CARD','MMP-PROGRESS','MMP-SLIDER'].includes(n.tagName)){
+                const s=getComputedStyle(n);out.push({depth,tag:n.tagName,cls:typeof n.className==='string'?n.className:'',id:n.id,text:n.childElementCount===0?n.textContent.trim().slice(0,65):'',rect:rect(n),position:s.position,display:s.display,grid:s.gridArea,top:s.top,right:s.right,transform:s.transform});
+               }
+               if(n.shadowRoot)walk(n.shadowRoot,depth+1);
+             }};
+             walk(root,0);return {tag:el.tagName,html:root.innerHTML.slice(0,13000),nodes:out.slice(0,100)};
+            });
+            console.log('MINI_DOM',JSON.stringify(result));
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node inspect-mini.cjs
