@@ -1,0 +1,160 @@
+name: Configure study lamp measured-power light and relocate room card
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-study-lamp-apply-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import copy
+          P="sensor.zigbee_switch_power_3"; S="switch.zigbee_switch_switch_3"
+          area="agibang"; group="dd-dwain-study-group.yaml"; lighting="entities.yaml"
+          script_id="dwains_study_lamp_off"; script_entity="script."+script_id
+          script_path="/api/config/script/config/"+script_id
+          light_id="light.haneulibang_study_lamp"
+          bulk=["automation.oecul_gwiga_tonghab_jadonghwa_jeonce_jomyeong_nanbang","automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe"]
+          states={s["entity_id"]:s for s in ws("get_states")}
+          assert states[S]["state"]=="on" and states[P]["attributes"]["unit_of_measurement"]=="W"
+          assert script_entity not in states and light_id not in states
+          assert all(states[x]["attributes"].get("current",0)==0 for x in bulk)
+          original_automations={x:api("/api/config/automation/config/"+str(states[x]["attributes"]["id"])) for x in bulk}
+          assert all(S in json.dumps(c) for c in original_automations.values())
+          conf=ws("dwains_more/configuration/get")
+          original_cards=copy.deepcopy(conf["area_cards"][area])
+          old_group=original_cards[group]; old_light=original_cards[lighting]
+          assert [r["entity"] for r in old_group["entities"]]==[S,P,"switch.haneulibang_haneulibang_peulreogeu_socket"]
+          assert old_light["title"]=="하늘이방 조명" and old_light["type"]=="entities"
+          valid="is_number(states('"+P+"')) and states('"+P+"')|float(-1)>=0"
+          active=valid+" and states('"+P+"')|float(-1)>=1"
+          inactive=valid+" and states('"+P+"')|float(-1)<1"
+          allowed=" and ".join("state_attr('"+e+"','current')|int(0)==0" for e in bulk)
+          def tpl(s):return "{{ "+s+" }}"
+          def cond(s):return {"condition":"template","value_template":tpl(s)}
+          def wait(s,seconds):return {"wait_template":tpl(s),"timeout":{"seconds":seconds},"continue_on_timeout":True}
+          def action(a):return {"action":a,"target":{"entity_id":S},"continue_on_error":True}
+          script={"alias":"하늘이방 공부스탠드 끄기","description":"실측 1W 이상일 때만 1초 전원 차단 후 복전하고 1W 미만을 확인. 기존 전체소등/외출 릴레이 동작과 중복되지 않도록 해당 자동화 실행 중에는 건너뜁니다.","mode":"single","max_exceeded":"silent","sequence":[
+              cond("("+active+") and is_state('"+S+"','on') and ("+allowed+")"),
+              action("switch.turn_off"),
+              wait("is_state('"+S+"','off')",4),
+              {"delay":{"seconds":1}},
+              action("switch.turn_on"),
+              wait("is_state('"+S+"','on')",5),
+              {"if":[cond("not is_state('"+S+"','on')")],"then":[action("switch.turn_on"),wait("is_state('"+S+"','on')",5)]},
+              {"if":[cond("not is_state('"+S+"','on')")],"then":[{"stop":"공부스탠드 플러그 복전 미확인","error":True}]},
+              {"delay":{"seconds":2}},
+              wait(inactive,15),
+              {"if":[cond("not ("+inactive+")")],"then":[{"stop":"공부스탠드 소비전력 1W 미만 미확인","error":True}]}
+          ]}
+          state_tpl=tpl("is_state('"+script_entity+"','on') or ("+active+")")
+          avail_tpl=tpl("("+valid+") and states('"+S+"') in ['on','off']")
+          def render(t):return raw("/api/template",{"template":t}).decode().strip()
+          assert render(avail_tpl).lower()=="true"
+          print("TEMPLATE_BEFORE",render(tpl(active)),render(avail_tpl))
+          def save_card(filename,card):
+              res=ws("dwains_more/add_card",page="areas",area_id=area,filename=filename.removesuffix(".yaml"),card_data=json.dumps(card,ensure_ascii=False),position=card["position"],colSpan=card["col_span"],rowSpan=card["row_span"],colSpanLg=card["col_span_lg"],rowSpanLg=card["row_span_lg"],colSpanXl=card["col_span_xl"],rowSpanXl=card["row_span_xl"])
+              assert res["card"]==card
+          # Create an actual template light helper via HA's supported configuration flow.
+          api(script_path,script)
+          got=api(script_path)
+          assert all(got.get(k)==v for k,v in script.items())
+          for _ in range(15):
+              try: ss=api("/api/states/"+script_entity);break
+              except urllib.error.HTTPError:time.sleep(1)
+          else: raise RuntimeError("Script entity missing")
+          assert ss["state"]=="off"
+          flow=api("/api/config/config_entries/flow",{"handler":"template","show_advanced_options":True})
+          assert flow["type"]=="menu" and "light" in flow["menu_options"]
+          fp="/api/config/config_entries/flow/"+flow["flow_id"]
+          flow=api(fp,{"next_step_id":"light"})
+          assert flow["type"]=="form" and flow["step_id"]=="light"
+          names={x["name"] for x in flow["data_schema"]}
+          assert {"name","state","turn_on","turn_off","additional_options"}<=names,names
+          form={"name":"하늘이방 공부스탠드","state":state_tpl,"turn_on":[{"stop":"공부스탠드는 본체에서 직접 켜세요."}],"turn_off":[{"action":script_entity}],"additional_options":{"availability":avail_tpl}}
+          created=api(fp,form)
+          assert created["type"]=="create_entry",str({k:created.get(k) for k in ("type","errors","step_id")})
+          entry=created.get("result") or {}
+          eid=entry.get("entry_id")
+          assert eid
+          for _ in range(20):
+              registry=ws("config/entity_registry/list")
+              matches=[r for r in registry if r.get("config_entry_id")==eid and r["entity_id"].startswith("light.")]
+              if len(matches)==1:break
+              time.sleep(1)
+          else: raise RuntimeError("Template light registry missing")
+          orig_id=matches[0]["entity_id"]
+          assert orig_id not in states
+          updated=ws("config/entity_registry/update",entity_id=orig_id,new_entity_id=light_id,area_id=area,icon="mdi:desk-lamp")
+          for _ in range(20):
+              try: light=api("/api/states/"+light_id);break
+              except urllib.error.HTTPError:time.sleep(1)
+          else: raise RuntimeError("Template light state missing")
+          assert light["state"]==("on" if render(tpl(active)).lower()=="true" else "off"),light["state"]
+          print("HELPER_CREATED",light_id,light["state"],"script",script_entity)
+          # Exclude only the original study switch from dashboard summaries, not HA.
+          snap=api("/api/dwain_addon/layout")
+          assert snap["target"]=="dwains_more" and not snap.get("pending")
+          assert snap["registry"]["entities"][light_id]["area_id"]==area
+          patch={S:{"excluded":True},light_id:{"hidden_in_area":True}}
+          req={"revision":snap["revision"],"patch":{"entities":patch}}
+          preview=api("/api/dwain_addon/layout",{"action":"preview",**req})
+          assert "error" not in preview
+          applied=api("/api/dwain_addon/layout",{"action":"apply",**req})
+          assert "error" not in applied
+          new=copy.deepcopy(old_light)
+          insert=next((i for i,r in enumerate(new["entities"]) if r["entity"].startswith("sensor.")),len(new["entities"]))
+          new["entities"].insert(insert,{"entity":light_id,"name":"공부스탠드"})
+          try:
+              save_card(lighting,new)
+              ws("dwains_more/remove_card",page="areas",area_id=area,filename=group.removesuffix(".yaml"))
+              final=ws("dwains_more/configuration/get")
+              expected=copy.deepcopy(original_cards);expected[lighting]=new;expected.pop(group)
+              assert final["area_cards"][area]==expected
+              assert final["entities"][S]["excluded"] is True and final["entities"][light_id]["hidden_in_area"] is True
+          except Exception:
+              # The requested card removal is reversible; restore both definitions on failure.
+              save_card(lighting,old_light)
+              save_card(group,old_group)
+              raise
+          final_states={s["entity_id"]:s for s in ws("get_states")}
+          for e in bulk:assert api("/api/config/automation/config/"+str(final_states[e]["attributes"]["id"]))==original_automations[e],e
+          assert final_states[S]["state"]=="on" and final_states[script_entity]["state"]=="off"
+          print("STUDY_LAMP_VERIFIED",light_id,final_states[light_id]["state"],"existing bulk-off sequences unchanged; no physical action performed")
+          w.close()
+          PY
