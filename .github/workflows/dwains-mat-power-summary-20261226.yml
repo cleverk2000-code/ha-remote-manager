@@ -1,0 +1,153 @@
+name: Install measured mat and laundry switch summaries
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-mat-power-summary-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def layout(domain):
+              d=ws(domain+"/configuration/get")
+              d.pop("installed_version",None)
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          more=layout("dwains_more")
+          manager=api("/api/dwain_addon/layout")
+          assert manager.get("target")=="dwains_more"
+          target="210e1ecd2f506fb08f1feb1f9fbde1442da73cad"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          print("BEFORE_MORE_LAYOUT",more,flush=True)
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          assert hashlib.sha1(b"blob "+str(len(served)).encode()+b"\0"+served).hexdigest()=="8e5381aed7abba7c453525a290c3095b5a9d873f"
+          assert b"dwains-more-8e5381ae.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-8e5381ae.js")==served
+          import subprocess
+          with open("/tmp/more-energy-check.js","wb") as f:f.write(served)
+          subprocess.run(["node","--check","/tmp/more-energy-check.js"],check=True)
+          api("/api/services/dwains_more/reload",{})
+          assert more==layout("dwains_more")
+          assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("ROOM_BUNDLE_VERIFIED_RELOADED_LAYOUT_UNCHANGED",flush=True)
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-mat.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const specs=[
+              ['mein_cimsil','switch.anbang_mat_power_active','switch.mein_cimsil_anbang_peulreogeu_socket','sensor.mein_cimsil_anbang_peulreogeu_power'],
+              ['agibang','switch.haneulibang_mat_power_active','switch.haneulibang_haneulibang_peulreogeu_socket','sensor.haneulibang_haneulibang_peulreogeu_power'],
+              ['setagsil','switch.setagsil_plug_power_active','switch.zigbee_switch_switch_2','sensor.zigbee_switch_power_2']
+            ];
+            const page=await context.newPage();
+            await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const badge=page.locator('.room-device-badge[data-domain="climate"] ha-icon').first();await badge.waitFor({state:'attached',timeout:55000});
+            const summary=await badge.evaluate((n,specs)=>{
+             const root=n.getRootNode().host,h=root.badgesCard,hs=h.domains.switch.entities.map(e=>e.entity_id),states=root._hass.states;
+             return specs.map(([area,newId,rawId,power])=>{
+              const a=root.data.find(x=>x.area.area_id===area),group=root._entitiesByDomain(a.entities),room=(group.switch||[]).map(e=>e.entity_id);
+              const w=Number(states[power].state),expected=states[rawId].state==='on'&&Number.isFinite(w)&&w>=3;
+              return {area,state:states[newId].state,w,expected,header:hs.includes(newId),oldHeader:hs.includes(rawId),room:room.includes(newId),oldRoom:room.includes(rawId),active:h._switchPowerActive(states[newId]),roomActive:root._switchPowerActive(states[newId])};
+             });
+            },specs);
+            console.log('MEASURED_SUMMARY',JSON.stringify(summary));
+            assert(summary.every(x=>x.header&&!x.oldHeader&&x.room&&!x.oldRoom&&x.active===x.expected&&x.roomActive===x.expected&&x.state===(x.expected?'on':'off')));
+            await page.close();
+            for(const [area,newId,rawId,power] of specs){
+              const p=await context.newPage();
+              await p.goto(base.origin+'/dwains-more/home#'+area,{waitUntil:'domcontentloaded',timeout:60000});
+              const label=area==='setagsil'?'세탁실 플러그':'온열매트';
+              await p.getByText(label,{exact:true}).first().waitFor({state:'attached',timeout:45000});
+              const result=await p.evaluate(([newId,rawId,power])=>{
+               const stack=[document],items=[];
+               while(stack.length){for(const el of stack.pop().querySelectorAll('*')){
+                 if(el.shadowRoot)stack.push(el.shadowRoot);
+                 if(el.tagName==='HUI-TILE-CARD'){const c=el._config||el.config||{};items.push({id:c.entity,action:c.tap_action,iconAction:c.icon_tap_action,state:el.hass?.states?.[c.entity]?.state||el._hass?.states?.[c.entity]?.state});}
+               }}return {helper:items.find(x=>x.id===newId),old:items.some(x=>x.id===rawId),meter:items.some(x=>x.id===power)};
+              },[newId,rawId,power]);
+              console.log('ROOM_TILE',area,JSON.stringify(result));
+              assert(result.helper&&!result.old&&!result.meter);
+              for(const a of [result.helper.action,result.helper.iconAction])assert(a?.perform_action==='switch.toggle'&&a.target.entity_id===rawId);
+              await p.close();
+            }
+            console.log('THREE_TILES_MEASURED_SUMMARY_VERIFIED_NO_PHYSICAL_ACTION');
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node verify-mat.cjs
