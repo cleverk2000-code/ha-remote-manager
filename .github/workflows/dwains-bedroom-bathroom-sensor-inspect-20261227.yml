@@ -1,0 +1,54 @@
+name: Locate current main bedroom bathroom sensor IDs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-bedroom-bathroom-sensor-inspect-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          snap=api("/api/dwain_addon/layout")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          reg=ws("config/entity_registry/list")
+          for x in reg:
+              e=x["entity_id"];s=states.get(e,{})
+              if "anbanghwajangsil" in e or ((x.get("area_id")=="mein_cimsil" or snap["registry"]["entities"].get(e,{}).get("area_id")=="mein_cimsil") and (s.get("attributes",{}).get("device_class") in ("humidity","temperature","presence","motion"))):
+                  print("BEDROOM_SENSOR",json.dumps({"id":e,"name":s.get("attributes",{}).get("friendly_name"),"class":s.get("attributes",{}).get("device_class"),"state":s.get("state"),"disabled":x.get("disabled_by"),"area":snap["registry"]["entities"].get(e,{}).get("area_id"),"device":x.get("device_id")},ensure_ascii=False))
+          w.close()
+          PY
