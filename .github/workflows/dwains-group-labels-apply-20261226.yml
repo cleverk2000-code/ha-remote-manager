@@ -1,0 +1,82 @@
+name: Apply Dwains More group titles and row display names
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-group-labels-apply-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import copy
+          spec=json.loads(r'''[{"area":"jubang","file":"entities.yaml","title":"주방 조명","ids":["light.bestin_light_1_0","light.bestin_light_1_1","light.bestin_light_1_2"],"names":["조명1","조명2","조명3"]},{"area":"geosil","file":"entities.yaml","title":"거실 조명","ids":["light.geosil_geosiljeondeung_switch","light.geosilmudeudeung_switch","light.geosil_geosilmudeudeung"],"names":["전등","간접등","무드등"]},{"area":"geosil","file":"entities20230122224943.yaml","title":"거실 공기청정기","ids":["fan.zhimi_v6_cdc5_air_purifier","fan.bestin_ventilation","sensor.geosil_aqi_2","sensor.zhimi_v6_cdc5_pm25_density","sensor.zhimi_v6_cdc5_relative_humidity","sensor.zhimi_v6_cdc5_indoor_temperature","sensor.zhimi_v6_cdc5_filter_life_level"],"names":["전원","환기","AQI","PM2.5","습도","온도","필터 수명"]},{"area":"agibang","file":"entities.yaml","title":"하늘이방 조명","ids":["light.bestin_light_4_0","light.bestin_light_4_1","light.haneulibang_haneulibang_mudeudeung","sensor.bestin_light_4_dcvalue"],"names":["조명1","조명2","무드등","조명 전류량"]},{"area":"agibang","file":"entities20251029105051.yaml","title":"하늘이방 공기청정기","ids":["fan.zhimi_m1_9401_air_purifier","sensor.haneulibang_aqi","sensor.zhimi_m1_9401_indoor_temperature","sensor.zhimi_m1_9401_relative_humidity","sensor.zhimi_m1_9401_pm25_density"],"names":["전원","AQI","온도","습도","PM2.5"]},{"area":"bogdo","file":"02-dwain-light-group.yaml","title":"복도 조명","ids":["switch.bogdojeondeung_switch","light.bogdo_hwajangsiljeondeung_switch","light.bogdo_hwajangsiljeondeung_switch_2"],"names":["복도전등","화장실 전등 1","화장실 전등 2"]},{"area":"agibang_2","file":"dd-dwain-purifier-group.yaml","title":"해담이방 공기청정기","ids":["fan.zhimi_mp4_8606_air_purifier_2","sensor.haedamibang_aqi","sensor.zhimi_mp4_8606_pm25_density_2","sensor.zhimi_mp4_8606_relative_humidity_2","sensor.zhimi_mp4_8606_temperature_2","sensor.zhimi_mp4_8606_filter_life_level_2"],"names":["전원","AQI","PM2.5","습도","온도","필터 수명"]},{"area":"agibang_2","file":"entities.yaml","title":"해담이방 조명","ids":["light.bestin_light_3_0","light.bestin_light_3_1","light.yeelink_bslamp1_7225_light","sensor.bestin_light_3_dcvalue","automation.haedamibang_beseutin_jomyeong_yagan_jadong_sodeung"],"names":["조명1","조명2","무드등","조명 전류량","자동 소등"]},{"area":"mein_cimsil","file":"entities.yaml","title":"안방 조명","ids":["light.bestin_light_2_0","light.bestin_light_2_1","light.mein_cimsil_anbangmudeudeung","light.hwajangdaedeureseurum_switch","light.hwajangdaedeureseurum_switch_2","light.anbanghwajangsiljeondeung_switch","light.anbanghwajangsiljeondeung_switch_2"],"names":["조명1","조명2","무드등","화장대 전등","드레스룸 전등","화장실 전등 1","화장실 전등 2"]},{"area":"mein_cimsil","file":"entities20250228231601.yaml","title":"안방 공기청정기","ids":["fan.zhimi_mb5_ada5_air_purifier","sensor.mein_cimsil_aqi","sensor.zhimi_mb5_ada5_relative_humidity","sensor.zhimi_mb5_ada5_temperature","sensor.zhimi_mb5_ada5_pm25_density"],"names":["전원","AQI","습도","온도","PM2.5"]}]''')
+          before=ws("dwains_more/configuration/get")
+          plans=[]
+          def members(card):
+              return [r if isinstance(r,str) else r.get("entity") for r in card["entities"]]
+          for p in spec:
+              old=before["area_cards"][p["area"]][p["file"]]
+              assert old["type"]=="entities" and members(old)==p["ids"],p["file"]
+              new=copy.deepcopy(old);new["title"]=p["title"]
+              new["entities"]=[dict({"entity":r} if isinstance(r,str) else r,name=name) for r,name in zip(old["entities"],p["names"])]
+              assert members(new)==members(old)
+              plans.append((p,old,new))
+          def save(p,card):
+              result=ws("dwains_more/add_card",page="areas",area_id=p["area"],filename=p["file"].removesuffix(".yaml"),card_data=json.dumps(card,ensure_ascii=False),position=card["position"],colSpan=card["col_span"],rowSpan=card["row_span"],colSpanLg=card["col_span_lg"],rowSpanLg=card["row_span_lg"],colSpanXl=card["col_span_xl"],rowSpanXl=card["row_span_xl"])
+              assert result.get("card")==card
+          attempted=[]
+          try:
+              for p,old,new in plans:
+                  if old!=new:
+                      attempted.append((p,old,new))
+                      save(p,new)
+              after=ws("dwains_more/configuration/get")
+              expected=copy.deepcopy(before["area_cards"])
+              for p,old,new in plans:
+                  expected[p["area"]][p["file"]]=new
+              assert after["area_cards"]==expected,"Unexpected card changes"
+              for key in ("entities","areas","devices","entity_cards","area_card_order"):
+                  assert before.get(key)==after.get(key),key
+              print("VERIFIED",len(plans),"cards",sum(len(p["ids"]) for p,_,_ in plans),"rows, unchanged entity IDs and other card settings")
+          except Exception:
+              for p,old,new in reversed(attempted):
+                  try: save(p,old)
+                  except Exception: print("Rollback requires check",p["file"])
+              raise
+          finally: w.close()
+          PY
