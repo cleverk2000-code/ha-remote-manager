@@ -1,0 +1,94 @@
+name: Inspect live room card titles and study lamp placement
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-study-title-inspect-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          conf=ws("dwains_more/configuration/get")
+          resources=ws("lovelace/resources")
+          print("CARD_MOD",any("card-mod" in str(x.get("url","")).lower() for x in resources))
+          print("TARGET_CARDS",json.dumps([(a,f,c.get("title"),bool(c.get("card_mod"))) for a,cc in conf["area_cards"].items() for f,c in cc.items() if c.get("type")=="entities" and str(c.get("title","")).endswith((" 조명"," 공기청정기"))],ensure_ascii=False))
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > inspect.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();
+            await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const b=page.locator('.room-device-badge[data-domain="climate"] ha-icon').first();
+            await b.waitFor({state:'attached',timeout:55000});
+            const lamp=await b.evaluate(n=>{
+             const root=n.getRootNode().host,h=root.badgesCard,a=root.data.find(x=>x.area.area_id==='agibang'),group=root._entitiesByDomain(a.entities);
+             return {light:group.light?.some(x=>x.entity_id==='light.haneulibang_study_lamp'),switch:group.switch?.some(x=>x.entity_id==='switch.zigbee_switch_switch_3')||false,header:h?.domains?.light?.entities.some(x=>x.entity_id==='light.haneulibang_study_lamp'),headerSwitch:h?.domains?.switch?.entities.some(x=>x.entity_id==='switch.zigbee_switch_switch_3')||false,state:root._hass.states['light.haneulibang_study_lamp'].state};
+            });console.log("STUDY_SUMMARY",JSON.stringify(lamp));assert(lamp.light&&!lamp.switch&&lamp.header&&!lamp.headerSwitch);
+            await page.goto(base.origin+'/dwains-more/home#agibang',{waitUntil:'domcontentloaded',timeout:60000}); 
+            const cards=page.locator('hui-entities-card');await cards.first().waitFor({state:'attached',timeout:45000});
+            await page.getByText('공부스탠드',{exact:true}).first().waitFor({state:'attached',timeout:30000});
+            const details=await page.evaluate(()=>{
+             const roots=[document],out=[];
+             while(roots.length){const root=roots.pop();for(const el of root.querySelectorAll('*')){
+               if(el.shadowRoot)roots.push(el.shadowRoot);
+               if(['HUI-ENTITIES-CARD','HUI-THERMOSTAT-CARD'].includes(el.tagName)){
+                 const sr=el.shadowRoot;if(!sr)continue;
+                 const search=[sr],titles=[];
+                 while(search.length){for(const node of search.pop().querySelectorAll('*')){
+                   if(node.shadowRoot)search.push(node.shadowRoot);
+                   if(node.childElementCount===0&&node.textContent.includes('하늘이방')&&node.textContent.length<40){const s=getComputedStyle(node),b=node.getBoundingClientRect();if(b.width>0)titles.push({tag:node.tagName,cls:node.className,text:node.textContent.trim(),font:s.fontSize,weight:s.fontWeight,align:s.textAlign,width:b.width});}
+                 }}
+                 out.push({tag:el.tagName,title:el._config?.title||el.config?.title||el._config?.name,entities:(el._config?.entities||[]).map(x=>x.entity||x),titles});
+               }
+             }}return out;
+            });console.log("ROOM_CARD_TITLES",JSON.stringify(details));assert(details.some(x=>x.entities.includes('light.haneulibang_study_lamp')));
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node inspect.cjs
