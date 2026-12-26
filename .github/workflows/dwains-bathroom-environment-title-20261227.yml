@@ -1,0 +1,180 @@
+name: Install matching bathroom titles and bedroom environment group
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-bathroom-environment-title-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def layout(domain):
+              d=ws(domain+"/configuration/get")
+              d.pop("installed_version",None)
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          more=layout("dwains_more")
+          manager=api("/api/dwain_addon/layout")
+          assert manager.get("target")=="dwains_more"
+          target="423958dd0abb6a1952dd543fed12393fe113629b"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          print("BEFORE_MORE_LAYOUT",more,flush=True)
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          assert hashlib.sha1(b"blob "+str(len(served)).encode()+b"\0"+served).hexdigest()=="162602562e9c1977b4abe14bc404045a21c3251d"
+          assert b"dwains-more-16260256.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-16260256.js")==served
+          import subprocess
+          with open("/tmp/more-energy-check.js","wb") as f:f.write(served)
+          subprocess.run(["node","--check","/tmp/more-energy-check.js"],check=True)
+          api("/api/services/dwains_more/reload",{})
+          assert more==layout("dwains_more")
+          assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("ROOM_BUNDLE_VERIFIED_RELOADED_LAYOUT_UNCHANGED",flush=True)
+          import copy
+          before=ws("dwains_more/configuration/get")
+          cards=before["area_cards"]
+          hall="03-dwain-bathroom-environment.yaml"; bedroom="03-dwain-bedroom-bathroom-environment.yaml"
+          a="bogdo";b="mein_cimsil"
+          old=cards[a][hall]
+          assert [x["entity"] for x in old["entities"]]==["sensor.hwajangsilmosyeonsenseo_humidity","sensor.hwajangsilmosyeonsenseo_temperature"]
+          assert not old.get("title") and bedroom not in cards[b]
+          assert not cards["setagsil"]["01-dwain-laundry-environment.yaml"].get("title")
+          new=copy.deepcopy(old);new["title"]="화장실"
+          bh="sensor.anbanghwajangsilmosyeonsenseo_humidity";bt="sensor.anbanghwajangsilmosyeonsenseo_temperature";bp="binary_sensor.anbanghwajangsilmosyeonsenseo_presence"
+          states={s["entity_id"]:s for s in ws("get_states")}
+          snap=api("/api/dwain_addon/layout")
+          assert snap["target"]=="dwains_more" and not snap.get("pending")
+          for e in (bh,bt,bp):
+              assert e in states and snap["registry"]["entities"][e]["area_id"]==b
+          assert states[bh]["attributes"]["device_class"]=="humidity" and states[bt]["attributes"]["device_class"]=="temperature"
+          card=copy.deepcopy(new);card["entities"]=[{"entity":bh,"name":"습도"},{"entity":bt,"name":"온도"}]
+          patch={bh:{"hidden_in_area":True},bt:{"hidden_in_area":True},bp:{"friendly_name":"화장실"}}
+          req={"revision":snap["revision"],"patch":{"entities":patch}}
+          preview=api("/api/dwain_addon/layout",{"action":"preview",**req});assert "error" not in preview
+          def save(area,filename,c):
+              result=ws("dwains_more/add_card",page="areas",area_id=area,filename=filename.removesuffix(".yaml"),card_data=json.dumps(c,ensure_ascii=False),position=c["position"],colSpan=c["col_span"],rowSpan=c["row_span"],colSpanLg=c["col_span_lg"],rowSpanLg=c["row_span_lg"],colSpanXl=c["col_span_xl"],rowSpanXl=c["row_span_xl"])
+              assert result["card"]==c
+          try:
+              save(a,hall,new);save(b,bedroom,card)
+              current=api("/api/dwain_addon/layout")
+              assert current["configuration"]==snap["configuration"]
+              req["revision"]=current["revision"]
+              applied=api("/api/dwain_addon/layout",{"action":"apply",**req});assert "error" not in applied
+              after=ws("dwains_more/configuration/get")
+              expected=copy.deepcopy(cards);expected[a][hall]=new;expected[b][bedroom]=card
+              assert after["area_cards"]==expected
+              assert after["entities"][bp]["friendly_name"]=="화장실"
+              assert after["entities"][bp].get("hidden_in_area")==before["entities"][bp].get("hidden_in_area")
+              assert all(after["entities"][e]["hidden_in_area"] is True for e in (bh,bt))
+              assert after["entity_cards"]==before["entity_cards"]
+              print("BATHROOM_ENVIRONMENT_GROUPS_VERIFIED")
+          except Exception:
+              save(a,hall,old)
+              try:ws("dwains_more/remove_card",page="areas",area_id=b,filename=bedroom.removesuffix(".yaml"))
+              except Exception:pass
+              raise
+          finally:w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-bath.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            for(const [area,expected,title] of [
+             ['bogdo',['sensor.hwajangsilmosyeonsenseo_humidity','sensor.hwajangsilmosyeonsenseo_temperature'],'화장실'],
+             ['mein_cimsil',['sensor.anbanghwajangsilmosyeonsenseo_humidity','sensor.anbanghwajangsilmosyeonsenseo_temperature'],'화장실'],
+             ['setagsil',['sensor.setagsilmosyeonsenseo_humidity','sensor.setagsilmosyeonsenseo_temperature'],'']
+            ]){
+             const page=await context.newPage();await page.goto(base.origin+'/dwains-more/home#'+area,{waitUntil:'domcontentloaded',timeout:60000});
+             await page.waitForFunction(expected=>{const todo=[document];while(todo.length){for(const e of todo.pop().querySelectorAll('*')){if(e.shadowRoot)todo.push(e.shadowRoot);if(e.tagName==='HUI-ENTITIES-CARD'&&expected.every(x=>(e._config?.entities||[]).some(r=>(r.entity||r)===x)))return true;}}return false;},expected,{timeout:40000});
+             const observed=await page.evaluate(expected=>{
+              const todo=[document],out=[];
+              while(todo.length){for(const el of todo.pop().querySelectorAll('*')){
+               if(el.shadowRoot)todo.push(el.shadowRoot);
+               if(el.tagName==='HUI-ENTITIES-CARD'&&expected.every(id=>(el._config?.entities||[]).some(r=>(r.entity||r)===id))){
+                const root=el.shadowRoot,head=root.querySelector('.card-header .name'),card=root.querySelector('ha-card'),s=head&&getComputedStyle(head),r=head?.getBoundingClientRect(),c=card.getBoundingClientRect();
+                out.push({title:el._config.title||'',names:el._config.entities.map(x=>x.name),font:s?.fontSize,weight:s?.fontWeight,align:s?.textAlign,centerError:r?Math.abs(r.left+r.width/2-c.left-c.width/2):null});
+               }
+              }}return out;
+             },expected);
+             assert.equal(observed.length,1);const v=observed[0];assert.equal(v.title,title);assert.deepEqual(v.names,['습도','온도']);if(title)assert(v.font==='16px'&&v.weight==='400'&&v.align==='center'&&v.centerError<2,JSON.stringify(v));
+             console.log('BATHROOM_TITLE_UI',area,JSON.stringify(v));await page.close();
+            }
+            console.log('ALL_THREE_ENVIRONMENT_CARDS_VERIFIED');
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node verify-bath.cjs
