@@ -1,0 +1,61 @@
+name: Enable existing measured power sensors for the two mat plugs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-mat-power-enable-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          sensors=["sensor.mein_cimsil_anbang_peulreogeu_power","sensor.haneulibang_haneulibang_peulreogeu_power"]
+          switches=["switch.mein_cimsil_anbang_peulreogeu_socket","switch.haneulibang_haneulibang_peulreogeu_socket"]
+          reg={x["entity_id"]:x for x in ws("config/entity_registry/list")}
+          for e,s in zip(sensors,switches):
+              assert reg[e]["device_id"]==reg[s]["device_id"] and reg[e]["platform"]=="tuya"
+              assert reg[e].get("disabled_by") in ("integration",None)
+              if reg[e].get("disabled_by") is not None:
+                  ws("config/entity_registry/update",entity_id=e,disabled_by=None)
+          for i in range(35):
+              ss={x["entity_id"]:x for x in ws("get_states")}
+              if all(e in ss and ss[e]["attributes"].get("unit_of_measurement")=="W" and ss[e]["state"] not in ("unknown","unavailable") for e in sensors):break
+              time.sleep(2)
+          print("SENSOR_STATUS",json.dumps([{"entity_id":e,"state":ss.get(e,{}).get("state"),"unit":ss.get(e,{}).get("attributes",{}).get("unit_of_measurement"),"config_entry":bool(reg[e].get("config_entry_id"))} for e in sensors],ensure_ascii=False))
+          assert all(next(x for x in ws("config/entity_registry/list") if x["entity_id"]==e).get("disabled_by") is None for e in sensors)
+          w.close()
+          PY
