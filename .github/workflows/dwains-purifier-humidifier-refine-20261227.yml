@@ -1,0 +1,226 @@
+name: Install standardized purifier cards and humidifier target placement
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-purifier-humidifier-refine-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def layout(domain):
+              d=ws(domain+"/configuration/get")
+              d.pop("installed_version",None)
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          more=layout("dwains_more")
+          manager=api("/api/dwain_addon/layout")
+          assert manager.get("target")=="dwains_more"
+          target="202393b5878e1909f00e57eb96530727e0c09cbf"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          print("BEFORE_MORE_LAYOUT",more,flush=True)
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          assert hashlib.sha1(b"blob "+str(len(served)).encode()+b"\0"+served).hexdigest()=="2259ad5258fe204168c5a224781c96fe5e89cb0c"
+          assert b"dwains-more-2259ad52.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-2259ad52.js")==served
+          import subprocess
+          with open("/tmp/more-energy-check.js","wb") as f:f.write(served)
+          subprocess.run(["node","--check","/tmp/more-energy-check.js"],check=True)
+          api("/api/services/dwains_more/reload",{})
+          assert more==layout("dwains_more")
+          assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("ROOM_BUNDLE_VERIFIED_RELOADED_LAYOUT_UNCHANGED",flush=True)
+          import copy
+          conf=ws("dwains_more/configuration/get");cards=conf["area_cards"]
+          states={s["entity_id"]:s for s in ws("get_states")}
+          snap=api("/api/dwain_addon/layout")
+          assert snap["target"]=="dwains_more" and not snap.get("pending")
+          specs=[
+            ("geosil","entities20230122224943.yaml","fan.zhimi_v6_cdc5_air_purifier","sensor.geosil_aqi_2","sensor.zhimi_v6_cdc5_pm25_density","sensor.zhimi_v6_cdc5_relative_humidity","sensor.zhimi_v6_cdc5_indoor_temperature","sensor.zhimi_v6_cdc5_filter_life_level"),
+            ("mein_cimsil","entities20250228231601.yaml","fan.zhimi_mb5_ada5_air_purifier","sensor.mein_cimsil_aqi","sensor.zhimi_mb5_ada5_pm25_density","sensor.zhimi_mb5_ada5_relative_humidity","sensor.zhimi_mb5_ada5_temperature","sensor.zhimi_mb5_ada5_filter_life_level"),
+            ("agibang_2","dd-dwain-purifier-group.yaml","fan.zhimi_mp4_8606_air_purifier_2","sensor.haedamibang_aqi","sensor.zhimi_mp4_8606_pm25_density_2","sensor.zhimi_mp4_8606_relative_humidity_2","sensor.zhimi_mp4_8606_temperature_2","sensor.zhimi_mp4_8606_filter_life_level_2"),
+            ("agibang","entities20251029105051.yaml","fan.zhimi_m1_9401_air_purifier","sensor.haneulibang_aqi","sensor.zhimi_m1_9401_pm25_density","sensor.zhimi_m1_9401_relative_humidity","sensor.zhimi_m1_9401_indoor_temperature","sensor.zhimi_m1_9401_filter_life_level")
+          ]
+          vent="fan.bestin_ventilation";vent_file="04-dwain-ventilation.yaml";plans=[];patch={}
+          for area,file,fan,aqi,pm,h,t,filt in specs:
+              ids=[fan,aqi,pm,h,t,filt];names=["전원","AQI","PM2.5","습도","온도","필터 수명"]
+              old=cards[area][file];assert old["type"]=="entities" and old["title"].endswith(" 공기청정기")
+              oldids=[x["entity"] for x in old["entities"]];assert set(oldids).issubset(set(ids)|({vent} if area=="geosil" else set()))
+              assert all(e in states and snap["registry"]["entities"][e]["area_id"]==area for e in ids)
+              assert states[filt]["attributes"]["unit_of_measurement"]=="%"
+              new=copy.deepcopy(old);new["entities"]=[{"entity":e,"name":n} for e,n in zip(ids,names)];new["show_header_toggle"]=True
+              plans.append((area,file,old,new))
+              patch[filt]={"hidden_in_area":True}
+          assert vent in states and vent_file not in cards["geosil"]
+          vc={"type":"tile","entity":vent,"name":"환기","position":"bottom","col_span":"2","col_span_lg":"3","col_span_xl":"4","row_span":"1","row_span_lg":"1","row_span_xl":"1"}
+          plans.append(("geosil",vent_file,None,vc))
+          req={"revision":snap["revision"],"patch":{"entities":patch}}
+          assert "error" not in api("/api/dwain_addon/layout",{"action":"preview",**req})
+          def save(area,file,c):
+              result=ws("dwains_more/add_card",page="areas",area_id=area,filename=file.removesuffix(".yaml"),card_data=json.dumps(c,ensure_ascii=False),position=c["position"],colSpan=c["col_span"],rowSpan=c["row_span"],colSpanLg=c["col_span_lg"],rowSpanLg=c["row_span_lg"],colSpanXl=c["col_span_xl"],rowSpanXl=c["row_span_xl"])
+              assert result["card"]==c
+          attempted=[]
+          try:
+              for a,f,old,new in plans:attempted.append((a,f,old));save(a,f,new)
+              cur=api("/api/dwain_addon/layout");assert cur["configuration"]==snap["configuration"]
+              req["revision"]=cur["revision"];assert "error" not in api("/api/dwain_addon/layout",{"action":"apply",**req})
+              prefix=["card:custom:mini-humidifier.yaml","card:entities.yaml","card:entities20230122224943.yaml","card:"+vent_file,"entity:climate.bestin_thermostats_1"]
+              oldorder=conf["areas"]["geosil"].get("room_card_order",[])
+              order=prefix+[x for x in oldorder if x not in prefix]
+              assert ws("dwains_more/sort_room_cards",area_id="geosil",order=order)["order"]==order
+              after=ws("dwains_more/configuration/get");expected=copy.deepcopy(cards)
+              for a,f,old,new in plans:expected[a][f]=new
+              assert after["area_cards"]==expected and after["entity_cards"]==conf["entity_cards"]
+              assert all(after["entities"][e]["hidden_in_area"] is True for e in patch)
+              print("PURIFIER_ROWS_VERIFIED",[(a,states[f]["state"]) for a,_,_,_,_,_,_,f in specs])
+              digest=hashlib.sha256()
+              for filename in ("dwains-dashboard-layout.js","dwains-dashboard-loader.js","dwains-dashboard.js"):
+                  data=raw("/dwains_more/js/"+filename+"?version="+target[:8])
+                  digest.update(filename.encode());digest.update(len(data).to_bytes(8,"big"));digest.update(data)
+              revision="3.12.8-"+digest.hexdigest()[:16]
+              with open("frontend-revision.txt","w") as f:f.write(revision)
+              api("/api/events/dwains_more_reload",{"frontend_revision":revision})
+              print("FRONTEND_REVISION_REFRESHED",revision)
+          except Exception:
+              for a,f,old in reversed(attempted):
+                  try:
+                      if old is None:ws("dwains_more/remove_card",page="areas",area_id=a,filename=f.removesuffix(".yaml"))
+                      else:save(a,f,old)
+                  except Exception:pass
+              raise
+          finally:w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');const fs=require('node:fs');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const revision=fs.readFileSync('frontend-revision.txt','utf8').trim();
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const specs=[
+             ['geosil','거실 공기청정기','fan.zhimi_v6_cdc5_air_purifier','entities20230122224943.yaml','custom:mini-humidifier.yaml'],
+             ['mein_cimsil','안방 공기청정기','fan.zhimi_mb5_ada5_air_purifier','entities20250228231601.yaml','00-room-humidifier.yaml'],
+             ['agibang_2','해담이방 공기청정기','fan.zhimi_mp4_8606_air_purifier_2','dd-dwain-purifier-group.yaml','00-room-humidifier.yaml'],
+             ['agibang','하늘이방 공기청정기','fan.zhimi_m1_9401_air_purifier','entities20251029105051.yaml','custom:mini-humidifier.yaml']
+            ];
+            for(const [area,title,fan,file,humidifierFile] of specs){
+             const page=await context.newPage();await page.goto(base.origin+'/dwains-more/home#'+area,{waitUntil:'domcontentloaded',timeout:60000});
+             const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+             const humid=root.locator('[data-room-card-id="card:'+humidifierFile+'"]').first();await humid.waitFor({state:'attached',timeout:45000});await humid.scrollIntoViewIfNeeded();
+             await page.waitForFunction(()=>{
+               const todo=[document];while(todo.length){for(const e of todo.pop().querySelectorAll('*')){if(e.shadowRoot)todo.push(e.shadowRoot);if(e.shadowRoot?.querySelector('style[data-dd-humidifier-target-row]')&&e.shadowRoot?.querySelector('mh-target-humidity')?.shadowRoot?.querySelector('style[data-dd-humidifier-slider-row]'))return true;}}return false;
+             },{},{timeout:35000});
+             const humidResult=await humid.evaluate(w=>{
+              const roots=[w];while(roots.length){for(const e of roots.pop().querySelectorAll('*')){
+                if(e.shadowRoot)roots.push(e.shadowRoot);
+                if(e.shadowRoot?.querySelector('.mh-humidifier__core')){
+                 const sr=e.shadowRoot,name=sr.querySelector('.entity__info__name'),mode=sr.querySelector('.entity__secondary_info'),target=sr.querySelector('mh-target-humidity'),power=sr.querySelector('mh-power');
+                 const tr=target.shadowRoot,percent=tr.querySelector('.mh-target_humidifier__state'),slider=tr.querySelector('ha-slider');
+                 const r=n=>{const b=n.getBoundingClientRect();return {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,cy:b.y+b.height/2}};
+                 return {name:r(name),mode:r(mode),target:r(target),percent:r(percent),slider:r(slider),power:r(power),value:percent.textContent.trim(),layout:getComputedStyle(sr.querySelector('.wrap')).display,childLayout:getComputedStyle(tr.querySelector('.mh-target_humidifier')).flexDirection};
+                }
+              }}return null;
+             });
+             console.log('HUMIDIFIER_LAYOUT',area,JSON.stringify(humidResult));
+             assert(humidResult&&humidResult.layout==='grid'&&humidResult.childLayout==='row-reverse');
+             assert(humidResult.percent.x>=humidResult.mode.right-1&&Math.abs(humidResult.percent.cy-humidResult.mode.cy)<5&&humidResult.slider.w>20&&humidResult.slider.right<=humidResult.power.x+2&&humidResult.name.bottom<=humidResult.target.y+2);
+             const purifier=root.locator('[data-room-card-id="card:'+file+'"]').first();await purifier.scrollIntoViewIfNeeded();
+             await page.getByText(title,{exact:true}).first().waitFor({state:'attached',timeout:40000});
+             await page.waitForTimeout(500);
+             const result=await purifier.evaluate(w=>{
+              const roots=[w];while(roots.length){for(const el of roots.pop().querySelectorAll('*')){
+               if(el.shadowRoot)roots.push(el.shadowRoot);
+               if(el.tagName==='HUI-ENTITIES-CARD'){
+                 const sr=el.shadowRoot,c=el._config,header=sr.querySelector('.card-header'),toggle=header.querySelector('hui-entities-toggle'),sw=toggle?.shadowRoot?.querySelector('ha-switch'),rows=Array.from(sr.querySelectorAll('#states>div')),names=c.entities.map(x=>x.name),title=header.querySelector('.name');
+                 const rect=n=>{const s=n?.getBoundingClientRect();return s?{x:s.x,y:s.y,w:s.width,h:s.height,right:s.right}:null};
+                 const state=el.hass?.states?.[c.entities[0].entity]?.state||el._hass?.states?.[c.entities[0].entity]?.state;
+                 return {names,visible:rows.map((r,i)=>getComputedStyle(r).display==='none'?null:names[i]).filter(Boolean),toggleEntities:toggle?.entities,checked:sw?.checked,fanState:state,toggle:rect(sw),lastRow:rect(rows.at(-1)),title:rect(title),font:getComputedStyle(title).fontSize,align:getComputedStyle(title).textAlign};
+               }
+              }}return null;
+             });
+             console.log('PURIFIER_LAYOUT',area,JSON.stringify(result));assert(result&&result.toggle&&result.toggle.w>0);
+             assert.deepEqual(result.visible,['AQI','PM2.5','습도','온도','필터 수명']);
+             assert(result.toggleEntities.filter(x=>x.startsWith('fan.')).length===1&&result.toggleEntities.includes(fan));
+             assert.equal(result.checked,result.fanState==='on');assert(result.font==='16px'&&result.align==='center');
+             assert(Math.abs(result.toggle.right-result.lastRow.right)<3,"toggle right alignment "+JSON.stringify(result));
+             const frontend=await page.evaluate(()=>({runtime:window[Symbol.for('dwains-more.runtime')]?.loadedFrontendRevision,asset:performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-2259ad52.js'))}));
+             console.log('FRONTEND',area,JSON.stringify(frontend));assert(frontend.asset);assert.equal(frontend.runtime,revision);
+             await page.close();
+            }
+            console.log('ALL_HUMIDIFIERS_PURIFIERS_VERIFIED_NO_HARDWARE_ACTION');
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node verify.cjs
