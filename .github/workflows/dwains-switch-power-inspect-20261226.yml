@@ -1,0 +1,62 @@
+name: Inspect switch power associations
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-switch-power-inspect-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          reg=ws("config/entity_registry/list")
+          conf=ws("dwains_more/configuration/get")
+          def ispower(s):
+              a=s.get("attributes",{})
+              return a.get("unit_of_measurement") in ("W","kW") and (a.get("device_class")=="power" or s["entity_id"].startswith("sensor."))
+          for row in reg:
+              e=row["entity_id"]
+              if not e.startswith("switch.") or row.get("disabled_by") or row.get("hidden_by"): continue
+              cfg=conf.get("entities",{}).get(e,{})
+              if any(cfg.get(k) for k in ("disabled","excluded","hidden")) or e not in states: continue
+              dev=row.get("device_id")
+              related=[{"id":x["entity_id"],"name":states[x["entity_id"]]["attributes"].get("friendly_name"),"value":states[x["entity_id"]]["state"],"unit":states[x["entity_id"]]["attributes"].get("unit_of_measurement")} for x in reg if dev and x.get("device_id")==dev and x["entity_id"] in states and ispower(states[x["entity_id"]])]
+              print("SWITCH",json.dumps({"id":e,"name":states[e]["attributes"].get("friendly_name"),"state":states[e]["state"],"power":related,"attrs":{k:v for k,v in states[e]["attributes"].items() if "power" in k.lower() and isinstance(v,(int,float,str))}},ensure_ascii=False))
+          print("POWER_IDS",json.dumps([{"id":s["entity_id"],"name":s["attributes"].get("friendly_name")} for s in states.values() if ispower(s)],ensure_ascii=False))
+          w.close()
+          PY
