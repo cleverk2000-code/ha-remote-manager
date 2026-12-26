@@ -1,0 +1,60 @@
+name: Inspect blanket and laundry plug metering capabilities
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-mat-power-inspect-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          registry=ws("config/entity_registry/list"); devices={d["id"]:d for d in ws("config/device_registry/list")}
+          conf=ws("dwains_more/configuration/get")
+          areas={a["area_id"]:a["name"] for a in ws("config/area_registry/list")}
+          plugs=["switch.mein_cimsil_anbang_peulreogeu_socket","switch.haneulibang_haneulibang_peulreogeu_socket","switch.zigbee_switch_switch_2"]
+          for key in plugs:
+              e=next(x for x in registry if x["entity_id"]==key)
+              d=devices.get(e.get("device_id"),{})
+              print("PLUG",json.dumps({"id":key,"name":states[key]["attributes"].get("friendly_name"),"state":states[key]["state"],"attrs":{k:v for k,v in states[key]["attributes"].items() if k not in ("friendly_name",) and isinstance(v,(int,float,str,bool))},"platform":e.get("platform"),"area":e.get("area_id") or d.get("area_id"),"model":d.get("model"),"manufacturer":d.get("manufacturer"),"configuration":conf.get("entities",{}).get(key,{}),"related":[{"id":x["entity_id"],"name":x.get("name"),"original_name":x.get("original_name"),"disabled_by":x.get("disabled_by"),"state":states.get(x["entity_id"],{}).get("state"),"unit":states.get(x["entity_id"],{}).get("attributes",{}).get("unit_of_measurement"),"device_class":states.get(x["entity_id"],{}).get("attributes",{}).get("device_class")} for x in registry if e.get("device_id") and x.get("device_id")==e["device_id"]]},ensure_ascii=False))
+          for x in registry:
+              e=x["entity_id"]
+              if e.startswith("sensor.") and any(k in e for k in ("peulreogeu","onyeol","jangpan","mat","blanket","power_2","power_3")):
+                  print("CANDIDATE",json.dumps({"id":e,"name":x.get("name") or x.get("original_name"),"disabled":x.get("disabled_by"),"state":states.get(e,{}).get("state"),"unit":states.get(e,{}).get("attributes",{}).get("unit_of_measurement")},ensure_ascii=False))
+          w.close()
+          PY
