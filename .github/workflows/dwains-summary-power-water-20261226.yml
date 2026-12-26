@@ -1,0 +1,155 @@
+name: Install verified Dwains More power and humidifier summaries
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-summary-power-water-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def layout(domain):
+              d=ws(domain+"/configuration/get")
+              d.pop("installed_version",None)
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          more=layout("dwains_more")
+          manager=api("/api/dwain_addon/layout")
+          assert manager.get("target")=="dwains_more"
+          target="d4bf02447e1294a7e8146bd54aa526db2560a206"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          print("BEFORE_MORE_LAYOUT",more,flush=True)
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          assert hashlib.sha1(b"blob "+str(len(served)).encode()+b"\0"+served).hexdigest()=="d2d699bdcd110172f2acd1b149f37bf4570ae996"
+          assert b"dwains-more-d2d699bd.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-d2d699bd.js")==served
+          import subprocess
+          with open("/tmp/more-energy-check.js","wb") as f:f.write(served)
+          subprocess.run(["node","--check","/tmp/more-energy-check.js"],check=True)
+          api("/api/services/dwains_more/reload",{})
+          assert more==layout("dwains_more")
+          assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("ROOM_BUNDLE_VERIFIED_RELOADED_LAYOUT_UNCHANGED",flush=True)
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-summary.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();
+            await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const badge=page.locator('.room-device-badge[data-domain="climate"] ha-icon').first();
+            await badge.waitFor({state:'attached',timeout:55000});
+            await page.waitForFunction(()=>{const roots=[document];while(roots.length){const r=roots.pop();for(const el of r.querySelectorAll('*')){if(el.shadowRoot)roots.push(el.shadowRoot);if(el.matches('.room-device-badge[data-domain="climate"]')){const h=el.getRootNode().host.badgesCard;if(h?.domains?.switch&&h?.domains?.humidifier&&h?._switchPowerActive)return true;}}}return false;},{},{timeout:30000});
+            const results=await badge.evaluate(n=>{
+              const root=n.getRootNode().host,header=root.badgesCard;
+              const pick=domain=>header.domains[domain]?.entities.map(e=>header._hass.states[e.entity_id]).filter(Boolean)||[];
+              const visible=d=>Array.from(header.shadowRoot.querySelectorAll('.domain-badge-card')).filter(x=>x.domain===d).map(x=>x.innerText);
+              const states=header._hass.states;
+              const powers={
+                'switch.zigbee_switch_switch_2':'sensor.zigbee_switch_power_2',
+                'switch.zigbee_switch_switch_3':'sensor.zigbee_switch_power_3'
+              };
+              const expectedPower=e=>{
+               let id=powers[e.entity_id];const match=e.entity_id.match(/^switch\.bestin_outlet_(\d+)_(\d+)$/);
+               if(match)id='sensor.bestin_outlet_'+match[1]+'_powercons_'+match[2];
+               if(!id)return false;
+               const s=states[id];return e.state==='on'&&s?.attributes.unit_of_measurement==='W'&&Number.isFinite(Number(s.state))&&Number(s.state)>=3;
+              };
+              const switchStates=pick('switch');
+              if(switchStates.some(e=>expectedPower(e)!==header._switchPowerActive(e)))throw Error('Switch sensor correlation mismatch');
+              const count=switchStates.filter(expectedPower).length;
+              const roomResults=root.data.map(a=>{
+               const group=root._entitiesByDomain(a.entities),expected=(group.switch||[]).filter(expectedPower).length;
+               const actual=root._isOn(group,'switch')||0;
+               const card=Array.from(root.shadowRoot.querySelectorAll('.area-button')).find(el=>el.dataset.areaId===a.area.area_id);
+               const badges=card?Array.from(card.querySelectorAll('.toggle-badge')).filter(x=>x.domain==='switch').map(x=>x.state):[];
+               return {expected,actual,badges,rendered:!!card};
+              });
+              const humidifiers=pick('humidifier'),low=humidifiers.filter(e=>header._headerHumidifierLowWater([e])).map(e=>e.entity_id),humidifierExpected=humidifiers.filter(e=>['on','humidifying'].includes(e.state)&&!low.includes(e.entity_id)).length;
+              return {switch:{expected:count,actual:header._isOn(switchStates,'switch'),visible:visible('switch')},roomResults,humidifier:{low:low.length,expected:humidifierExpected,actual:header._isOn(humidifiers,'humidifier'),visible:visible('humidifier')},heating:{actual:header._isOnClimate(pick('climate'),'climate'),visible:visible('climate')}};
+            });
+            console.log("SUMMARY",JSON.stringify(results));
+            assert.equal(results.switch.actual,results.switch.expected);assert.equal(results.switch.visible.length,results.switch.expected?1:0);
+            assert(results.roomResults.some(x=>x.rendered));assert(results.roomResults.filter(x=>x.rendered).every(x=>x.actual===x.expected&&(x.expected?x.badges.length===1&&x.badges[0]===x.expected:x.badges.length===0)));
+            assert.equal(results.humidifier.actual,results.humidifier.expected);assert.equal(results.humidifier.visible.length,results.humidifier.expected?1:0);
+            assert.equal(results.heating.visible.length,results.heating.actual?1:0);
+            console.log("HEADER_ROOM_POWER_AND_HUMIDIFIER_VERIFIED");
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node verify-summary.cjs
