@@ -1,0 +1,58 @@
+name: Inspect selected bathroom and laundry display cards
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-laundry-bathroom-inspect-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          conf=ws("dwains_more/configuration/get")
+          snap=api("/api/dwain_addon/layout")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          for area in ("mein_cimsil","bogdo","setagsil"):
+              print("AREA_CARDS",area,json.dumps(conf.get("area_cards",{}).get(area,{}),ensure_ascii=False)[:15000])
+              for eid,reg in snap["registry"]["entities"].items():
+                  if reg.get("area_id")!=area or reg.get("disabled") or eid not in states:continue
+                  s=states[eid]
+                  if eid.startswith(("sensor.","binary_sensor.","light.","switch.","cover.")) and (area=="setagsil" or area=="bogdo" or eid.startswith("light.")):
+                      print("AREA_ENTITY",json.dumps({"area":area,"id":eid,"name":s["attributes"].get("friendly_name"),"class":s["attributes"].get("device_class"),"unit":s["attributes"].get("unit_of_measurement"),"cfg":conf.get("entities",{}).get(eid,{}),"custom":conf.get("entity_cards",{}).get(eid,{})},ensure_ascii=False))
+          print("ORDERS",json.dumps({k:v for k,v in conf.items() if "order" in k},ensure_ascii=False)[:6000])
+          w.close()
+          PY
