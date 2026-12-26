@@ -1,0 +1,126 @@
+name: Simplify requested room labels and combine temperature humidity groups
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-laundry-bathroom-apply-20261226.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import copy
+          before=ws("dwains_more/configuration/get")
+          cards=before["area_cards"]
+          snap=api("/api/dwain_addon/layout")
+          assert snap["target"]=="dwains_more" and not snap.get("pending")
+          plans=[]
+          def existing(area,filename,changes):
+              old=cards[area][filename]
+              assert old["type"]=="entities"
+              new=copy.deepcopy(old)
+              for row in new["entities"]:
+                  if row["entity"] in changes:
+                      assert row.get("name")==changes[row["entity"]][0]
+                      row["name"]=changes[row["entity"]][1]
+              assert all(any(r["entity"]==e and r["name"]==n[1] for r in new["entities"]) for e,n in changes.items())
+              plans.append((area,filename,old,new))
+          existing("mein_cimsil","entities.yaml",{
+              "light.hwajangdaedeureseurum_switch":("화장대 전등","화장대"),
+              "light.hwajangdaedeureseurum_switch_2":("드레스룸 전등","드레스룸"),
+              "light.anbanghwajangsiljeondeung_switch":("화장실 전등 1","화장실 1"),
+              "light.anbanghwajangsiljeondeung_switch_2":("화장실 전등 2","화장실 2")
+          })
+          existing("bogdo","02-dwain-light-group.yaml",{
+              "switch.bogdojeondeung_switch":("복도전등","복도"),
+              "light.bogdo_hwajangsiljeondeung_switch":("화장실 전등 1","화장실 1"),
+              "light.bogdo_hwajangsiljeondeung_switch_2":("화장실 전등 2","화장실 2")
+          })
+          existing("bogdo","01-dwain-presence-group.yaml",{
+              "binary_sensor.bogdomosyeonsenseo_presence":("복도모션센서","복도"),
+              "binary_sensor.hwajangsilmosyeonsenseo_presence":("화장실 모션센서","화장실")
+          })
+          existing("geosil","entities.yaml",{
+              "light.geosil_geosiljeondeung_switch":("전등","조명")
+          })
+          patch={
+            "cover.setagsilcangmun_window":{"friendly_name":"창문"},
+            "light.setagsiljeondeung_switch":{"friendly_name":"조명"},
+            "binary_sensor.setagsilmosyeonsenseo_presence":{"friendly_name":"재실"}
+          }
+          def group(area,filename,humidity,temp):
+              assert filename not in cards.get(area,{})
+              for e in (humidity,temp):
+                  assert snap["registry"]["entities"][e]["area_id"]==area
+                  patch[e]={"hidden_in_area":True}
+              new={"type":"entities","entities":[{"entity":humidity,"name":"습도"},{"entity":temp,"name":"온도"}],"show_header_toggle":False,"position":"bottom","col_span":"2","col_span_lg":"3","col_span_xl":"4","row_span":"1","row_span_lg":"1","row_span_xl":"1"}
+              plans.append((area,filename,None,new))
+          group("bogdo","03-dwain-bathroom-environment.yaml","sensor.hwajangsilmosyeonsenseo_humidity","sensor.hwajangsilmosyeonsenseo_temperature")
+          group("setagsil","01-dwain-laundry-environment.yaml","sensor.setagsilmosyeonsenseo_humidity","sensor.setagsilmosyeonsenseo_temperature")
+          req={"revision":snap["revision"],"patch":{"entities":patch}}
+          preview=api("/api/dwain_addon/layout",{"action":"preview",**req})
+          assert "error" not in preview
+          def save(a,f,c):
+              result=ws("dwains_more/add_card",page="areas",area_id=a,filename=f.removesuffix(".yaml"),card_data=json.dumps(c,ensure_ascii=False),position=c["position"],colSpan=c["col_span"],rowSpan=c["row_span"],colSpanLg=c["col_span_lg"],rowSpanLg=c["row_span_lg"],colSpanXl=c["col_span_xl"],rowSpanXl=c["row_span_xl"])
+              assert result["card"]==c
+          attempted=[]
+          try:
+              for a,f,old,new in plans:
+                  attempted.append((a,f,old))
+                  save(a,f,new)
+              cur=api("/api/dwain_addon/layout")
+              assert cur["configuration"]==snap["configuration"]
+              req["revision"]=cur["revision"]
+              applied=api("/api/dwain_addon/layout",{"action":"apply",**req})
+              assert "error" not in applied
+              after=ws("dwains_more/configuration/get")
+              expected=copy.deepcopy(cards)
+              for a,f,old,new in plans:expected.setdefault(a,{})[f]=new
+              assert after["area_cards"]==expected
+              for eid,fields in patch.items():
+                  assert all(after["entities"][eid].get(k)==v for k,v in fields.items()),eid
+              assert after["entity_cards"]==before["entity_cards"]
+              print("SIX_CARD_CHANGES_AND_DISPLAY_FIELDS_VERIFIED",len(plans),len(patch),"no device state or automation changes")
+          except Exception:
+              for a,f,old in reversed(attempted):
+                  try:
+                      if old is None:ws("dwains_more/remove_card",page="areas",area_id=a,filename=f.removesuffix(".yaml"))
+                      else:save(a,f,old)
+                  except Exception:print("Rollback review needed",a,f)
+              raise
+          finally:w.close()
+          PY
