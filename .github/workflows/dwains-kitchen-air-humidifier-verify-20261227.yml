@@ -1,0 +1,65 @@
+name: Read-only verify kitchen and humidifier layout after refresh
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-kitchen-air-humidifier-verify-20261227.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-kitchen.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');const fs=require('node:fs');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const wanted='3.12.8-cfd84b36e65828f8';
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            for(const area of ['jubang','geosil','mein_cimsil','agibang_2','agibang','bogdo']){
+             const page=await context.newPage();await page.goto(base.origin+'/dwains-more/home#'+area,{waitUntil:'domcontentloaded',timeout:60000});
+             const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();await root.locator('.dd-area-view.block').first().waitFor({state:'attached',timeout:45000});
+             if(area==='jubang'){await root.locator('[data-room-card-id="card:03-dwain-air-quality.yaml"]').first().scrollIntoViewIfNeeded();await page.getByText('공기질',{exact:true}).first().waitFor({state:'attached',timeout:40000});}
+             if(area==='mein_cimsil'||area==='bogdo'){await page.getByText('재실',{exact:true}).first().waitFor({state:'attached',timeout:40000});}
+             if(area==='agibang')await page.getByText('하늘이방 가습기',{exact:true}).first().waitFor({state:'attached',timeout:40000});
+             const observed=await root.evaluate(el=>{
+              const items=Array.from(el.shadowRoot.querySelectorAll('.dd-area-view.block [data-room-card-id]'));
+              const order=items.map(n=>n.dataset.roomCardId);
+              const geom=items.map(n=>({key:n.dataset.roomCardId,width:n.getBoundingClientRect().width,y:n.getBoundingClientRect().top}));
+              const roots=[el.shadowRoot],titles=[];
+              while(roots.length){for(const e of roots.pop().querySelectorAll('*')){
+               if(e.shadowRoot)roots.push(e.shadowRoot);
+               if(e.tagName==='HUI-ENTITIES-CARD'&&['재실','공기질'].includes(e._config?.title)){
+                const h=e.shadowRoot.querySelector('.card-header .name'),s=getComputedStyle(h);
+                titles.push({title:e._config.title,font:s.fontSize,align:s.textAlign,rows:e._config.entities.map(x=>x.name)});
+               }
+              }}
+              const runtime=window[Symbol.for('dwains-more.runtime')];
+              return {order,geom,titles,revision:runtime?.loadedFrontendRevision,loader:performance.getEntriesByType('resource').filter(x=>x.name.includes('/dwains_more/js/dwains-dashboard-loader.js')).map(x=>new URL(x.name).searchParams.get('version')),asset:performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-429d40f2.js'))};
+             });
+             console.log('LAYOUT_UI',area,JSON.stringify(observed));
+             assert(observed.asset);console.log('FRONTEND_REQUEST_VERSION',area,JSON.stringify(observed.loader),wanted);
+             if(area==='jubang'){
+              const o=observed.order,a=o.indexOf('card:03-dwain-air-quality.yaml'),h=o.indexOf('entity:fan.kitchen_hood_ventilation_status');assert(a>=0&&h===a+1);
+              assert(!['entity:sensor.jubang_jubangmosyeonsenseo_humidity','entity:vacuum.saeroceongi','entity:sensor.jubang_gonggijilceugjeonggi_isanhwatanso','entity:sensor.jubang_gonggijilceugjeonggi_gonggijil'].some(e=>o.includes(e)));
+              const g=observed.geom.find(x=>x.key===o[a]),f=observed.geom.find(x=>x.key===o[h]),max=Math.max(...observed.geom.map(x=>x.width));assert(Math.abs(g.width-max)<2&&Math.abs(f.width-max)<2&&f.y>g.y);
+              assert(observed.titles.some(x=>x.title==='공기질'&&x.font==='16px'&&x.align==='center'&&x.rows.join()==='CO₂,상태'));
+             }else if(area!=='bogdo'){
+              assert(observed.order[0]?.startsWith('card:')&&observed.order[0]?.includes('humidifier'),JSON.stringify(observed.order));
+              if(area==='mein_cimsil')assert.deepEqual(observed.order.slice(1,5),['card:entities.yaml','card:04-dwain-bedroom-presence.yaml','entity:climate.bestin_thermostats_2','card:entities20250228231601.yaml']);
+             }
+             if(area==='mein_cimsil'||area==='bogdo')assert(observed.titles.some(x=>x.title==='재실'&&x.font==='16px'&&x.align==='center'));
+             await page.close();
+            }
+            console.log('KITCHEN_AND_HUMIDIFIERS_UI_VERIFIED');
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node verify-kitchen.cjs
