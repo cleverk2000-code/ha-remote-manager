@@ -1,0 +1,48 @@
+name: Read-only verify Dwains More heating summary
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-dwains-heating-summary-20261226.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > badge-verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+          const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();
+            await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const badges=page.locator('.room-device-badge[data-domain="climate"] ha-icon');
+            await badges.first().waitFor({state:'attached',timeout:55000});
+            const result=await badges.first().evaluate(n=>{
+              const home=n.getRootNode().host;
+              const h=home.badgesCard;
+              if(!h||typeof h._isOnClimate!=='function'||!h.domains?.climate) return {ready:false,tag:h?.localName??null,root:home.localName,registered:!!customElements.get('ddmore-dwains-house-information-card')};
+              const states=h.domains.climate.entities.map(e=>h._hass.states[e.entity_id]).filter(Boolean);
+              const away=s=>s.attributes?.preset_mode==='away'||((!s.attributes?.preset_mode||s.attributes?.preset_mode==='none')&&/^climate\.bestin_thermostats_\d+$/.test(s.entity_id)&&Number(s.attributes?.temperature)===16);
+              const active=states.filter(s=>!['off','unavailable','unknown'].includes(s.state)&&!away(s));
+              const actual=h._isOnClimate(states,'climate');
+              const badges=Array.from(h.shadowRoot?.querySelectorAll('.domain-badge-card')||[]).filter(x=>x.domain==='climate');
+              return {ready:true,regular:active.length,away:states.filter(away).length,actual,badges:badges.length,connected:h.isConnected,rendered:!!h.shadowRoot};
+            });
+            console.log("HEATING_HEADER",JSON.stringify(result));
+            assert(result.ready&&result.connected&&result.rendered);
+            assert.equal(result.actual,result.regular);
+            assert.equal(result.badges,result.regular>0?1:0);
+            console.log("HEATING_HEADER_OK");
+          }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node badge-verify.cjs
