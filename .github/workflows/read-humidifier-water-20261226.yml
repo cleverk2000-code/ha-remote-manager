@@ -1,0 +1,30 @@
+name: Read humidifier water sensors for dashboard
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-humidifier-water-20261226.yml']
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ['HA_URL'].strip()); token=os.environ['HA_TOKEN'].strip()
+          assert u.scheme=='https' and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ('','/') and token
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          req=urllib.request.Request('https://'+u.netloc+'/api/states',headers={'Authorization':'Bearer '+token,'Cache-Control':'no-cache'})
+          states=json.loads(urllib.request.build_opener(NoRedirect()).open(req,timeout=30).read())
+          for s in states:
+              a=s.get('attributes',{}); eid=s['entity_id']; name=a.get('friendly_name','')
+              keys={k:v for k,v in a.items() if ('water_level' in k.lower() or 'water_tank' in k.lower() or 'water_status' in k.lower() or 'water_state' in k.lower()) and isinstance(v,(str,int,float,bool,type(None)))}
+              if eid.startswith('humidifier.') or keys or 'water_level' in eid or 'water_tank' in eid or '물통' in name or '수위' in name:
+                  print(json.dumps({'entity_id':eid,'name':name,'state':s.get('state'),'water_fields':keys,'unit':a.get('unit_of_measurement')},ensure_ascii=False))
+          PY
