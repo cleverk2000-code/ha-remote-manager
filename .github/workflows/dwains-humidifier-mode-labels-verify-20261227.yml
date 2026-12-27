@@ -1,0 +1,78 @@
+name: Verify installed Korean humidifier mode labels
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-humidifier-mode-labels-verify-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');const fs=require('node:fs');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const revision='3.12.8-c69b51e74a7b499a';
+           const labels={Off:'끔','Constant Humidity':'습도',Sleep:'수면',Strong:'강',Auto:'자동',Fav:'선호',Level1:'1단계',Level2:'2단계',Level3:'3단계'};
+           const rooms=[['geosil','humidifier.dmaker_p2_273c_humidifier','custom:mini-humidifier.yaml'],['mein_cimsil','humidifier.zhimi_ca6_9d67_humidifier_2','00-room-humidifier.yaml'],['agibang_2','humidifier.zhimi_ca4_f876_humidifier','00-room-humidifier.yaml'],['agibang','humidifier.zhimi_ca4_6f97_humidifier','custom:mini-humidifier.yaml']];
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const ctx=await browser.newContext({viewport:{width:360,height:800}});
+            await ctx.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            for(const [area,entity,file] of rooms){
+             const page=await ctx.newPage();await page.goto(base.origin+'/dwains-more/home#'+area,{waitUntil:'domcontentloaded',timeout:60000});
+             const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+             const card=root.locator('[data-room-card-id="card:'+file+'"]').first();await card.waitFor({state:'attached',timeout:45000});await card.scrollIntoViewIfNeeded();
+             await card.locator('.dd-humidity-range').first().waitFor({state:'visible',timeout:35000});
+             const expected=area==='geosil'?'습도':'자동';
+             await expectText(card.locator('.entity__secondary_info__name').first(),expected);
+             const display=await card.evaluate(w=>{
+               const roots=[w];while(roots.length){for(const e of roots.pop().querySelectorAll('*')){
+                if(e.shadowRoot)roots.push(e.shadowRoot);
+                if(e.shadowRoot?.querySelector('.mh-humidifier__core')){
+                 const sr=e.shadowRoot,n=sr.querySelector('.entity__secondary_info__name'),mode=sr.querySelector('.entity__secondary_info'),target=sr.querySelector('mh-target-humidity'),range=target.shadowRoot.querySelector('.dd-humidity-range'),rect=n.getBoundingClientRect(),m=mode.getBoundingClientRect();
+                 return {label:n.textContent.trim(),clientWidth:n.clientWidth,scrollWidth:n.scrollWidth,right:rect.right,modeRight:m.right,sliderWidth:range.getBoundingClientRect().width,value:range.querySelector('.dd-humidity-thumb').textContent};
+                }
+               }}return null;
+             });
+             console.log('CARD_MODE_VERIFIED',area,JSON.stringify(display));
+             assert(display&&display.label===expected&&display.scrollWidth<=display.clientWidth+1&&display.right<=display.modeRight+1&&display.sliderWidth>=55&&display.value==='55');
+             await card.evaluate((el,entity)=>el.dispatchEvent(new CustomEvent('hass-more-info',{bubbles:true,composed:true,detail:{entityId:entity}})),entity);
+             const popup=page.locator('more-info-humidifier').first();
+             await popup.waitFor({state:'attached',timeout:30000});
+             let menu;
+             for(let n=0;n<30;n++){
+             menu=await popup.evaluate(el=>{
+              const modes=el.stateObj?.attributes?.available_modes||[];
+              const m=[...(el.shadowRoot?.querySelectorAll('ha-control-select-menu')??[])].find(x=>Array.isArray(x.options)&&x.options.length===modes.length&&x.options.every(o=>modes.includes(o.value)));
+              return m?{options:m.options.map(o=>({value:o.value,label:o.label})),value:m.value}:null;
+             });
+             if(menu&&menu.options.every(o=>o.label===labels[o.value]))break;
+             await page.waitForTimeout(300);
+             }
+             console.log('NATIVE_MODE_OPTIONS',area,JSON.stringify(menu));
+             assert(menu&&menu.options.length>=4&&menu.options.every(o=>o.label===labels[o.value]));
+             assert.equal(menu.value,area==='geosil'?'Constant Humidity':'Auto');
+             const runtime=await page.evaluate(()=>({asset:performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-12f8d180.js')),revision:window[Symbol.for('dwains-more.runtime')]?.loadedFrontendRevision}));
+             assert(runtime.asset);assert.equal(runtime.revision,revision);
+             await page.close();
+            }
+            console.log('ALL_FOUR_MODE_LABELS_POPUPS_AND_55_PERCENT_VERIFIED');
+           }finally{await browser.close();}
+           async function expectText(locator,expected){
+            await locator.waitFor({state:'visible',timeout:30000});
+            for(let n=0;n<30;n++){if((await locator.textContent()).trim()===expected)return;await locator.page().waitForTimeout(300)}
+            assert.equal((await locator.textContent()).trim(),expected);
+           }
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node verify.cjs
