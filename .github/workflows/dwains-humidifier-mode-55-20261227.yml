@@ -1,0 +1,60 @@
+name: Set four humidifiers to 55 percent humidity mode
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-humidifier-mode-55-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  set-humidity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path,data=None):
+              req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with opener.open(req,timeout=25) as r: return json.loads(r.read())
+          rooms={"living":"humidifier.dmaker_p2_273c_humidifier","bedroom":"humidifier.zhimi_ca6_9d67_humidifier_2","haedam":"humidifier.zhimi_ca4_f876_humidifier","haneul":"humidifier.zhimi_ca4_6f97_humidifier"}
+          preference=["constant humidity","constant_humidity","humidity","humidity control","humidification","auto","automatic","humidify","습도","자동"]
+          failures=[]
+          def state(e): return api("/api/states/"+e)
+          def service(s,e,**kw): return api("/api/services/humidifier/"+s,{"entity_id":e,**kw})
+          for room,e in rooms.items():
+              try:
+                  s=state(e); a=s["attributes"]; modes=a.get("available_modes",[])
+                  print("BEFORE",room,s["state"],json.dumps({k:a.get(k) for k in ["mode","humidity","available_modes","min_humidity","max_humidity"]},ensure_ascii=False))
+                  if s["state"] in ("unavailable","unknown"): raise RuntimeError("unavailable")
+                  if not a.get("min_humidity",0)<=55<=a.get("max_humidity",100): raise RuntimeError("55 outside range")
+                  by_name={str(m).strip().lower():m for m in modes}
+                  mode=next((by_name[m] for m in preference if m in by_name),None)
+                  if mode is None: raise RuntimeError("no supported humidity mode")
+                  if s["state"]!="on" or str(a.get("mode","")).lower()=="off":
+                      service("turn_on",e); time.sleep(2)
+                  if state(e)["attributes"].get("mode")!=mode:
+                      service("set_mode",e,mode=mode); time.sleep(2)
+                  if float(state(e)["attributes"].get("humidity") or -1)!=55:
+                      service("set_humidity",e,humidity=55); time.sleep(2)
+                  for _ in range(12):
+                      s=state(e); a=s["attributes"]
+                      if s["state"]=="on" and a.get("mode")==mode and float(a.get("humidity") or -1)==55: break
+                      time.sleep(3)
+                  else: raise RuntimeError("mode or humidity not confirmed")
+                  print("VERIFIED",room,json.dumps({"mode":a.get("mode"),"humidity":a.get("humidity"),"state":s["state"]},ensure_ascii=False))
+              except Exception as err:
+                  failures.append(room); print("FAILED",room,type(err).__name__,str(err) if isinstance(err,RuntimeError) else "")
+          if failures: raise SystemExit("Not confirmed: "+", ".join(failures))
+          PY
