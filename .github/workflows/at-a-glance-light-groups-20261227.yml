@@ -1,0 +1,144 @@
+name: Update at-a-glance real light room groups
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/at-a-glance-light-groups-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,base64,re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          new=copy.deepcopy(old)
+          assert len(new["views"])==1 and new["views"][0]["type"]=="sections"
+          h,l,r=new["views"][0]["sections"]
+          assert len(r["cards"])==2 and r["cards"][0]["type"]=="grid" and r["cards"][1]["type"]=="custom:auto-entities"
+          lights=r["cards"][0]
+          assert lights["cards"] and all(c["type"]=="custom:at-a-glance-frame" and c.get("room") for c in lights["cards"])
+          spec=json.loads(r'''[["거실","geosil",[["light.geosil_geosiljeondeung_switch","조명"],["light.geosilmudeudeung_switch","간접등"],["light.geosil_geosilmudeudeung","무드등"]]],["주방","jubang",[["light.bestin_light_1_0","조명1"],["light.bestin_light_1_1","조명2"],["light.bestin_light_1_2","조명3"]]],["안방","mein_cimsil",[["light.bestin_light_2_0","조명1"],["light.bestin_light_2_1","조명2"],["light.mein_cimsil_anbangmudeudeung","무드등"],["light.hwajangdaedeureseurum_switch","화장대"],["light.hwajangdaedeureseurum_switch_2","드레스룸"],["light.anbanghwajangsiljeondeung_switch","화장실 1"],["light.anbanghwajangsiljeondeung_switch_2","화장실 2"]]],["해담이방","agibang_2",[["light.bestin_light_3_0","조명1"],["light.bestin_light_3_1","조명2"],["light.yeelink_bslamp1_7225_light","무드등"]]],["하늘이방","agibang",[["light.bestin_light_4_0","조명1"],["light.bestin_light_4_1","조명2"],["light.haneulibang_haneulibang_mudeudeung","무드등"],["light.haneulibang_study_lamp","공부스탠드"]]],["복도","bogdo",[["light.bogdo_bogdojeondeung_switch","복도"],["light.bogdo_hwajangsiljeondeung_switch","화장실 1"],["light.bogdo_hwajangsiljeondeung_switch_2","화장실 2"]]],["세탁실","setagsil",[["light.setagsiljeondeung_switch","조명"]]]]''')
+          allowed={e for room,area,rows in spec for e,name in rows}
+          assert len(allowed)==24 and all(e.startswith("light.") and "indicator" not in e for e in allowed)
+          states={s["entity_id"]:s for s in ws("get_states")}
+          reg={e["entity_id"]:e for e in ws("config/entity_registry/list")}
+          dev={d["id"]:d for d in ws("config/device_registry/list")}
+          areas={a["area_id"]:a["name"] for a in ws("config/area_registry/list")}
+          def area(e):
+              row=reg.get(e,{})
+              return row.get("area_id") or dev.get(row.get("device_id"),{}).get("area_id")
+          for room,aid,rows in spec:
+              for eid,name in rows:
+                  assert eid in states and eid in reg and not reg[eid].get("disabled_by"),eid
+                  assert areas.get(area(eid))==room,(eid,areas.get(area(eid)),room)
+                  assert not re.search("인디케이터|indicator",str(states[eid]["attributes"].get("friendly_name","")),re.I),eid
+          def entities(obj):
+              if isinstance(obj,dict):
+                  if isinstance(obj.get("entity"),str): yield obj["entity"]
+                  for v in obj.values():yield from entities(v)
+              elif isinstance(obj,list):
+                  for v in obj:yield from entities(v)
+          prior=set(entities(lights))
+          print("PREVIOUS_LIGHT_ENTITIES",sorted(prior))
+          print("ADDED_REAL_LIGHTS",sorted(allowed-prior))
+          print("REMOVED_LEGACY_OR_NONLIGHT",sorted(prior-allowed))
+          rooms=[]
+          for room,aid,rows in spec:
+              rooms.append({"type":"custom:at-a-glance-frame","mode":"vertical","room":True,"light_rows":True,"title":room+" 조명","cards":[{"type":"entities","show_header_toggle":False,"state_color":True,"entities":[{"entity":e,"name":n} for e,n in rows]}]})
+          lights["cards"]=rooms
+          # Retain the existing responsive two-column room grid (single column in portrait).
+          assert set(entities(lights))==allowed
+          resources=ws("lovelace/resources"); matches=[]
+          for resource in resources:
+              url=resource.get("url","")
+              if url.startswith("data:text/javascript;base64,"):
+                  try: js=base64.b64decode(url.split(",",1)[1]).decode()
+                  except Exception: continue
+                  if js.startswith("/* at-a-glance-frame-v6:"): matches.append((resource,js))
+          assert len(matches)==1,"Expected existing standalone dashboard resource"
+          resource,js=matches[0]
+          js=js.replace("at-a-glance-frame-v6:","at-a-glance-frame-v7:")
+          cssneedle=".body.room>*{width:100%;min-width:0}"
+          assert js.count(cssneedle)==1
+          js=js.replace(cssneedle,cssneedle+".body.room.light-rows{grid-template-columns:minmax(0,1fr);grid-template-rows:auto;gap:0}")
+          bodyneedle='if(config.room)body.classList.add("room");'
+          assert js.count(bodyneedle)==1
+          js=js.replace(bodyneedle,bodyneedle+'if(config.light_rows){body.classList.add("light-rows");title.style.textAlign="center";title.style.fontSize="16px";title.style.fontWeight="400";}')
+          with open("frame-check.mjs","w") as f:f.write(js)
+          import subprocess
+          subprocess.run(["node","--check","frame-check.mjs"],check=True)
+          url="data:text/javascript;base64,"+base64.b64encode(js.encode()).decode()
+          # No other view, section, card, battery, heating, weather, or existing resource changes.
+          restored=copy.deepcopy(new);restored["views"][0]["sections"][2]["cards"][0]=old["views"][0]["sections"][2]["cards"][0]
+          assert restored==old
+          assert ws("lovelace/config",url_path=path)==old
+          try:
+              ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=url)
+              assert any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources"))
+              ws("lovelace/config/save",url_path=path,config=new)
+              assert ws("lovelace/config",url_path=path)==new
+          except Exception:
+              if ws("lovelace/config",url_path=path)==new:ws("lovelace/config/save",url_path=path,config=old)
+              if any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources")):ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=resource["url"])
+              raise
+          print("GLANCE_LIGHT_CONFIG_VERIFIED",len(rooms),len(allowed),"non-light cards unchanged")
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          const spec=[["거실","geosil",[["light.geosil_geosiljeondeung_switch","조명"],["light.geosilmudeudeung_switch","간접등"],["light.geosil_geosilmudeudeung","무드등"]]],["주방","jubang",[["light.bestin_light_1_0","조명1"],["light.bestin_light_1_1","조명2"],["light.bestin_light_1_2","조명3"]]],["안방","mein_cimsil",[["light.bestin_light_2_0","조명1"],["light.bestin_light_2_1","조명2"],["light.mein_cimsil_anbangmudeudeung","무드등"],["light.hwajangdaedeureseurum_switch","화장대"],["light.hwajangdaedeureseurum_switch_2","드레스룸"],["light.anbanghwajangsiljeondeung_switch","화장실 1"],["light.anbanghwajangsiljeondeung_switch_2","화장실 2"]]],["해담이방","agibang_2",[["light.bestin_light_3_0","조명1"],["light.bestin_light_3_1","조명2"],["light.yeelink_bslamp1_7225_light","무드등"]]],["하늘이방","agibang",[["light.bestin_light_4_0","조명1"],["light.bestin_light_4_1","조명2"],["light.haneulibang_haneulibang_mudeudeung","무드등"],["light.haneulibang_study_lamp","공부스탠드"]]],["복도","bogdo",[["light.bogdo_bogdojeondeung_switch","복도"],["light.bogdo_hwajangsiljeondeung_switch","화장실 1"],["light.bogdo_hwajangsiljeondeung_switch_2","화장실 2"]]],["세탁실","setagsil",[["light.setagsiljeondeung_switch","조명"]]]];
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:360,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();await page.goto(base.origin+'/dashboard-unknown/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const frames=page.locator('at-a-glance-frame');
+            await frames.first().waitFor({state:'visible',timeout:45000});
+            const found=[];
+            for(const [room,aid,rows] of spec){
+             const g=page.locator('at-a-glance-frame').filter({has:page.getByText(room+' 조명',{exact:true})}).first();
+             await g.waitFor({state:'attached',timeout:45000});await g.scrollIntoViewIfNeeded();
+             const card=g.locator('hui-entities-card');await card.waitFor({state:'visible',timeout:40000});
+             const result=await g.evaluate(e=>{const sr=e.shadowRoot,t=sr.querySelector('.title'),b=sr.querySelector('.body'),c=sr.querySelector('hui-entities-card');const rect=e.getBoundingClientRect();return {title:t.textContent,center:getComputedStyle(t).textAlign,font:getComputedStyle(t).fontSize,columns:getComputedStyle(b).gridTemplateColumns,width:rect.width,entities:c._config.entities.map(x=>[x.entity,x.name])}});
+             assert.equal(result.title,room+' 조명');assert.equal(result.center,'center');assert.equal(result.font,'16px');assert.equal(result.columns.trim().split(' ').length,1);assert(result.width>290);assert.deepEqual(result.entities,rows);found.push(result);
+            }
+            assert.equal(found.flatMap(x=>x.entities).length,24);
+            console.log('GLANCE_LIGHT_UI_VERIFIED',JSON.stringify(found));
+           }finally{await browser.close()}
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          node verify.cjs
