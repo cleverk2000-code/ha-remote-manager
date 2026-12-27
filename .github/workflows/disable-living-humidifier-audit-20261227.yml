@@ -1,0 +1,81 @@
+name: Audit living humidifier device and dashboard references
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/disable-living-humidifier-audit-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,base64,re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          primary="humidifier.dmaker_p2_273c_humidifier"
+          reg={e["entity_id"]:e for e in ws("config/entity_registry/list")}
+          devices={d["id"]:d for d in ws("config/device_registry/list")}
+          target=reg[primary];did=target["device_id"];entry=target["config_entry_id"]
+          d=devices[did];members=[e for e,r in reg.items() if r.get("device_id")==did]
+          linked=[e for e,r in reg.items() if r.get("config_entry_id")==entry and r.get("device_id")!=did]
+          entries=ws("config_entries/get",domain="xiaomi_miot");match=[e for e in entries if e["entry_id"]==entry]
+          print("TARGET_ENTRY",json.dumps([{k:e.get(k) for k in ("title","domain","state","disabled_by","supports_unload")} for e in match],ensure_ascii=False))
+          print("TARGET_DEVICE",json.dumps({k:d.get(k) for k in ("name","name_by_user","model","area_id","disabled_by")},ensure_ascii=False),"MEMBERS",len(members),"LINKED_OTHERS",len(linked))
+          print("MEMBERS",[(e,reg[e].get("disabled_by")) for e in members])
+          print("ENTRY_DEVICE_COUNT",sum(entry in (d.get("config_entries") or []) for d in devices.values()))
+          refs=set(members)|{"sensor.geosil_gaseubgi_suwi_peosenteu"}
+          def hits(obj,path=()):
+              if isinstance(obj,dict):
+                  for k,v in obj.items():
+                      yield from hits(v,path+(str(k),))
+              elif isinstance(obj,list):
+                  for i,v in enumerate(obj):yield from hits(v,path+(str(i),))
+              elif isinstance(obj,str):
+                  for ref in refs:
+                      if obj==ref:yield ("/".join(path),ref)
+          dashboards=ws("lovelace/dashboards/list")
+          for dash in dashboards:
+              p=dash.get("url_path")
+              if dash.get("mode")=="yaml":print("YAML_DASHBOARD",p);continue
+              try:cfg=ws("lovelace/config",url_path=p)
+              except RuntimeError: print("DASH_UNAVAILABLE",p);continue
+              matched=list(hits(cfg))
+              print("LOVELACE_REFS",p,json.dumps(matched,ensure_ascii=False))
+          try:
+              cfg=ws("lovelace/config");print("DEFAULT_LOVELACE_REFS",json.dumps(list(hits(cfg)),ensure_ascii=False))
+          except RuntimeError:pass
+          for domain in ["dwains_more","dwains_dashboard"]:
+              try:cfg=ws(domain+"/configuration/get")
+              except RuntimeError:continue
+              found=[]
+              for k in ("area_cards","device_cards","entity_cards","more_pages"):
+                  found.extend(hits(cfg.get(k,{}),(k,)))
+              print("DWAIN_REFS",domain,json.dumps(found,ensure_ascii=False))
+          w.close()
+          PY
