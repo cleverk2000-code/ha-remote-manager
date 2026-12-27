@@ -1,0 +1,82 @@
+name: Verify equal five pixel gaps above and below weather
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-check-equal-five-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-safe-area.cjs <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          const fs=require('node:fs');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+             for(const {viewport,android} of [{viewport:{width:390,height:844},android:true},{viewport:{width:844,height:390},android:true},{viewport:{width:390,height:844},android:false}]){
+               const compact=android&&viewport.width<viewport.height;
+               const options={viewport,isMobile:android,hasTouch:android,deviceScaleFactor:2};
+               if(android)options.userAgent='Mozilla/5.0 (Linux; Android 16; SM-S938N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36';
+               const ctx=await browser.newContext(options);
+               await ctx.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+               const page=await ctx.newPage();
+               await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+               const layout=page.locator('ddmore-dwains-dashboard-layout').first();
+               await layout.waitFor({state:'attached',timeout:45000});
+               const nav=layout.locator('#dwains_navigation').first();
+               await nav.locator('ddmore-dwainsboard-navigation-card').waitFor({state:'attached',timeout:45000});
+               await page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first().waitFor({state:'attached',timeout:45000});
+               await page.waitForFunction(()=>performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-0730c247.js')));
+               const weather=page.locator(".dd-more-weather-header").first();
+               await weather.waitFor({state:"visible",timeout:40000});
+               const summary=page.locator('ha-card:has(.dd-header-tabs):visible').first();
+               await page.waitForTimeout(1200);
+               console.log("SUMMARY",await page.locator(".dd-more-home-summary").first().evaluate(e=>[...e.children].map(n=>[n.localName,n.getBoundingClientRect().top,n.getBoundingClientRect().height])),await page.locator('.dd-header-tabs').count());
+               await summary.waitFor({state:"visible",timeout:10000});
+               const read=async()=>({...await layout.evaluate(el=>{
+                 const sr=el.shadowRoot,content=sr.querySelector('#dwains_more'),bottom=sr.querySelector('#dwains_navigation'),rect=content.getBoundingClientRect(),n=bottom.getBoundingClientRect();
+                 return {compact:el.hasAttribute("compact-android-top"),safe:parseFloat(getComputedStyle(el).getPropertyValue('--safe-area-inset-top'))||0,top:rect.top,offset:parseFloat(el.style.getPropertyValue('--dd-lovelace-header-offset')),navTop:n.top,navBottom:n.bottom,navHeight:n.height,scroll:window.scrollY};
+               }),weather: (await weather.boundingBox()).y,gap:(await summary.boundingBox()).y-(await weather.boundingBox()).y-(await weather.boundingBox()).height});
+               await page.evaluate(()=>document.documentElement.style.setProperty('--app-safe-area-inset-top','0px'));
+               await page.waitForTimeout(700);
+               const a=await read();
+               await page.evaluate(()=>document.documentElement.style.setProperty('--app-safe-area-inset-top','30px'));
+               await page.waitForTimeout(700);
+               const b=await read();
+               console.log("COMPACT_ANDROID_GEOMETRY",JSON.stringify({viewport,android,normal:a,inset:b}));
+               assert.equal(b.safe,30,'HA app CSS inset not inherited');
+               const desired=30;
+               assert.equal(b.top,b.safe);
+               if(compact){assert.equal(b.weather-b.safe,5);assert.equal(b.gap,5);}
+               assert.equal(b.compact,android,'Android home scope');
+               assert(Math.abs(b.top-a.top-desired)<=2,'Safe-area geometry must match device and orientation');
+               assert(Math.abs(b.weather-a.weather-desired)<=2,'Weather card must follow actual layout');
+               await page.evaluate(()=>document.documentElement.style.setProperty('--app-safe-area-inset-top','36px'));
+               await page.waitForTimeout(500);
+               const d=await read();assert.equal(d.top,36);if(compact){assert.equal(d.weather-d.safe,5);assert.equal(d.gap,5);}
+               console.log("COMPACT_36PX_INSET",JSON.stringify(d));
+               assert(Math.abs(a.navBottom-b.navBottom)<=2 && Math.abs(a.navHeight-b.navHeight)<=2,'Bottom navigation must stay unchanged');
+               assert.equal(b.offset,a.offset,'Only HA header chrome is removed');
+               await page.evaluate(()=>document.documentElement.style.setProperty('--app-safe-area-inset-top','0px'));
+               await page.waitForTimeout(300);
+               const c=await read();assert(Math.abs(c.top-a.top)<=2);
+               await page.close();await ctx.close();
+             }
+             console.log('ANDROID_PORTRAIT_COMPACT_LANDSCAPE_OTHER_BROWSERS_UNCHANGED');
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          node verify-safe-area.cjs
