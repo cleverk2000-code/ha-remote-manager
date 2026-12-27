@@ -1,0 +1,76 @@
+name: Audit dashboard cleanup targets
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/at-a-glance-cleanup-audit-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,base64,re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          print("GLANCE_SECTIONS",json.dumps([[{k:c.get(k) for k in ("type","title","weather_header","weather_entity","room")} for c in s["cards"]] for s in old["views"][0]["sections"]],ensure_ascii=False))
+          h,l,r=old["views"][0]["sections"]
+          print("WEATHER_CARD",json.dumps(h["cards"][0],ensure_ascii=False))
+          print("HEATING_AND_AIR",json.dumps(l["cards"],ensure_ascii=False))
+          cfg=ws("dwains_more/configuration/get")
+          states={s["entity_id"]:s for s in ws("get_states")}
+          reg={e["entity_id"]:e for e in ws("config/entity_registry/list")}
+          dev={e["id"]:e for e in ws("config/device_registry/list")}
+          areas={e["area_id"]:e["name"] for e in ws("config/area_registry/list")}
+          for a in ("geosil","mein_cimsil","agibang_2","agibang"):
+              for f,c in cfg["area_cards"][a].items():
+                  if "humidifier" in c.get("type",""):
+                      print("HUMID_CARD",json.dumps({"area":a,"file":f,"config":c},ensure_ascii=False))
+                      eid=c["entity"]; did=reg[eid].get("device_id")
+                      for e,row in reg.items():
+                          if row.get("device_id")==did and e.startswith(("sensor.","binary_sensor.","humidifier.")) and e in states:
+                              s=states[e]; print("HUMID_SENSOR",json.dumps({"entity":e,"name":s["attributes"].get("friendly_name"),"state":s["state"],"unit":s["attributes"].get("unit_of_measurement"),"attrs":{k:s["attributes"].get(k) for k in ("humidity","current_humidity","min_humidity","max_humidity")} if e.startswith("humidifier.") else {}},ensure_ascii=False))
+          def refs(obj):
+              if isinstance(obj,dict):
+                  for k,v in obj.items():
+                      if k=="entity" and isinstance(v,str):yield v
+                      else:yield from refs(v)
+              elif isinstance(obj,list):
+                  for v in obj:yield from refs(v)
+          protected=set(refs(cfg.get("area_cards",{})))|set(refs(cfg.get("entity_cards",{})))
+          for e,row in sorted(reg.items()):
+              if e not in states or row.get("disabled_by") or row.get("hidden_by"):continue
+              aid=row.get("area_id") or dev.get(row.get("device_id"),{}).get("area_id")
+              if not aid or aid not in areas:continue
+              state=states[e];setting=cfg.get("entities",{}).get(e,{})
+              cat=row.get("entity_category");name=state["attributes"].get("friendly_name","")
+              if cat in ("diagnostic","config") or re.search(r"indicator|인디케이터|child.lock|led|firmware|linkquality|rssi|signal.strength|identify|restart|reset|calibrat",e+" "+name,re.I):
+                  if e in protected:continue
+                  print("AUX_CANDIDATE",json.dumps({"entity":e,"name":name,"category":cat,"area":areas[aid],"hidden":setting.get("hidden"),"hidden_in_area":setting.get("hidden_in_area")},ensure_ascii=False))
+          w.close()
+          PY
