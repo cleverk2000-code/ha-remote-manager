@@ -1,0 +1,204 @@
+name: Refine glance weather humidifiers and ventilation; hide auxiliary Dwains entities
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/at-a-glance-cleanup-apply-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,base64,re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          new=copy.deepcopy(old)
+          h,l,r=new["views"][0]["sections"]
+          assert len(h["cards"])==1 and len(l["cards"])==2 and len(r["cards"])==2
+          header=h["cards"][0];heating,air=l["cards"]
+          assert header["weather_header"] and header["cards"][0]["type"]=="markdown"
+          assert heating["title"]=="난방" and len(heating["cards"][0]["cards"])==4
+          assert air["title"]=="공기청정·환기" and len(air["entities"])==6
+          header["cards"][0]={"type":"custom:at-a-glance-clock"}
+          main=[c for c in heating["cards"][0]["cards"] if c["entity"]=="climate.bestin_thermostats_2"]
+          assert len(main)==1;main[0]["name"]="안방"
+          rows=air["entities"];purifiers=[x for x in rows if "air_purifier" in x["entity"]]
+          vent=[x for x in rows if x["entity"]=="fan.bestin_ventilation"];window=[x for x in rows if x["entity"]=="cover.setagsilcangmun_window"]
+          assert len(purifiers)==4 and len(vent)==len(window)==1
+          for row in purifiers:row["name"]=row["name"].removesuffix(" 공청기")
+          full={"columns":"full","rows":"auto"}
+          def group(title,rows):
+              return {"type":"custom:at-a-glance-frame","mode":"vertical","title":title,"light_rows":True,"cards":[{"type":"entities","show_header_toggle":False,"state_color":True,"entities":rows}],"grid_options":full}
+          humid=json.loads(r'''[["거실","humidifier.dmaker_p2_273c_humidifier","sensor.dmaker_p2_273c_relative_humidity","sensor.geosil_gaseubgi_suwi_peosenteu"],["안방","humidifier.zhimi_ca6_9d67_humidifier_2","sensor.zhimi_ca6_9d67_relative_humidity","sensor.zhimi_ca6_9d67_water_level"],["해담이방","humidifier.zhimi_ca4_f876_humidifier","sensor.zhimi_ca4_f876_relative_humidity","sensor.zhimi_ca4_f876_water_level"],["하늘이방","humidifier.zhimi_ca4_6f97_humidifier","sensor.zhimi_ca4_6f97_relative_humidity","sensor.zhimi_ca4_6f97_water_level"]]''')
+          states={s["entity_id"]:s for s in ws("get_states")}
+          assert all(e in states for room,*ids in humid for e in ids)
+          assert "fan.kitchen_hood_ventilation_status" in states
+          vent[0]["name"]="환기";vent.append({"entity":"fan.kitchen_hood_ventilation_status","type":"simple-entity","name":"후드 연동 환기","icon":"mdi:fan"})
+          l["cards"]=[heating,{"type":"custom:at-a-glance-humidifiers","rooms":humid,"grid_options":full},group("공기청정기",purifiers),group("환기",vent),{"type":"entities","show_header_toggle":False,"state_color":True,"entities":window,"grid_options":full}]
+          resources=ws("lovelace/resources");matches=[]
+          for resource in resources:
+              url=resource.get("url","")
+              if url.startswith("data:text/javascript;base64,"):
+                  try:js=base64.b64decode(url.split(",",1)[1]).decode()
+                  except Exception:continue
+                  if js.startswith("/* at-a-glance-frame-v7:"):matches.append((resource,js))
+          assert len(matches)==1,"Existing dashboard custom frame not found"
+          resource,js=matches[0];js=js.replace("at-a-glance-frame-v7:","at-a-glance-frame-v8:")
+          js+=r'''
+          class AtAGlanceClock extends HTMLElement {
+           constructor(){super();this.attachShadow({mode:"open"});this.shadowRoot.innerHTML='<style>:host{display:block;width:100%;min-width:0;box-sizing:border-box;padding:8px 2px}.time{white-space:nowrap;font-weight:700;font-variant-numeric:tabular-nums;font-size:clamp(20px,6.2vw,32px);line-height:1.12}.date{margin-top:8px;font-size:clamp(11px,3.2vw,14px);line-height:1.35;color:var(--secondary-text-color)}</style><div class="time"></div><div class="date"></div>';}
+           setConfig(config){}
+           set hass(value){this._hass=value;this._tick();}
+           connectedCallback(){this._tick();if(!this._timer)this._timer=setInterval(()=>this._tick(),1000);}
+           disconnectedCallback(){clearInterval(this._timer);this._timer=null;}
+           _tick(){const zone=this._hass?.config?.time_zone||"Asia/Seoul";const now=new Date();this.shadowRoot.querySelector(".time").textContent=new Intl.DateTimeFormat("en-GB",{timeZone:zone,hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(now);this.shadowRoot.querySelector(".date").textContent=new Intl.DateTimeFormat("ko-KR",{timeZone:zone,month:"long",day:"numeric",weekday:"long"}).format(now);}
+           getCardSize(){return 2;}
+          }
+          if(!customElements.get("at-a-glance-clock"))customElements.define("at-a-glance-clock",AtAGlanceClock);
+          class AtAGlanceHumidifiers extends HTMLElement {
+           constructor(){super();this.attachShadow({mode:"open"});this._rows=[];}
+           setConfig(config){
+            if(!Array.isArray(config.rooms)||config.rooms.length!==4)throw Error("4 humidifiers required");
+            this._config=config;this._rows=[];
+            this.shadowRoot.innerHTML='<style>:host{display:block;min-width:0}ha-card{padding:16px 14px 8px;box-sizing:border-box}.title{text-align:center;font-size:16px;line-height:24px;margin-bottom:6px}.row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--divider-color,rgba(128,128,128,.2))}.row:last-child{border-bottom:0}.name{font-size:14px;font-weight:500;display:flex;align-items:center;gap:8px}.status{font-size:12px;color:var(--secondary-text-color)}.details{font-size:12px;line-height:1.4;color:var(--secondary-text-color);margin-top:4px;display:flex;flex-wrap:wrap;gap:4px 10px}.row ha-icon{color:var(--disabled-text-color)}.row.on ha-icon{color:var(--primary-color)}.row.low ha-icon,.row.low .status,.row.low .water{color:#D98288}.body{min-width:0;cursor:pointer}</style><ha-card><div class="title">가습기</div><div class="rows"></div></ha-card>';
+            for(const [room,id,hum,water] of config.rooms){
+             const row=document.createElement("div");row.className="row";row.dataset.humidifier=id;
+             const icon=document.createElement("ha-icon");icon.setAttribute("icon","mdi:air-humidifier");
+             const body=document.createElement("div");body.className="body";body.setAttribute("role","button");body.tabIndex=0;
+             const name=document.createElement("div");name.className="name";const label=document.createElement("span");label.textContent=room;
+             const status=document.createElement("span");status.className="status";name.append(label,status);
+             const details=document.createElement("div");details.className="details";const current=document.createElement("span"),target=document.createElement("span"),level=document.createElement("span");level.className="water";details.append(current,target,level);body.append(name,details);
+             const open=()=>this.dispatchEvent(new CustomEvent("hass-more-info",{detail:{entityId:id},bubbles:true,composed:true}));body.addEventListener("click",open);body.addEventListener("keydown",ev=>{if(ev.key==="Enter"||ev.key===" "){ev.preventDefault();open();}});
+             const toggle=document.createElement("ha-switch");toggle.setAttribute("aria-label",room+" 가습기 전원");toggle.addEventListener("change",()=>{if(!this._hass||toggle.disabled)return;this._hass.callService("humidifier",toggle.checked?"turn_on":"turn_off",{}, {entity_id:id});});
+             row.append(icon,body,toggle);this.shadowRoot.querySelector(".rows").append(row);this._rows.push({id,hum,water,row,status,current,target,level,toggle});
+            }
+            this._update();
+           }
+           set hass(value){this._hass=value;this._update();}
+           _update(){if(!this._hass)return;const states=this._hass.states;
+            const number=v=>v!==undefined&&v!==null&&String(v).trim()!==""&&Number.isFinite(Number(v))?Number(v):null;
+            const percent=v=>{const n=number(v);return n===null?"—":Number(n.toFixed(1))+"%";};
+            for(const x of this._rows){const s=states[x.id],ws=states[x.water];const raw=ws?.state,water=number(raw);const low=raw?.toLowerCase()==="empty"||(water!==null&&water<=10);
+             const on=s?.state==="on",available=s?.state==="on"||s?.state==="off";
+             x.row.classList.toggle("on",on);x.row.classList.toggle("low",low);
+             x.status.textContent=low?"물 부족":!available?"연결 안 됨":on?"켜짐":"꺼짐";
+             x.current.textContent="현재 "+percent(states[x.hum]?.state??s?.attributes?.current_humidity);
+             x.target.textContent="목표 "+percent(s?.attributes?.humidity);
+             x.level.textContent="수위 "+(raw?.toLowerCase()==="empty"?"비어 있음":water!==null?percent(raw):raw==="normal"?"정상":"—");
+             x.toggle.checked=on;x.toggle.disabled=!available;
+            }
+           }
+           getGridOptions(){return {columns:"full",rows:"auto",min_columns:3};}
+           getCardSize(){return 5;}
+          }
+          if(!customElements.get("at-a-glance-humidifiers"))customElements.define("at-a-glance-humidifiers",AtAGlanceHumidifiers);
+          '''
+          with open("frame-check.mjs","w") as f:f.write(js)
+          import subprocess
+          subprocess.run(["node","--check","frame-check.mjs"],check=True)
+          url="data:text/javascript;base64,"+base64.b64encode(js.encode()).decode()
+          assert r==old["views"][0]["sections"][2] and header["cards"][1]==old["views"][0]["sections"][0]["cards"][0]["cards"][1]
+          assert ws("lovelace/config",url_path=path)==old
+          try:
+              ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=url)
+              assert any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources"))
+              ws("lovelace/config/save",url_path=path,config=new)
+              assert ws("lovelace/config",url_path=path)==new
+          except Exception:
+              if ws("lovelace/config",url_path=path)==new:ws("lovelace/config/save",url_path=path,config=old)
+              if any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources")):ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=resource["url"])
+              raise
+          print("GLANCE_FOUR_CHANGES_CONFIG_VERIFIED",len(humid),len(purifiers),len(vent),"lights battery and window retained")
+          # Hide only audited auxiliary configuration and information entries within Dwains, never disable HA entities.
+          from urllib.request import Request,build_opener,HTTPRedirectHandler
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=Request("https://"+u.netloc+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with op.open(req,timeout=45) as resp:return json.loads(resp.read())
+          before=ws("dwains_more/configuration/get")
+          snap=api("/api/dwain_addon/layout")
+          assert snap["target"]=="dwains_more" and not snap.get("pending")
+          reg={e["entity_id"]:e for e in ws("config/entity_registry/list")}
+          aux=json.loads(r'''["binary_sensor.geosil_geosilmudeudeung_cloud_connection","button.geosil_geosilmudeudeung_restart","button.yeelink_bslamp1_8068_info","button.zhimi_ca4_f876_info","button.zhimi_m1_9401_info","button.zhimi_mb5_ada5_info","button.zhimi_mp4_8606_info_2","light.dmaker_p11_b075_indicator_light","light.zhimi_m1_9401_indicator_light","light.zhimi_v3_c92d_indicator_light","light.zhimi_v6_cdc5_indicator_light","number.geosil_geosilmudeudeung_smooth_off","number.geosil_geosilmudeudeung_smooth_on","select.geosil_geosilmudeudeung_light_preset","select.mein_cimsil_anbang_peulreogeu_indicator_light_mode","select.mein_cimsil_anbang_peulreogeu_power_on_behavior","select.saeroceongi_obstacle_crossing","select.saeroceongi_stain_recognition","select.saeroceongi_streaming_voice_prompt","sensor.geosil_geosilmudeudeung_device_time","sensor.geosil_geosilmudeudeung_signal_level","sensor.geosil_geosilmudeudeung_signal_strength","sensor.geosil_geosilmudeudeung_ssid","switch.geosil_geosilmudeudeung_auto_update_enabled","switch.mein_cimsil_anbang_peulreogeu_child_lock","switch.saeroceongi_active_light_enhanced_detection","switch.saeroceongi_clearance_leg_obstacle_crossing","switch.saeroceongi_minimal_voice_prompts","switch.saeroceongi_power_saving","button.jubang_temperature_humidity_sensor_info"]''')
+          def refs(obj):
+              if isinstance(obj,dict):
+                  for k,v in obj.items():
+                      if k=="entity" and isinstance(v,str):yield v
+                      else:yield from refs(v)
+              elif isinstance(obj,list):
+                  for v in obj:yield from refs(v)
+          protected=set(refs(before.get("area_cards",{})))|set(refs(before.get("entity_cards",{})))|set(refs(new))
+          assert all(e in reg and reg[e].get("entity_category") in ("config","diagnostic") and e not in protected for e in aux)
+          assert all(not re.search(r"battery|overheated|fault|alarm|smoke|leak",e,re.I) for e in aux)
+          patch={e:{"hidden":True,"hidden_in_area":True} for e in aux}
+          req={"revision":snap["revision"],"patch":{"entities":patch}}
+          assert "error" not in api("/api/dwain_addon/layout",{"action":"preview",**req})
+          assert "error" not in api("/api/dwain_addon/layout",{"action":"apply",**req})
+          after=ws("dwains_more/configuration/get")
+          assert after["area_cards"]==before["area_cards"] and after["entity_cards"]==before["entity_cards"] and after["areas"]==before["areas"]
+          for e in aux:
+              assert after["entities"][e].get("hidden") is True and after["entities"][e].get("hidden_in_area") is True,e
+          for e,settings in before.get("entities",{}).items():
+              if e not in aux:assert after["entities"].get(e)==settings,e
+          api("/api/services/dwains_more/reload",{})
+          print("DWAINS_AUXILIARY_VISIBILITY_VERIFIED",len(aux),"other settings unchanged")
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:360,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();await page.goto(base.origin+'/dashboard-unknown/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const clock=page.locator('at-a-glance-clock');await clock.waitFor({state:'visible',timeout:45000});
+            const c=await clock.evaluate(e=>{const t=e.shadowRoot.querySelector('.time');const ctx=document.createElement('canvas').getContext('2d');ctx.font=getComputedStyle(t).font;return {text:t.textContent,nowrap:getComputedStyle(t).whiteSpace,available:t.clientWidth,needed:ctx.measureText(t.textContent).width}});
+            assert(/^\d{2}:\d{2}$/.test(c.text));assert.equal(c.nowrap,'nowrap');assert(c.needed<=c.available+2,JSON.stringify(c));console.log('CLOCK_VERIFIED',JSON.stringify(c));
+            const humid=page.locator('at-a-glance-humidifiers');await humid.waitFor({state:'attached',timeout:45000});await humid.scrollIntoViewIfNeeded();
+            const result=await humid.evaluate(e=>Array.from(e.shadowRoot.querySelectorAll('.row')).map(r=>({id:r.dataset.humidifier,status:r.querySelector('.status').textContent,details:r.querySelector('.details').textContent,low:r.classList.contains('low')})));
+            assert.equal(result.length,4);assert(result.every(x=>x.details.includes('현재')&&x.details.includes('목표')&&x.details.includes('수위')));console.log('HUMIDIFIERS_VERIFIED',JSON.stringify(result));
+            const frames=page.locator('at-a-glance-frame');for(const title of ['공기청정기','환기']){
+             const f=frames.filter({has:page.getByText(title,{exact:true})}).first();await f.waitFor({state:'attached',timeout:45000});await f.scrollIntoViewIfNeeded();
+             const native=f.locator('hui-entities-card');await native.waitFor({state:'visible',timeout:40000});
+             const ids=await native.evaluate(e=>e._config.entities.map(x=>x.entity));assert.equal(ids.length,title==='공기청정기'?4:2);if(title==='환기')assert(ids.includes('fan.kitchen_hood_ventilation_status'));console.log('GROUP_VERIFIED',title,JSON.stringify(ids));
+            }
+            console.log('GLANCE_CLEANUP_UI_VERIFIED_NO_DEVICE_ACTIONS');
+           }finally{await browser.close()}
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          node verify.cjs
