@@ -50,7 +50,7 @@ jobs:
           more=layout("dwains_more")
           manager=api("/api/dwain_addon/layout")
           assert manager.get("target")=="dwains_more"
-          target="348d5ce375c8a9017ad04a951a897222026ffefa"
+          target="0bf7eeb6d9988368e6dac75ca2ee0a1a6ea123c9"
           name="cleverk2000-code/dwains-lovelace-the-more"
           print("BEFORE_MORE_LAYOUT",more,flush=True)
           installed=False
@@ -84,9 +84,9 @@ jobs:
               else: raise RuntimeError("More install version not confirmed")
               print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
           served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
-          assert hashlib.sha1(b"blob "+str(len(served)).encode()+b"\0"+served).hexdigest()=="12f8d1805b081a4e2181dd3ea5a4a3cb07326666"
-          assert b"dwains-more-12f8d180.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
-          assert raw("/dwains_more/js/dwains-more-12f8d180.js")==served
+          assert hashlib.sha1(b"blob "+str(len(served)).encode()+b"\0"+served).hexdigest()=="593a500dbfec41d9e018867709870a30e1802f26"
+          assert b"dwains-more-593a500d.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-593a500d.js")==served
           import subprocess
           with open("/tmp/more-energy-check.js","wb") as f:f.write(served)
           subprocess.run(["node","--check","/tmp/more-energy-check.js"],check=True)
@@ -152,7 +152,7 @@ jobs:
              for(let n=0;n<30;n++){
              menu=await popup.evaluate(el=>{
               const modes=el.stateObj?.attributes?.available_modes||[];
-              const m=[...el.shadowRoot.querySelectorAll('ha-control-select-menu')].find(x=>Array.isArray(x.options)&&x.options.length===modes.length&&x.options.every(o=>modes.includes(o.value)));
+              const m=[...(el.shadowRoot?.querySelectorAll('ha-control-select-menu')??[])].find(x=>Array.isArray(x.options)&&x.options.length===modes.length&&x.options.every(o=>modes.includes(o.value)));
               return m?{options:m.options.map(o=>({value:o.value,label:o.label})),value:m.value}:null;
              });
              if(menu&&menu.options.every(o=>o.label===labels[o.value]))break;
@@ -161,7 +161,7 @@ jobs:
              console.log('NATIVE_MODE_OPTIONS',area,JSON.stringify(menu));
              assert(menu&&menu.options.length>=4&&menu.options.every(o=>o.label===labels[o.value]));
              assert.equal(menu.value,area==='geosil'?'Constant Humidity':'Auto');
-             const runtime=await page.evaluate(()=>({asset:performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-12f8d180.js')),revision:window[Symbol.for('dwains-more.runtime')]?.loadedFrontendRevision}));
+             const runtime=await page.evaluate(()=>({asset:performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-593a500d.js')),revision:window[Symbol.for('dwains-more.runtime')]?.loadedFrontendRevision}));
              assert(runtime.asset);assert.equal(runtime.revision,revision);
              await page.close();
             }
