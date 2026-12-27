@@ -1,0 +1,60 @@
+name: Verify restricted switch dashboard only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-switch-allowlist-check-20261227.yml']
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');const fs=require('node:fs');
+          const map={"switch.anbang_mat_power_active":"sensor.mein_cimsil_anbang_peulreogeu_power","switch.haneulibang_mat_power_active":"sensor.haneulibang_haneulibang_peulreogeu_power","switch.setagsil_plug_power_active":"sensor.zigbee_switch_power_2"};
+          const ids=Object.keys(map);
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:360,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+            await root.waitFor({state:'attached',timeout:45000});
+            await page.waitForFunction(()=>{const walk=(r)=>{for(const x of r.querySelectorAll('*')){if(x.matches('ddmore-homepage-card,ddmore-homepage-card-ddfix')&&x.data?.length&&x.startedUp)return true;if(x.shadowRoot&&walk(x.shadowRoot))return true}return false};return walk(document)},{},{timeout:45000});
+            await page.waitForTimeout(1600);
+            const result=await root.evaluate((el,{map,ids})=>{
+             const check=(owner)=>{
+              const fn=owner._switchPowerActive;
+              if(typeof fn!=='function')throw Error('missing power method');
+              const out={};for(const id of ids){for(const w of [0,2.9,3,15]){const fake={_hass:{states:{[map[id]]:{state:String(w),attributes:{unit_of_measurement:'W'}}}}};out[id+':'+w]=fn.call(fake,{entity_id:id,state:'on'});}}
+              const excluded=['switch.saeroceongi_minimal_voice_prompts','switch.saeroceongi_clearance_leg_obstacle_crossing','switch.zigbee_switch_switch_2','switch.zigbee_switch_switch_3','light.haneulibang_study_lamp','switch.bestin_outlet_1_1'];
+              for(const id of excluded)out[id]=fn.call({_hass:{states:{}}},{entity_id:id,state:'on'});
+              return out;
+             };
+             const header=el.shadowRoot.querySelector('ddmore-dwains-house-information-card');
+             const scan=(r)=>{for(const x of r.querySelectorAll('*')){if(typeof x._switchPowerActive==='function'&&typeof x._handleMoreInfo==='function'&&x!==el&&x.domains)return x;if(x.shadowRoot){const ret=scan(x.shadowRoot);if(ret)return ret}}};
+             const head=header||scan(el.shadowRoot);
+             const ui=el.data.map(a=>({area:a.area.area_id,actual:el._isOn(el._entitiesByDomain(a.entities),'switch')||0,expected:(el._entitiesByDomain(a.entities).switch||[]).filter(e=>ids.includes(e.entity_id)&&el._switchPowerActive(e)).length}));
+             const asset=performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-d73979bf.js'));
+             return {home:check(el),header:head?check(head):null,headerFilter:head?ids.every(id=>head._handleMoreInfo.toString().includes(id)):false,headCount:head?head._isOn((head.domains?.switch?.entities||[]).map(e=>head._hass.states[e.entity_id]).filter(Boolean),'switch'):null,ui,asset};
+            },{map,ids});console.log('SWITCH_SUMMARY',JSON.stringify(result));assert(result.asset);
+            for(const vals of [result.home,result.header]){assert(vals);for(const id of ids)for(const w of [0,2.9,3,15])assert.equal(vals[id+':'+w],w>=3);for(const [id,v] of Object.entries(vals))if(!ids.some(x=>id.startsWith(x+':')))assert.equal(v,false);}
+            assert(result.headerFilter);assert(result.ui.every(x=>x.actual===x.expected));assert.equal(result.headCount,result.ui.reduce((a,x)=>a+x.expected,0));
+            await page.goto(base.origin+'/dwains-more/devices#switch',{waitUntil:'domcontentloaded',timeout:60000});
+            const dev=page.locator('ddmore-devices-card').first();
+            await dev.waitFor({state:'attached',timeout:45000});
+            await page.waitForFunction(()=>{const walk=(r)=>{for(const x of r.querySelectorAll('*')){if(Array.isArray(x.data)&&x.data.some(y=>y.domain==='switch')&&x.startedUp)return true;if(x.shadowRoot&&walk(x.shadowRoot))return true}return false};return walk(document)},{},{timeout:45000});
+            const listing=await dev.evaluate(el=>el.data.find(x=>x.domain==='switch').cards.map(x=>x.entity));
+            console.log('SWITCH_DEVICE_LIST',JSON.stringify(listing));assert.deepEqual([...new Set(listing)].sort(),ids.slice().sort());assert.equal(listing.length,3);
+            console.log('SWITCH_UI_VERIFIED_NO_PHYSICAL_ACTIONS');
+           }finally{await browser.close()}
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
+          node verify.cjs
