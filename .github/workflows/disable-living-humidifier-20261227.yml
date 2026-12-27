@@ -1,0 +1,164 @@
+name: Disable only living-room humidifier and remove display cards
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/disable-living-humidifier-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import json,os,copy,base64,re
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=35,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{})))
+                      return d.get("result")
+          m=[d for d in ws("lovelace/dashboards/list") if d.get("title")=="한눈에"]
+          assert len(m)==1 and m[0]["url_path"]=="dashboard-unknown"
+          path=m[0]["url_path"]; old=ws("lovelace/config",url_path=path)
+          import time,urllib.request
+          primary="humidifier.dmaker_p2_273c_humidifier";helper="sensor.geosil_gaseubgi_suwi_peosenteu"
+          others=["humidifier.zhimi_ca6_9d67_humidifier_2","humidifier.zhimi_ca4_f876_humidifier","humidifier.zhimi_ca4_6f97_humidifier"]
+          def registry():return {e["entity_id"]:e for e in ws("config/entity_registry/list")}
+          def devices():return {d["id"]:d for d in ws("config/device_registry/list")}
+          reg=registry();dev=devices();target=reg[primary];did=target["device_id"];entry=target["config_entry_id"];d=dev[did]
+          assert d["model"]=="dmaker.humidifier.p2" and d["area_id"]=="geosil" and d["name"]=="거실 가습기"
+          members={e for e,row in reg.items() if row.get("device_id")==did}
+          assert len(members)==15 and all("dmaker_p2_273c" in e for e in members)
+          assert all(reg[e].get("device_id")!=did for e in others)
+          other_entries=[e for e in ws("config_entries/get",domain="xiaomi_miot") if e["entry_id"]==entry]
+          assert len(other_entries)==1 and not other_entries[0]["disabled_by"]
+          assert sum(entry in (x.get("config_entries") or []) for x in dev.values())>=2,"Shared Miot entry expected; never disable account"
+          # Remove only the living-room row in the already-created glance humidity group.
+          new=copy.deepcopy(old);h,l,r=new["views"][0]["sections"]
+          group=[x for x in l["cards"] if x.get("type")=="custom:at-a-glance-humidifiers"]
+          assert len(group)==1 and len(group[0]["rooms"])==4
+          target_rows=[row for row in group[0]["rooms"] if row[1]==primary]
+          assert len(target_rows)==1
+          group[0]["rooms"]=[row for row in group[0]["rooms"] if row[1]!=primary]
+          assert [row[1] for row in group[0]["rooms"]]==others
+          resources=ws("lovelace/resources");matches=[]
+          for resource in resources:
+              url=resource.get("url","")
+              if url.startswith("data:text/javascript;base64,"):
+                  try:js=base64.b64decode(url.split(",",1)[1]).decode()
+                  except Exception:continue
+                  if js.startswith("/* at-a-glance-frame-v8:"):matches.append((resource,js))
+          assert len(matches)==1
+          resource,js=matches[0];js=js.replace("at-a-glance-frame-v8:","at-a-glance-frame-v9:")
+          needle='if(!Array.isArray(config.rooms)||config.rooms.length!==4)throw Error("4 humidifiers required");'
+          assert js.count(needle)==1
+          js=js.replace(needle,'if(!Array.isArray(config.rooms)||!config.rooms.length||config.rooms.length>4)throw Error("1–4 humidifiers required");')
+          with open("frame-check.mjs","w") as f:f.write(js)
+          import subprocess
+          subprocess.run(["node","--check","frame-check.mjs"],check=True)
+          url="data:text/javascript;base64,"+base64.b64encode(js.encode()).decode()
+          assert ws("lovelace/config",url_path=path)==old
+          try:
+              ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=url)
+              assert any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources"))
+              ws("lovelace/config/save",url_path=path,config=new)
+              assert ws("lovelace/config",url_path=path)==new
+          except Exception:
+              if ws("lovelace/config",url_path=path)==new:ws("lovelace/config/save",url_path=path,config=old)
+              if any(x.get("id")==resource["id"] and x.get("url")==url for x in ws("lovelace/resources")):ws("lovelace/resources/update",resource_id=resource["id"],res_type="module",url=resource["url"])
+              raise
+          print("GLANCE_LIVING_HUMIDIFIER_REMOVED_OTHER_THREE_RETAINED")
+          # Remove only this one dashboard card, not the device or any registry records.
+          before=ws("dwains_more/configuration/get");key="custom:mini-humidifier.yaml"
+          assert before["area_cards"]["geosil"][key]["entity"]==primary
+          expected=copy.deepcopy(before["area_cards"]);del expected["geosil"][key]
+          ws("dwains_more/remove_card",area_id="geosil",filename=key.removesuffix(".yaml"),page="areas")
+          for _ in range(10):
+              after=ws("dwains_more/configuration/get")
+              if key not in after["area_cards"].get("geosil",{}):break
+              time.sleep(1)
+          assert after["area_cards"]==expected
+          assert after["device_cards"]==before["device_cards"] and after["entity_cards"]==before["entity_cards"]
+          print("DWAINS_LIVING_ROOM_CARD_REMOVED_ONLY")
+          # Hide the dedicated displayed water-level helper without deleting or changing its template.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request("https://"+u.netloc+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with op.open(req,timeout=45) as resp:return json.loads(resp.read())
+          snap=api("/api/dwain_addon/layout")
+          assert snap["target"]=="dwains_more" and not snap.get("pending")
+          if helper in snap["registry"]["entities"]:
+              req={"revision":snap["revision"],"patch":{"entities":{helper:{"hidden":True,"hidden_in_area":True}}}}
+              assert "error" not in api("/api/dwain_addon/layout",{"action":"preview",**req})
+              assert "error" not in api("/api/dwain_addon/layout",{"action":"apply",**req})
+              hh=ws("dwains_more/configuration/get")["entities"][helper]
+              assert hh["hidden"] and hh["hidden_in_area"]
+              print("LIVING_WATER_HELPER_DWAINS_HIDDEN")
+          # Device-level disable; shared Xiaomi Miot account and all other devices remain loaded.
+          ws("config/device_registry/update",device_id=did,disabled_by="user")
+          for _ in range(20):
+              live=registry();current=devices()
+              assert members<=live.keys() and did in current
+              if current[did].get("disabled_by")=="user" and all(live[e].get("disabled_by") for e in members):break
+              time.sleep(1)
+          assert current[did].get("disabled_by")=="user" and all(live[e].get("disabled_by") for e in members)
+          assert all(live[e].get("disabled_by")==reg[e].get("disabled_by") for e in reg if e not in members and e in live)
+          assert all(current[x].get("disabled_by")==dev[x].get("disabled_by") for x in dev if x!=did and x in current)
+          miot=[e for e in ws("config_entries/get",domain="xiaomi_miot") if e["entry_id"]==entry]
+          assert len(miot)==1 and not miot[0]["disabled_by"] and miot[0]["state"]=="loaded"
+          ss={s["entity_id"]:s for s in ws("get_states")}
+          assert all(e in ss for e in others)
+          print("LIVING_DEVICE_REGISTRY_DISABLED_VERIFIED",len(members),"retained",len(members),"shared Miot entry remains loaded","other humidifiers",len(others),"target states still present",len(members&ss.keys()))
+          api("/api/services/dwains_more/reload",{})
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:360,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();await page.goto(base.origin+'/dashboard-unknown/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const humid=page.locator('at-a-glance-humidifiers');await humid.waitFor({state:'attached',timeout:45000});await humid.scrollIntoViewIfNeeded();
+            const ids=await humid.evaluate(e=>Array.from(e.shadowRoot.querySelectorAll('.row')).map(r=>r.dataset.humidifier));assert.deepEqual(ids,['humidifier.zhimi_ca6_9d67_humidifier_2','humidifier.zhimi_ca4_f876_humidifier','humidifier.zhimi_ca4_6f97_humidifier']);console.log('GLANCE_HUMIDIFIERS_ONLY_THREE',JSON.stringify(ids));
+            for(const [area,expected] of [['geosil',false],['mein_cimsil',true],['agibang_2',true],['agibang',true]]){
+              await page.goto(base.origin+'/dwains-more/home#'+area,{waitUntil:'domcontentloaded',timeout:60000});
+              const root=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+              await root.locator('.dd-area-view.block').first().waitFor({state:'attached',timeout:45000});
+              await page.waitForTimeout(400);
+              const result=await root.evaluate(e=>Array.from(e.shadowRoot.querySelectorAll('.dd-area-view.block [data-room-card-id]')).map(n=>n.dataset.roomCardId));
+              const found=result.some(x=>x.includes('humidifier'));
+              assert.equal(found,expected,JSON.stringify({area,result}));console.log('ROOM_HUMIDIFIER_CARD',area,found);
+            }
+            console.log('ALL_DASHBOARD_REMOVAL_VERIFIED_NO_DEVICE_ACTIONS');
+           }finally{await browser.close()}
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          node verify.cjs
