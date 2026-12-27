@@ -1,0 +1,178 @@
+name: Restore weather summary spacing and increase the top gap
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-original-gap-20261227.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def layout(domain):
+              d=ws(domain+"/configuration/get")
+              d.pop("installed_version",None)
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          more=layout("dwains_more")
+          manager=api("/api/dwain_addon/layout")
+          assert manager.get("target")=="dwains_more"
+          target="6e21801aa09eb9e0c0abf7d660cc2689b1430b55"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          print("BEFORE_MORE_LAYOUT",more,flush=True)
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          assert hashlib.sha1(b"blob "+str(len(served)).encode()+b"\0"+served).hexdigest()=="2345add10ca5b1f07e9584523d8b83e49a7426f8"
+          assert b"dwains-more-2345add1.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-2345add1.js")==served
+          preload=raw("/dwains_more/js/dwains-dashboard-layout.js?version="+target[:8])
+          assert hashlib.sha1(b"blob "+str(len(preload)).encode()+b"\0"+preload).hexdigest()=="afffc098da64dfe1a8bf70d48294d01e6b26fc7c"
+          assert b"headerHeight - safeTop" in preload and b"--dd-weather-summary-gap:.5rem" in preload and b"android-status-bar" not in preload
+          import subprocess
+          with open("/tmp/more-energy-check.js","wb") as f:f.write(served)
+          subprocess.run(["node","--check","/tmp/more-energy-check.js"],check=True)
+          api("/api/services/dwains_more/reload",{})
+          assert more==layout("dwains_more")
+          assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("ROOM_BUNDLE_VERIFIED_RELOADED_LAYOUT_UNCHANGED",flush=True)
+          digest=hashlib.sha256()
+          for filename in ("dwains-dashboard-layout.js","dwains-dashboard-loader.js","dwains-dashboard.js"):
+              data=raw("/dwains_more/js/"+filename+"?version="+target[:8])
+              digest.update(filename.encode());digest.update(len(data).to_bytes(8,"big"));digest.update(data)
+          revision="3.12.8-"+digest.hexdigest()[:16]
+          with open("frontend-revision.txt","w") as f:f.write(revision)
+          api("/api/events/dwains_more_reload",{"frontend_revision":revision})
+          print("FRONTEND_SAFE_AREA_REVISION_REFRESHED",revision,flush=True)
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-safe-area.cjs <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          const fs=require('node:fs');
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+             for(const {viewport,android} of [{viewport:{width:390,height:844},android:true},{viewport:{width:844,height:390},android:true},{viewport:{width:390,height:844},android:false}]){
+               const compact=android&&viewport.width<viewport.height;
+               const options={viewport,isMobile:android,hasTouch:android,deviceScaleFactor:2};
+               if(android)options.userAgent='Mozilla/5.0 (Linux; Android 16; SM-S938N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36';
+               const ctx=await browser.newContext(options);
+               await ctx.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+               const page=await ctx.newPage();
+               await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+               const layout=page.locator('ddmore-dwains-dashboard-layout').first();
+               await layout.waitFor({state:'attached',timeout:45000});
+               const nav=layout.locator('#dwains_navigation').first();
+               await nav.locator('ddmore-dwainsboard-navigation-card').waitFor({state:'attached',timeout:45000});
+               await page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first().waitFor({state:'attached',timeout:45000});
+               await page.waitForFunction(()=>performance.getEntriesByType('resource').some(x=>x.name.includes('dwains-more-2345add1.js')));
+               const weather=page.locator(".dd-more-weather-header").first();
+               await weather.waitFor({state:"visible",timeout:40000});
+               const summary=page.locator('ha-card:has(.dd-header-tabs):visible').first();
+               await page.waitForTimeout(1200);
+               console.log("SUMMARY",await page.locator(".dd-more-home-summary").first().evaluate(e=>[...e.children].map(n=>[n.localName,n.getBoundingClientRect().top,n.getBoundingClientRect().height])),await page.locator('.dd-header-tabs').count());
+               await summary.waitFor({state:"visible",timeout:10000});
+               const read=async()=>({...await layout.evaluate(el=>{
+                 const sr=el.shadowRoot,content=sr.querySelector('#dwains_more'),bottom=sr.querySelector('#dwains_navigation'),rect=content.getBoundingClientRect(),n=bottom.getBoundingClientRect();
+                 return {compact:el.hasAttribute("compact-android-top"),safe:parseFloat(getComputedStyle(el).getPropertyValue('--safe-area-inset-top'))||0,top:rect.top,offset:parseFloat(el.style.getPropertyValue('--dd-lovelace-header-offset')),navTop:n.top,navBottom:n.bottom,navHeight:n.height,scroll:window.scrollY};
+               }),weather: (await weather.boundingBox()).y,gap:(await summary.boundingBox()).y-(await weather.boundingBox()).y-(await weather.boundingBox()).height});
+               await page.evaluate(()=>document.documentElement.style.setProperty('--app-safe-area-inset-top','0px'));
+               await page.waitForTimeout(700);
+               const a=await read();
+               await page.evaluate(()=>document.documentElement.style.setProperty('--app-safe-area-inset-top','30px'));
+               await page.waitForTimeout(700);
+               const b=await read();
+               console.log("COMPACT_ANDROID_GEOMETRY",JSON.stringify({viewport,android,normal:a,inset:b}));
+               assert.equal(b.safe,30,'HA app CSS inset not inherited');
+               const desired=30,original=await page.evaluate(()=>parseFloat(getComputedStyle(document.documentElement).fontSize)/2);
+               assert.equal(b.top,b.safe);
+               if(compact){assert.equal(b.weather-b.safe,original);assert.equal(b.gap,original);assert(original>5);}
+               assert.equal(b.compact,android,'Android home scope');
+               assert(Math.abs(b.top-a.top-desired)<=2,'Safe-area geometry must match device and orientation');
+               assert(Math.abs(b.weather-a.weather-desired)<=2,'Weather card must follow actual layout');
+               await page.evaluate(()=>document.documentElement.style.setProperty('--app-safe-area-inset-top','36px'));
+               await page.waitForTimeout(500);
+               const d=await read();assert.equal(d.top,36);if(compact){assert.equal(d.weather-d.safe,original);assert.equal(d.gap,original);assert(original>5);}
+               console.log("COMPACT_36PX_INSET",JSON.stringify(d));
+               assert(Math.abs(a.navBottom-b.navBottom)<=2 && Math.abs(a.navHeight-b.navHeight)<=2,'Bottom navigation must stay unchanged');
+               assert.equal(b.offset,a.offset,'Only HA header chrome is removed');
+               await page.evaluate(()=>document.documentElement.style.setProperty('--app-safe-area-inset-top','0px'));
+               await page.waitForTimeout(300);
+               const c=await read();assert(Math.abs(c.top-a.top)<=2);
+               await page.close();await ctx.close();
+             }
+             console.log('ANDROID_PORTRAIT_COMPACT_LANDSCAPE_OTHER_BROWSERS_UNCHANGED');
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          node verify-safe-area.cjs
