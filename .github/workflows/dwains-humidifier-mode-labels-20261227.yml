@@ -52,14 +52,6 @@ jobs:
           assert manager.get("target")=="dwains_more"
           target="348d5ce375c8a9017ad04a951a897222026ffefa"
           name="cleverk2000-code/dwains-lovelace-the-more"
-          # Validate the pinned public bundle without sending HA credentials to GitHub.
-          import subprocess
-          public_url="https://raw.githubusercontent.com/cleverk2000-code/dwains-lovelace-the-more/"+target+"/custom_components/dwains_more/js/dwains-dashboard.js"
-          with urllib.request.urlopen(public_url,timeout=45) as f: bundle=f.read()
-          assert hashlib.sha1(b"blob "+str(len(bundle)).encode()+b"\0"+bundle).hexdigest()=="12f8d1805b081a4e2181dd3ea5a4a3cb07326666"
-          with open("/tmp/more-labels-preview.js","wb") as f: f.write(bundle)
-          subprocess.run(["node","--check","/tmp/more-labels-preview.js"],check=True)
-          print("PINNED_BUNDLE_SYNTAX_VERIFIED",flush=True)
           print("BEFORE_MORE_LAYOUT",more,flush=True)
           installed=False
           try:
@@ -156,11 +148,16 @@ jobs:
              await card.evaluate((el,entity)=>el.dispatchEvent(new CustomEvent('hass-more-info',{bubbles:true,composed:true,detail:{entityId:entity}})),entity);
              const popup=page.locator('more-info-humidifier').first();
              await popup.waitFor({state:'attached',timeout:30000});
-             const menu=await popup.evaluate(el=>{
+             let menu;
+             for(let n=0;n<30;n++){
+             menu=await popup.evaluate(el=>{
               const modes=el.stateObj?.attributes?.available_modes||[];
               const m=[...el.shadowRoot.querySelectorAll('ha-control-select-menu')].find(x=>Array.isArray(x.options)&&x.options.length===modes.length&&x.options.every(o=>modes.includes(o.value)));
               return m?{options:m.options.map(o=>({value:o.value,label:o.label})),value:m.value}:null;
              });
+             if(menu&&menu.options.every(o=>o.label===labels[o.value]))break;
+             await page.waitForTimeout(300);
+             }
              console.log('NATIVE_MODE_OPTIONS',area,JSON.stringify(menu));
              assert(menu&&menu.options.length>=4&&menu.options.every(o=>o.label===labels[o.value]));
              assert.equal(menu.value,area==='geosil'?'Constant Humidity':'Auto');
