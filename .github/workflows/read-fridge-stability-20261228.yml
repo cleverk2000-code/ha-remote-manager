@@ -1,0 +1,82 @@
+name: Read-only fridge stability check
+on:
+  push:
+    paths:
+      - '.github/workflows/read-fridge-stability-20261228.yml'
+permissions: {}
+jobs:
+  measure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read HA power history only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request, urllib.parse, json, datetime as dt, statistics as st, bisect, gzip, base64, subprocess, math
+          from urllib.parse import urlsplit
+          K=dt.timezone(dt.timedelta(hours=9))
+          now=dt.datetime.now(K)
+          start=dt.datetime(2026,12,28,20,26,tzinfo=K)
+          u=os.environ["HA_URL"].rstrip("/")
+          p=urlsplit(u)
+          assert p.scheme=="https" and p.netloc and not p.username and not p.password and not p.path and not p.query and not p.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          ids=["sensor.bestin_energy_electric_realtime","sensor.bestin_outlet_1_powercons_1","sensor.bestin_outlet_1_powercons_2"]
+          def get(path):
+              req=urllib.request.Request(u+path,headers={"Authorization":"Bearer "+os.environ["HA_TOKEN"],"Accept":"application/json"})
+              with opener.open(req,timeout=60) as r: return json.load(r)
+          q=urllib.parse.urlencode({"filter_entity_id":",".join(ids),"end_time":now.isoformat(),"minimal_response":"true","no_attributes":"true"})
+          series=get("/api/history/period/"+urllib.parse.quote(start.isoformat(),safe="")+"?"+q)
+          results={}
+          for group in series:
+              if not group: continue
+              eid=group[0].get("entity_id")
+              if eid not in ids: continue
+              data=[]
+              for row in group:
+                  try:
+                      ts=dt.datetime.fromisoformat(row.get("last_changed",row.get("last_updated")).replace("Z","+00:00")).timestamp()
+                      v=float(row["state"])
+                      if math.isfinite(v):data.append((ts,v))
+                  except (ValueError,TypeError,AttributeError,KeyError):continue
+              data.sort()
+              ts=[a for a,b in data]
+              s,e=int(start.timestamp()),int(now.timestamp())
+              samples=[];blocks=[];previous=None;starti=s;bins={}
+              for k in range(s,e,15):
+                  j=bisect.bisect_right(ts,k)-1
+                  v=data[j][1] if j>=0 and k-ts[j]<=600 else None
+                  if v is not None:
+                      samples.append(v)
+                      label=dt.datetime.fromtimestamp(k,K).strftime("%H:%M")
+                      label=label[:3]+str(int(label[3:])//15*15).zfill(2)
+                      bins.setdefault(label,[]).append(v)
+                  segment=None if v is None else (("high" if v>=300 else "low") if eid==ids[0] else ("active" if v>=15 else "idle") if eid==ids[1] else ("high" if v>=100 else "active" if v>=45 else "low"))
+                  if previous!=segment:
+                      if previous is not None:blocks.append([previous,round((k-starti)/60,1),dt.datetime.fromtimestamp(starti,K).strftime("%H:%M")])
+                      previous=segment;starti=k
+              if previous is not None:blocks.append([previous,round((e-starti)/60,1),dt.datetime.fromtimestamp(starti,K).strftime("%H:%M")])
+              actual=[v for t,v in data if s<=t<=e]
+              results[eid]={"events":len(actual),"samples":len(samples),"expected":len(range(s,e,15)),"avg":round(st.mean(samples),1) if samples else None,"min":min(actual) if actual else None,"max":max(actual) if actual else None,"median":st.median(samples) if samples else None,"pct_above_300":round(100*sum(v>=300 for v in samples)/len(samples),1) if samples else None,"pct_above_100":round(100*sum(v>=100 for v in samples)/len(samples),1) if samples else None,"blocks":[b for b in blocks if b[1]>=1],"bin_avg":{k:round(st.mean(v),1) for k,v in bins.items()}}
+          states=get("/api/states")
+          curr={};heat={};lights=[]
+          for r in states:
+              eid=r["entity_id"]
+              a=r.get("attributes",{})
+              if eid in ids:curr[eid]={"value":r["state"],"updated":r["last_updated"]}
+              elif eid in ["climate.bestin_thermostats_"+str(i) for i in range(1,5)]:heat[eid]={"mode":r["state"],"hvac_action":a.get("hvac_action"),"preset":a.get("preset_mode"),"target":a.get("temperature"),"current":a.get("current_temperature")}
+              elif eid.startswith("light.") and r["state"]=="on":
+                  n=str(a.get("friendly_name",""))
+                  if not any(x in (eid+" "+n).lower() for x in ("indicator","indicat","표시등","인디케이터")):lights.append(n or eid)
+          report={"start":start.isoformat(),"end":now.isoformat(),"current":curr,"history":results,"heat":heat,"lights_on":lights}
+          open("recipient.pem","w").write("-----BEGIN CERTIFICATE-----\nMIIEHTCCAoWgAwIBAgIUPjYGQll2ZpS+CViohSa7BoPhrVEwDQYJKoZIhvcNAQEL\nBQAwHjEcMBoGA1UEAwwTUHJpdmF0ZSBtZWFzdXJlbWVudDAeFw0yNjEyMjgxNDA4\nMThaFw0yNjEyMzAxNDA4MThaMB4xHDAaBgNVBAMME1ByaXZhdGUgbWVhc3VyZW1l\nbnQwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQDQzDmkOPjle2rBfXbl\nWxlZda2nfcfq27laBn4DcIHzbbQXv59BuPnFq3O60LYQBIdz2Z4I55S4rBiFTnRT\n7m+JTx+CCOLn3EuJcF0jvlBROamf5HNH6XIWRo+rvzlW+wHF3aq+6/251AKXUxja\nYe9Z+gkW3X3OiLO3XjjcDmU9ZnhMoAJ9Q+WNu24gwyhj4ssOO50yzIKjUzznFw7v\nMr8SBiQR/HPx129Vbegno1437xzycy4bqjvpSLYNmP9wv6XWsJeF4Q/Y2MPIWKuI\ng340mpMBFaIw226JcMzeXGRYEaYIU0TdKNnG8q+25sV8lrvoFugVMBCiJQ7rZKQE\nW+NOte1mEVruFhz5mvfvbN3MBssfXwXyKoPyDrGBf4aKnzu9FB/F9GBmrGP9aaQa\n6W8nMKHAy/ZDzYAXQKH07zgEkeViobFB/vxUVqku/jLWcSX0XPwhocKgloSuXb1t\naASKm9/y8DcLalKIXWkBgFGFqbG/jSIKTX7aUU3jPtnpw6sCAwEAAaNTMFEwHQYD\nVR0OBBYEFKxWKdoQHbbxCtnInZF6Zi4hhZ22MB8GA1UdIwQYMBaAFKxWKdoQHbbx\nCtnInZF6Zi4hhZ22MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGB\nADKpYAVHodq3HYjj5vS034btqSSQf3e73/XEq470tmf5iRvaw4Ud+yalIdOtrd1s\nhCFDmhjapk03DH7zQfYnbYs1GlN/4dpwYx5GF47PDneljIN3clBOmuUO7oot44oq\nNcPseY/c6VeHbU9swE10FpEI9qGLKAiaf+fGnLzvMusV35ISZxmjd7keWYmH4AA8\nyEcjwTjH2p0699E4tL9Nq2J/Pt2PCLcWL4eq5tx8c/Q1Rs6daY3PqiPL5enL0Bq/\nh12zYWddI0JOonPdta5quAvEIABSLp+3Z/c4TaiBGCzVs1OsLukmJSMP4oSOp8OD\nsOdQdJr1nL5kkuoMNCaiiubC+f2E/H9/tPZ22Z1NDk2JwuEz32w0YQ+F6DDhJ9zR\n1EMbLobvZ+2v/x1LtQNJ3zuEZbFSuNb5Teww2qmsYkMhi8dLC+t1/XV7y8RJ6ihW\nsNPM84yt4+BeQptnwKiqU/+92kKYQ/L+xxlrhTYLCkweRjClZkvCQCN9fwmEcpIj\ndA==\n-----END CERTIFICATE-----\n")
+          enc=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","recipient.pem"],input=gzip.compress(json.dumps(report).encode()),stdout=subprocess.PIPE,check=True).stdout
+          b=base64.b64encode(enc).decode()
+          for i in range(0,len(b),1600): print("PRIVATE_REPORT "+b[i:i+1600])
+          PY
