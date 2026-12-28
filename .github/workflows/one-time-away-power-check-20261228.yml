@@ -1,0 +1,69 @@
+name: One-time requested away mode and meter measurement
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/one-time-away-power-check-20261228.yml']
+permissions: {}
+jobs:
+  measure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,datetime as dt,urllib.request,urllib.parse,urllib.error,subprocess,base64,gzip,re
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          op=urllib.request.build_opener(NoRedirect())
+          def req(path,data=None):
+              headers={"Authorization":"Bearer "+token}
+              if data is not None:headers["Content-Type"]="application/json"
+              q=urllib.request.Request("https://"+u.netloc+path,data=None if data is None else json.dumps(data).encode(),headers=headers)
+              with op.open(q,timeout=20) as r:return json.load(r)
+          def service(domain,action,ids,extra=None):
+              if ids:return req("/api/services/"+domain+"/"+action,{"entity_id":ids,**(extra or {})})
+          def states():
+              return {s["entity_id"]:s for s in req("/api/states")}
+          def stamp():
+              return dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).isoformat()
+          power="sensor.bestin_energy_electric_realtime"
+          away="switch.bogdo_oeculmodeuseuwici"
+          heaters=["climate.bestin_thermostats_"+str(i) for i in range(1,5)]
+          def is_light(e,s):
+              n=e+" "+str(s.get("attributes",{}).get("friendly_name",""))
+              return e.startswith("light.") and not re.search(r"indicator|led_indicator|표시등|인디케이터|상태등|button_led",n,re.I)
+          def readback(s):
+              return {"time":stamp(),"power":{k:s.get(power,{}).get(k) for k in ["state","last_updated"]},"away":s.get(away,{}).get("state"),"heating":{e:{"state":s.get(e,{}).get("state"),"action":s.get(e,{}).get("attributes",{}).get("hvac_action")} for e in heaters},"lights_on":[e for e,v in s.items() if is_light(e,v) and v["state"]=="on"],"lights_unavailable":[e for e,v in s.items() if is_light(e,v) and v["state"] in ("unknown","unavailable")]}
+          report={}
+          try:
+              assert abs(time.time()-1798454866)<900,"Request expired"
+              s=states(); report["before"]=readback(s)
+              assert s.get(away,{}).get("state") in ("on","off"),"away switch not available"
+              assert all(e in s and "off" in s[e].get("attributes",{}).get("hvac_modes",[]) and s[e]["state"] not in ("unknown","unavailable") for e in heaters),"heating availability check failed"
+              lights=report["before"]["lights_on"]
+              service("light","turn_off",lights)
+              report["lights_command_accepted"]=len(lights)
+              if s[away]["state"]=="off":
+                  service("switch","turn_on",[away]); time.sleep(20)
+              s=states()
+              assert s[away]["state"]=="on","away mode not confirmed"
+              remaining=[e for e in heaters if s[e]["state"]!="off"]
+              service("climate","set_hvac_mode",remaining,{"hvac_mode":"off"})
+              report["heating_command_accepted"]=len(remaining)
+              report["command_finished"]=stamp()
+              time.sleep(60)
+              report["after"]=readback(states())
+          except Exception as e:
+              report["error"]=type(e).__name__+(" HTTP "+str(e.code) if isinstance(e,urllib.error.HTTPError) else "")
+          finally:
+              with open("recipient.pem","w") as f:f.write("-----BEGIN CERTIFICATE-----\nMIIEJTCCAo2gAwIBAgIUR6nlZrev4IX0NIZZ4hjJ9E0EU68wDQYJKoZIhvcNAQEL\nBQAwIjEgMB4GA1UEAwwXT25lLXRpbWUgSEEgbWVhc3VyZW1lbnQwHhcNMjYxMjI4\nMTA0NzA1WhcNMjYxMjMwMTA0NzA1WjAiMSAwHgYDVQQDDBdPbmUtdGltZSBIQSBt\nZWFzdXJlbWVudDCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBALLvki4Z\nzoFQFwLoiJNZKuRJu4HNrpIY5KwVpssaAz5MUBPTibREhS438EDYNgLQThsQVRST\nsLOP2RdY1j98aeI4s/I8nqoW2PTiWQRGA1RQGiG6IuZkzkHcRhMQj1ev5o3sIvId\n3hs1ACQFTis9aMhLSmr1Z2P2yA0PI2R8rEX2kBFte3Fh0r0GojiFcCddj7RR1hiX\nD0exTv85QDgpQ32i6bVAIfW9+NF1L7AOkL4Nh7cYKlFC6vU+DWQapVWk2Hgplghz\nYO93YBJ49CVudG7o8IVGWfpANKPezOmHx58HgNFfEw8EwAeYYki073jF2+ID329E\nWqp8JyYgwd6md9P3AcY3nDSZe+E42TJkJprPiJ7AIENfVtflxnXgtBuXsZuQFw2/\n6o5A777UwwnN1OQrVF2jOrCrr6GWKhLVl0ecp6LdUWPciStmc0d9VIdWybwMvrg/\nkaspKxXszljN8C6y+lWZ+uFdGtlNfu9rTddAngOAAOFTPw2/WyDDRJ0e2wIDAQAB\no1MwUTAdBgNVHQ4EFgQUduYe5FHj9aKsgKvo7mgqP41hpuAwHwYDVR0jBBgwFoAU\nduYe5FHj9aKsgKvo7mgqP41hpuAwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0B\nAQsFAAOCAYEAsJwSVUXxJYud9CuncbNACFS9BlfcvUB5Qkl1C9HicmA3d8phfM3O\ne4SpfTIentNBoWNPoMJrXBoB9wH+CaXICV9VdAVwLYfwRmlgJeX9MB4dxptHjYCx\ncnca6HJWUJlTtaVdzSzvlGsjU8hTONItCGWhx1I4wpAPOfQim77ZsGkhXsRMSDr0\nS2d3+hLFBB4Bl66gPTUAYDHKr80pKFpbAYezKWW2TKfSZ93JedIw8dH+78K77pll\ntsS/lqywcdLV34auNRxkzWt5hoMid59GdUlUWul8jWMfG1jSKiQdjOyFzz4GXjO7\n92tu3H1YuUS33hDbOQP/TO3IFZVMGUbzKjrJs/0WJACRRi9TS1CFNty9VjKJtUyr\nyeDeBqnBHEO7PAYVCA4wa01jTYbCKJ/tQJTaVz411DRz4SZKDUi3YKfdhAc1uf5/\nq4f2f3sOze8OGYsTVMmfup6AJzhIRYZxX9zfu5xdnmYz1oqZ0wkhVm5HIK5YSEVb\nLtEIBzRQsAQi\n-----END CERTIFICATE-----\\n".replace("\\n","\n"))
+              cipher=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","recipient.pem"],input=gzip.compress(json.dumps(report).encode()),stdout=subprocess.PIPE,check=True).stdout
+              encoded=base64.b64encode(cipher).decode()
+              for i in range(0,len(encoded),1600):print("PRIVATE_REPORT "+encoded[i:i+1600])
+          PY
