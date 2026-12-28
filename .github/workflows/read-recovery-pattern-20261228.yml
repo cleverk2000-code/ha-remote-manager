@@ -1,0 +1,95 @@
+name: Read-only recovery pattern
+on:
+  push:
+    paths:
+      - '.github/workflows/read-recovery-pattern-20261228.yml'
+permissions: {}
+jobs:
+  measure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare timestamped HA power history
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request, urllib.parse, json, datetime as dt, statistics as st, bisect, gzip, base64, subprocess
+          from urllib.parse import urlsplit
+          K=dt.timezone(dt.timedelta(hours=9))
+          now=dt.datetime.now(K)
+          u=os.environ["HA_URL"].rstrip("/")
+          p=urlsplit(u)
+          assert p.scheme=="https" and p.netloc and not p.username and not p.password and not p.path and not p.query and not p.fragment
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          ids=["sensor.bestin_energy_electric_realtime","sensor.bestin_outlet_1_powercons_1","sensor.bestin_outlet_1_powercons_2"]
+          def get(path):
+              req=urllib.request.Request(u+path,headers={"Authorization":"Bearer "+os.environ["HA_TOKEN"],"Accept":"application/json"})
+              with opener.open(req,timeout=55) as r: return json.load(r)
+          def t(day,h,m=0): return dt.datetime(2026,12,day,h,m,tzinfo=K)
+          def history(start,end):
+              q=urllib.parse.urlencode({"filter_entity_id":",".join(ids),"end_time":end.isoformat(),"minimal_response":"true","no_attributes":"true"})
+              a=get("/api/history/period/"+urllib.parse.quote(start.isoformat(),safe="")+ "?" + q)
+              out={}
+              for series in a:
+                  if not series: continue
+                  eid=series[0].get("entity_id")
+                  if eid not in ids: continue
+                  notes=[]
+                  for row in series:
+                      try:
+                          ts=dt.datetime.fromisoformat(row.get("last_changed",row.get("last_updated")).replace("Z","+00:00")).timestamp()
+                          v=float(row["state"])
+                      except (ValueError,TypeError,AttributeError,KeyError): continue
+                      notes.append((ts,v))
+                  out[eid]=sorted(notes)
+              return out
+          def avg(vals): return round(st.mean(vals),1) if vals else None
+          def report(out,start,end):
+              result={}
+              for eid in ids:
+                  data=out.get(eid,[])
+                  ts=[a for a,b in data]; s=start.timestamp(); e=end.timestamp()
+                  vals=[]; bins={}
+                  for k in range(int(s),int(e),15):
+                      j=bisect.bisect_right(ts,k)-1
+                      if j<0: continue
+                      if k-ts[j]>600: continue
+                      v=data[j][1]; vals.append(v)
+                      label=dt.datetime.fromtimestamp(k,K).strftime("%H:%M")
+                      label=label[:3]+str(int(label[3:])//5*5).zfill(2)
+                      bins.setdefault(label,[]).append(v)
+                  events=[(a,b) for a,b in data if s<=a<e]
+                  threshold=300 if eid==ids[0] else (15 if eid==ids[1] else 100)
+                  blocks=[]; previous=None; starti=0
+                  for k in range(int(s),int(e),15):
+                      j=bisect.bisect_right(ts,k)-1
+                      label=None if j<0 or k-ts[j]>600 else data[j][1]>=threshold
+                      if label!=previous:
+                          if previous is not None: blocks.append([previous,round((k-starti)/60,1),dt.datetime.fromtimestamp(starti,K).strftime("%H:%M")])
+                          previous=label;starti=k
+                  if previous is not None: blocks.append([previous,round((int(e)-starti)/60,1),dt.datetime.fromtimestamp(starti,K).strftime("%H:%M")])
+                  result[eid]={"samples":len(vals),"events":len(events),"min":round(min(vals),1) if vals else None,"max":round(max(vals),1) if vals else None,"avg":avg(vals),"median":round(st.median(vals),1) if vals else None,"above_threshold_pct":round(100*sum(v>=threshold for v in vals)/len(vals),1) if vals else None,"threshold":threshold,"blocks":blocks[:75],"five_min":{k:avg(v) for k,v in bins.items()},"last":list(events[-1]) if events else None}
+              return result
+          end=min(now,t(28,23,0))
+          report_data={"checked_at":now.isoformat(),"periods":{}}
+          for day in [26,27]:
+              start=t(day,16); en=t(day,end.hour,end.minute)
+              data=history(start,en)
+              report_data["periods"][str(day)+"_full"]=report(data,start,en)
+              report_data["periods"][str(day)+"_matched"]=report(data,t(day,19,40),en)
+          data=history(t(28,19,40),end)
+          report_data["periods"]["28_recovery"]=report(data,t(28,19,40),end)
+          report_data["current"]={}
+          for eid in ids:
+              r=get("/api/states/"+eid)
+              report_data["current"][eid]={"state":r["state"],"last_updated":r["last_updated"]}
+          open("recipient.pem","w").write("-----BEGIN CERTIFICATE-----\nMIIEHTCCAoWgAwIBAgIUGg6po5EU0oeZOLTYsWv71zkRiWwwDQYJKoZIhvcNAQEL\nBQAwHjEcMBoGA1UEAwwTUHJpdmF0ZSBtZWFzdXJlbWVudDAeFw0yNjEyMjgxMTI0\nNTlaFw0yNjEyMzAxMTI0NTlaMB4xHDAaBgNVBAMME1ByaXZhdGUgbWVhc3VyZW1l\nbnQwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQCpfoyckyJxngQ7q7VA\ngqrBIaRwGb1isHONjp8dMTonl8qcYsYwmonuJhHxkfvu8hCk6OL/IGB7N+b+lP1v\nZdr8lhE3/T9WaDiZd86k2gMbyjBhr0ooKyy+9v9LWQOVUupnvCLvhIzI3f+95L82\n+h71UvO8EaQCi9WMYIUmIFjsp2CZFhNlF8fkTJZ8qEtjY5pdgLy3hWVLEyBpNlF9\n+dSZi51hLo6VKgnvwDOJW6IdEqMDg88iFfTuoo1Mrk49/GKT7Lzt2l7hSKyz6eNa\nHENDvGc4/tb53PrUfophpormn7N9CJWxFXDd807FiArQRm54/gmY9li+/LLNbFyb\nTFgyHzRIx8akmQY3KRVkOIO96IIORpmS0u4gp2pH6Z/6O1ECwQ148VEim6dSFyS2\nEOm8AeCPOAnUpB8uteHFL8LxMUmaNBDy90BRVmgQjGwmE7UXb6VpKe7N4C8IcEVm\nl23K3jqB40oIt0dxjV5oMKcC24v75lEpcdKIdBle66I80K8CAwEAAaNTMFEwHQYD\nVR0OBBYEFHzf2Hh52xrYxg7EShKV2aLx2USuMB8GA1UdIwQYMBaAFHzf2Hh52xrY\nxg7EShKV2aLx2USuMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGB\nAAQN6v8zxvS8vM1Dn2MkTIHCVDplZJWcCZRYC/Ni/wxBccbLUO13/CU+lpsWjrvn\nvqRb2nh1qM+K/IcQR0jWlqsvub0SKlM2Lfg7nWpE5dRlzpRUaps+GH67mo3J7mN4\n0Ye8mnjp5/zPRP5UHqWxiT5AKAQIPOK9WlCU9x9/w1yzOp1vH5QnEhIoAwz2z4xL\nqUB7AQnayPAxyu9dM6BYZQWeXYf1Xq0uB0XAVCd7BB5fKQV2JB0DYig0smmUBzPF\nRZLX3p7qBbHQTW03Z3GJR88gni0Dxn+JieHS8F4x4ZeMYO1xzirQ4dfmXNgQvZ28\nHjgYvT9k6DReiSSopxTwdFxwD32ST/eKbuZLdjfz4sTLFQ3eUsW4a1FXO+2j6ezQ\nFeIF+WYjRPM3eScWXjhbYtexo9a6VVouckAf+DN/8gL47V4cooEMoIzBwAoEzau6\nZf/20b7X7NQHZr7pqY7m1ygWVYCFVg9icbA7pOFWJn8a8H0B39gjQXYUVDM41Odd\nHw==\n-----END CERTIFICATE-----\n")
+          enc=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","recipient.pem"],input=gzip.compress(json.dumps(report_data).encode()),stdout=subprocess.PIPE,check=True).stdout
+          b=base64.b64encode(enc).decode()
+          for i in range(0,len(b),1600): print("PRIVATE_REPORT "+b[i:i+1600])
+                    PY
