@@ -1,0 +1,117 @@
+name: Read HA apartment local audit only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-apartment-local-audit-20261228.yml']
+permissions: {}
+jobs:
+  audit:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,re,urllib.request,urllib.error,websocket,datetime,subprocess,base64,gzip
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          origin="https://"+u.netloc
+          r={}
+          def read(path,headers=None):
+           req=urllib.request.Request(origin+path,headers=headers if headers is not None else {"Authorization":"Bearer "+token})
+           with op.open(req,timeout=30) as f:return f.read(5000000).decode("utf-8","replace")
+          def error(e):return {"type":type(e).__name__,"http":getattr(e,"code",None)}
+          def stamp(v):
+           if isinstance(v,(int,float)) and v>1000000000:
+            return datetime.datetime.fromtimestamp(v,datetime.timezone(datetime.timedelta(hours=9))).isoformat()
+           return v
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+          try:
+           assert json.loads(w.recv()).get("type")=="auth_required"
+           w.send(json.dumps({"type":"auth","access_token":token}))
+           assert json.loads(w.recv()).get("type")=="auth_ok"
+           seq=0
+           def ws(typ,**kw):
+            global seq
+            seq+=1;w.send(json.dumps({"id":seq,"type":typ,**kw}))
+            x=json.loads(w.recv())
+            if x.get("id")!=seq or not x.get("success"):raise RuntimeError("HA request failed")
+            return x["result"]
+           def supervisor(endpoint,method="get"):
+            x=ws("supervisor/api",endpoint=endpoint,method=method,timeout=30)
+            return x.get("data",x) if isinstance(x,dict) else x
+           slug="local_apartment"
+           info=supervisor("/addons/"+slug+"/info")
+           r["addon"]={k:info.get(k) for k in ("state","version","boot")}
+           if info.get("state")=="started":
+            try:
+             path=info["ingress_entry"].rstrip("/")+"/"
+             assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path)
+             try:sess=ws("hassio/ingress/session",slug=slug)["session"]
+             except RuntimeError:sess=supervisor("/ingress/session","post")["session"]
+             assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+             s=json.loads(read(path+"state",{"Cookie":"ingress_session="+sess}))
+             r["local"]={k:stamp(s.get(k)) for k in ("connected","stored","busy","provider_paused","last","updated","auto","status","refresh_settings","loginAfter")}
+             r["cooldown_markers"]={k:stamp(v) for k,v in s.items() if re.fullmatch(r"after[a-z-]+(?:20[0-9]{2}-[0-9]{2})?",k)}
+             r["refresh_due"]={k:stamp(v) for k,v in (s.get("refresh_due") or {}).items()}
+             b=s.get("monthly_billing") or {}
+             r["billing"]={k:v for k,v in b.items() if k in ("enabled","attempted","last_checked","status","processed_month","next_bill_month","time","day","start_day","end_day") or (isinstance(v,(str,bool,int)) and re.search(r"last|attempt|day|enable|time|month",k,re.I) and not re.search(r"target|token|phone|account",k,re.I))}
+             r["parking_months"]={m:{k:row.get(k) for k in ("last","updated") if k in row} for m,row in (s.get("parking_months") or {}).items() if isinstance(row,dict)}
+             r["parking_month_runs"]={m:{k:row.get(k) for k in ("created","status","confirmed","count","duplicates")} for m,row in (s.get("parking_month_runs") or {}).items() if isinstance(row,dict)}
+             r["token_check"]={k:v for k,v in (s.get("tokenCheck") or {}).items() if k in ("checked","http","result","label")}
+             r["other_timing_fields"]={k:stamp(v) for k,v in s.items() if isinstance(v,(str,int,float,bool)) and re.search(r"last|updated|attempt|checked|cool|due",k,re.I) and not re.search(r"token|account|phone|car|csv|session|key",k,re.I) and isinstance(v,(int,float,bool)) }
+            except Exception as e:r["local_error"]=error(e)
+           try:
+            raw=read("/api/hassio/addons/"+slug+"/logs")
+            r["addon_log"]={"line_count":len(raw.splitlines()),"tail":raw.splitlines()[-120:]}
+           except Exception as e:
+            r["addon_log_error"]=error(e)
+            try:
+             raw=supervisor("/addons/"+slug+"/logs")
+             if isinstance(raw,str):r["addon_log"]={"line_count":len(raw.splitlines()),"tail":raw.splitlines()[-120:]}
+             else:r["addon_log_result_type"]=type(raw).__name__
+            except Exception as e:r["addon_log_ws_error"]=error(e)
+           try:
+            raw=read("/api/error_log")
+            matched=[line for line in raw.splitlines() if re.search(r"apartment|apti[_ .]|아파트아이",line,re.I)]
+            r["core_log"]={"matching_lines":len(matched),"tail":matched[-120:]}
+           except Exception as e:r["core_log_error"]=error(e)
+          finally:w.close()
+          cert="""-----BEGIN CERTIFICATE-----
+          MIIEHTCCAoWgAwIBAgIURgwhyLurOujSSeJDmDkEZ3hG2qMwDQYJKoZIhvcNAQEL
+          BQAwHjEcMBoGA1UEAwwTSEEgbG9jYWwgZGlhZ25vc3RpYzAeFw0yNjEyMjgwNjU0
+          MzhaFw0yNjEyMzAwNjU0MzhaMB4xHDAaBgNVBAMME0hBIGxvY2FsIGRpYWdub3N0
+          aWMwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQDmpml/xtRQ0J2hv0y4
+          AypB6Uiz1WG0i5P25//TMRmA18MWDfi+LsakliDv857suQSPiogoQ6s3MGcP8DNH
+          eZIleYS1k92Nto9e90clzSeHEiRCngVl4JGTwafQXKDN3SQQcUuyjbwrKAOd9qDb
+          WlrlQxAgSVjCoSCobtFeLKQBRDbf+8sJHY6dgNFqp54KQHu96jHS+VbeEBMNsCzV
+          Pyy1uv4hqnY7EygM2bKVkzDipnIHjEjparhvWuK7t36rDf/OTS9KsFXo7R0bdPOO
+          PQCVIm0Xjg5UTYbC+V0SjhuwT/fxUg2P555ru3YN/e/e6NffWNYMaHXk8cvwMzNi
+          MPmVqYDnPMcL8XHVnu56ZLTmWqQK9EjF42N3R93uyZ3s2RlPtAkWV/7lK7nGaZqB
+          uZD3cSvv5BJTmz/W332PbeGBC8BdpbIE2GHVBZFZ+YFbFkPgr+dFFmQ66qkZnxnA
+          Gi3AaNw3Lki1cncSh5c2gGS2xnUP4t1Up/X7d2WmPozkw4MCAwEAAaNTMFEwHQYD
+          VR0OBBYEFGgJFUAgihj8uE5O1VQ4VjEJDbU/MB8GA1UdIwQYMBaAFGgJFUAgihj8
+          uE5O1VQ4VjEJDbU/MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGB
+          AGyDsjVA91a+tz2WzX4SxqfUsn0I4RahTBndmDJSO/qnXtf0Rdnbii4nQ9tiIDVv
+          NJmyem5hKb2YcoeArJkBJONvXEaC0ISIMqA2Rj3vyUepgDNscphD/P+bwxfG/Syj
+          wticJXPwypLZyTf0XASQcZgtTS5Z292OEh/0N8ANY3d38c98wBL0HH24im+06aCK
+          IG2lNSrDYQBm6nTYVPtHjFDvmIDw9we1zjW6FkCXu+iUq7upWUv557GbzyI+Hi1+
+          W3DkG873J1c6bN2gYqjGvV4j4VGysQsRloM7KFGfr/7AXDWMQRi35b0XH2gZgaP3
+          Kg3tlxWF8rEmou0emdCRNZ5aDSPyCiqYbHBnO8KaL4wI5UyqyMJFQanxLF+Sc2+g
+          aOEF/gZpPmjtkyW+iNK6GuBPG7lX7eAGQlOpMVSlOe7nriLGDg4kKb2k4b3dwjR1
+          pKJ1gy/p4uU/ufHRiGxIwb+88SPCClBnY5GexQqxrH8wVWRyKQSXoNhiCyPlT6JV
+          3w==
+          -----END CERTIFICATE-----"""
+          open("/tmp/local-cert.pem","w").write(cert)
+          enc=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","/tmp/local-cert.pem"],input=gzip.compress(json.dumps(r,ensure_ascii=False,default=str).encode()),stdout=subprocess.PIPE,check=True).stdout
+          b64=base64.b64encode(enc).decode()
+          for i in range(0,len(b64),3000):print("PRIVATE_REPORT "+b64[i:i+3000])
+                    PY
