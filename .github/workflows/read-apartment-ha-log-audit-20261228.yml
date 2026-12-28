@@ -1,0 +1,142 @@
+name: Read HA existing logs and automation records only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-apartment-ha-log-audit-20261228.yml']
+permissions: {}
+jobs:
+  audit:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,re,urllib.request,urllib.error,websocket,datetime,subprocess,base64,gzip,time
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**kw):return None
+          op=urllib.request.build_opener(NoRedirect())
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          origin="https://"+u.netloc;wso="wss://"+u.netloc
+          def read(path,headers=None):
+           req=urllib.request.Request(origin+path,headers=headers if headers is not None else {"Authorization":"Bearer "+token})
+           with op.open(req,timeout=30) as f:return f.read(10000000)
+          r={}
+          w=websocket.create_connection(wso+"/api/websocket",timeout=35,redirect_limit=0)
+          term=None
+          try:
+           assert json.loads(w.recv()).get("type")=="auth_required"
+           w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv()).get("type")=="auth_ok"
+           seq=0
+           def ws(typ,**kw):
+            global seq
+            seq+=1;w.send(json.dumps({"id":seq,"type":typ,**kw}));a=json.loads(w.recv())
+            if a.get("id")!=seq or not a.get("success"):raise RuntimeError(str(a.get("error",{}).get("code","unexpected")))
+            return a["result"]
+           def sup(endpoint,method="get"):
+            v=ws("supervisor/api",endpoint=endpoint,method=method,timeout=30)
+            return v.get("data",v) if isinstance(v,dict) else v
+           match=re.compile("apartment|apti|아파트아이",re.I)
+           try:
+            addons=sup("/addons").get("addons",[])
+            r["installed_addons"]=[{"slug":x.get("slug"),"state":x.get("state")} for x in addons]
+           except Exception as e:r["addons_error"]=type(e).__name__
+           try:
+            allstates=ws("get_states")
+            related=[x for x in allstates if x["entity_id"].startswith(("automation.","script.")) and match.search(x["entity_id"]+" "+str(x.get("attributes",{}).get("friendly_name","")))]
+            r["related_automations"]=[]
+            for x in related:
+             a=x.get("attributes",{});one={"entity":x["entity_id"],"state":x["state"],"last_triggered":a.get("last_triggered"),"id":a.get("id")}
+             if x["entity_id"].startswith("automation.") and a.get("id"):
+              try:
+               cfg=json.loads(read("/api/config/automation/config/"+str(a["id"])))
+               one["trigger_types"]=[{k:v for k,v in t.items() if k in ("platform","trigger","entity_id","event_type","topic","at")} for t in cfg.get("triggers",cfg.get("trigger",[])) if isinstance(t,dict)]
+               one["action_services"]=[v for v in re.findall(r'"(?:service|action)"\s*:\s*"([^"]+)"',json.dumps(cfg)) if re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+",v)]
+               one["references_bestin"]=bool(re.search("bestin",json.dumps(cfg),re.I))
+              except Exception as e:one["config_error"]=type(e).__name__
+              try:
+               traces=ws("trace/list",domain="automation",item_id=str(a["id"]))
+               one["trace_times"]=[{k:v for k,v in q.items() if k in ("run_id","timestamp","state","script_execution","trigger")} for q in traces] if isinstance(traces,list) else str(type(traces))
+              except Exception as e:one["trace_error"]=str(e)[:100]
+             r["related_automations"].append(one)
+            r["all_automation_count"]=sum(x["entity_id"].startswith("automation.") for x in allstates)
+           except Exception as e:r["automation_error"]=type(e).__name__
+           try:
+            entries=json.loads(read("/api/config/config_entries/entry"))
+            r["related_config_entries"]=[{"domain":e.get("domain"),"state":e.get("state")} for e in entries if match.search(str(e.get("domain",""))+" "+str(e.get("title","")))]
+           except Exception as e:r["entry_error"]=type(e).__name__
+           try:
+            info=sup("/addons/core_ssh/info");assert info.get("state")=="started" and info.get("ingress")
+            p=info["ingress_entry"].rstrip("/")+"/";assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",p)
+            try:sess=ws("hassio/ingress/session",slug="core_ssh")["session"]
+            except RuntimeError:sess=sup("/ingress/session","post")["session"]
+            assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+            cookie="ingress_session="+sess
+            auth=json.loads(read(p+"token",{"Cookie":cookie})).get("token","")
+            term=websocket.create_connection(wso+p+"ws",timeout=30,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+            term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+            count=0
+            def run(cmd,timeout=45):
+             global count
+             count+=1;tag="HAUD"+os.environ["GITHUB_RUN_ID"]+"X";s=str(count)+"END"; b=(tag+s).encode()
+             line=cmd+"; printf '\\n%s%s\\n' "+tag+" "+s
+             assert len(line)<1500 and "\n" not in line
+             term.send_binary(b"0"+line.encode("ascii")+b"\r");buf=b"";end=time.monotonic()+timeout
+             while time.monotonic()<end:
+              term.settimeout(max(.2,end-time.monotonic()));v=term.recv()
+              if isinstance(v,str):v=v.encode()
+              if v[:1]!=b"0":continue
+              buf=(buf+v[1:])[-40000:]
+              if b in buf:return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf[:buf.rindex(b)]).decode("utf-8","replace").replace("\r","")
+             raise RuntimeError("terminal timeout")
+            logs={}
+            for name,cmd in [("core","ha core logs -n 10000"),("supervisor","ha supervisor logs -n 10000"),("apartment","ha addons logs local_apartment -n 10000"),("dns","ha dns logs -n 10000"),("host","ha host logs -n 10000")]:
+             try:
+              # Scope output to names/timestamps relevant to this diagnosis. No provider traffic.
+              script=cmd+" 2>&1 | awk 'BEGIN{IGNORECASE=1} {n++; if(NR==1)first=substr($0,1,28); last=substr($0,1,28); if(tolower($0) ~ /apartment|apti[._ -]|bestin.*(reload|unload|setup)|unknown flag|unknown command|error:/){m++; if(m<=35)print substr($0,1,450)}} END{print \"SUMMARY\",n,m+0,first,last}'"
+              logs[name]=run(script)
+             except Exception as e:logs[name]={"error":type(e).__name__}
+            r["terminal_logs"]=logs
+            try:r["config_reference_files"]=run("grep -rilE 'apartment|apti[._-]|api-(main|car)[.]apti[.]co[.]kr' /config/automations.yaml /config/scripts.yaml /config/configuration.yaml /config/packages /config/custom_components 2>/dev/null | head -60")
+            except Exception as e:r["config_ref_error"]=type(e).__name__
+            try:r["config_reference_lines"]=run("grep -inE 'apartment|apti[._-]|api-(main|car)[.]apti[.]co[.]kr' /config/automations.yaml /config/scripts.yaml /config/configuration.yaml 2>/dev/null | cut -c1-260 | head -50")
+            except Exception as e:r["config_line_error"]=type(e).__name__
+           except Exception as e:r["terminal_error"]=type(e).__name__
+          finally:
+           if term:term.close()
+           w.close()
+          cert="""-----BEGIN CERTIFICATE-----
+          MIIEETCCAnmgAwIBAgIUEW7v7uY0VsXo/+gwlMjAktfBjY8wDQYJKoZIhvcNAQEL
+          BQAwGDEWMBQGA1UEAwwNSEEgbG9nIHJldmlldzAeFw0yNjEyMjgwNjU4MzBaFw0y
+          NjEyMzAwNjU4MzBaMBgxFjAUBgNVBAMMDUhBIGxvZyByZXZpZXcwggGiMA0GCSqG
+          SIb3DQEBAQUAA4IBjwAwggGKAoIBgQCv7/xOk1+QqlzHyAVy6ZuEC8eISbgJCiyU
+          +l4xfspuyYx2EnGbjAhTlCi3tny+1qZF0rzuPj1wUAKEU18hZsW0I3CyYVminGkS
+          QMMN6EOBIdplEgFYfSSHjLi1fMxEB9qGoEsnLMZivnu0lAWWmRgsSuU3LN5n3XTl
+          VmcqUTcv1QGJbyZRwCDtOqVgjdrc1lXTmkKY9Xr+OHoXn/SVvw9sVIZHdYOznyzY
+          suGiAHd+pnjQf9n0r4rH3Lp9/mEWpeRIs2kAF/JyBbY9kq70/XSGoBNkBct6S77v
+          uRKxtLwPx6SciTUG7SsX7dxhXrzZLlI/x5t6m9A4yDqOXJHS8Q1SqRxBRVa8C/jt
+          2dFURHNArrq5UvMIxVMJ/MwZDj4P47IIcR5wy5bnTiOUr49Nb/0wqlD3umWA3tbu
+          lWHTJL+hQ+N0vaI5jK3BhkBoKvIQ4GjAYcUM4jbMb5e1aS+F4tUaQwiWaWaX05CP
+          5qhnXRhQjWL5RPW/u5E46G1qteZ3s8ECAwEAAaNTMFEwHQYDVR0OBBYEFHA6hSPy
+          snPoqLTnRNpPTMkM7ogCMB8GA1UdIwQYMBaAFHA6hSPysnPoqLTnRNpPTMkM7ogC
+          MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBAHWcMjeFLTF++CA9
+          A8dRfNgSd3D5c1QHtxqbwIx62GYkjhgHaMmdmS5ka5xUPYoEtg+9MmLqr18AXK6C
+          K75phgxVvZOZirFYy3b9cwyjhDXuXvg9GJJ2mTux34VbG3d2Y70uqcl3DXif5Ilk
+          AFSExMq+e3R5tDOIah61IPwmi8ZcWLsp+RDgDhiVqwW2GWjd3qii4+oxsSYlD0Lz
+          81i896iL4nCbdGQ0T0V+qHdgsBQEqwDsSLGEfTuroiJdh9s7dmNuCJ17EUur3p5A
+          IRb4oe0ijMgwHgFbYAF78ft6ae3Uk+f5DuU1cb984MqPr3wLSrZ4tVNRDZ2HUNPB
+          sx/3BZHAhqCLabQ5b46GF2BuOkST+7oiadjucbv5Jg2hKF4nNna1nbU5SErrkzBE
+          xQo342swy7VDKeBk3JPBVdIXvMydxkak6oRI0qbc8kJkzSdwOg5mlC8PNfTu4cuf
+          6sL/FYcBmiace3UnaX0WXQwJ+UNSoFDKKzn+l55l/U7Ib7GDcg==
+          -----END CERTIFICATE-----"""
+          open("/tmp/audit-cert.pem","w").write(cert)
+          enc=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","/tmp/audit-cert.pem"],input=gzip.compress(json.dumps(r,default=str,ensure_ascii=False).encode()),stdout=subprocess.PIPE,check=True).stdout
+          b64=base64.b64encode(enc).decode()
+          for i in range(0,len(b64),3000):print("PRIVATE_REPORT "+b64[i:i+3000])
+          PY
