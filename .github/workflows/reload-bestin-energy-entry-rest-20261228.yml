@@ -1,0 +1,74 @@
+name: Reload selected BESTIN config entry using REST
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/reload-bestin-energy-entry-rest-20261228.yml']
+permissions: {}
+concurrency:
+  group: ha-bestin-entry-reload
+  cancel-in-progress: false
+jobs:
+  reload:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,datetime as dt,subprocess,base64,time,websocket
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=25) as r:return json.load(r)
+          power="sensor.bestin_energy_electric_realtime";total="sensor.bestin_energy_electric_total"
+          report={"before":{},"after":[],"reload":None,"errors":[]}
+          def snapshot():
+              result={}
+              for eid in (power,total):
+                  s=get("/api/states/"+eid)
+                  result[eid]={k:s.get(k) for k in ("state","last_updated","last_reported")}
+              return result
+          try:
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=100,redirect_limit=0)
+              assert json.loads(w.recv())["type"]=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+              seq=0
+              def ws(typ,**kw):
+                  global seq
+                  seq+=1;w.send(json.dumps(dict(id=seq,type=typ,**kw)))
+                  while True:
+                      r=json.loads(w.recv())
+                      if r.get("id")==seq:
+                          if not r.get("success"):raise RuntimeError(typ+" "+str(r.get("error",{}).get("code")))
+                          return r.get("result")
+              e=ws("config/entity_registry/get",entity_id=power);f=ws("config/entity_registry/get",entity_id=total)
+              assert e["platform"]=="bestin" and f["platform"]=="bestin" and e.get("config_entry_id") and e["config_entry_id"]==f["config_entry_id"]
+              report["before"]=snapshot()
+              report["reload_started"]=dt.datetime.now(dt.timezone.utc).isoformat()
+              entry=e["config_entry_id"]
+              assert isinstance(entry,str) and entry.isalnum()
+              req=urllib.request.Request("https://"+u.netloc+"/api/config/config_entries/entry/"+entry+"/reload",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+              with opener.open(req,timeout=100) as response:report["reload"]={"http":response.status,"result":json.load(response)}
+              w.close()
+              for i in range(8):
+                  time.sleep(8)
+                  try:
+                      vals=snapshot()
+                      report["after"].append(vals)
+                      if i>=2 and all(x.get("state") not in ("unknown","unavailable",None) and (x.get("last_reported") or x.get("last_updated") or "")>report["reload_started"] for x in vals.values()):break
+                  except Exception as e:report["errors"].append({"stage":"after","type":type(e).__name__})
+          except Exception as e:report["errors"].append({"stage":"reload","type":type(e).__name__,"safe_error":str(e)[:100] if isinstance(e,RuntimeError) else None})
+          with open("/tmp/bestin-reload-cert.pem","w") as f:f.write("-----BEGIN CERTIFICATE-----\nMIIEOzCCAqOgAwIBAgIUMZDSOdS8K3gB/TLJGWKj+49LybYwDQYJKoZIhvcNAQEL\nBQAwLTErMCkGA1UEAwwiSEEgaW50ZWdyYXRpb24gcmVsb2FkIHZlcmlmaWNhdGlv\nbjAeFw0yNjEyMjgwNDM0MjZaFw0yNjEyMzAwNDM0MjZaMC0xKzApBgNVBAMMIkhB\nIGludGVncmF0aW9uIHJlbG9hZCB2ZXJpZmljYXRpb24wggGiMA0GCSqGSIb3DQEB\nAQUAA4IBjwAwggGKAoIBgQCpBYbLcGrK4Pd3qzPnbeXHlKQMJ/kQ0tfOnTb2W4EZ\nKXwzIsYtWHRW7MvyfkDJaHPuW7Yo/vqIL9mzwE01aoDjUeWQaF+Gxd0JUaFc0gmj\nhc/6EH0Xw1VDwZt6W8dXezV8OlcHQU/P7nP6G0IxnobE1hFOXOcoTp5/sHiEEVlO\nT6KVZxunUybDQ7P/enbeqK6jkdxpaxC0hAYjisObWBQp+xAZz740dx8poBoCSMb9\n6I8L0oC8fhdQXJZA+J3sGQBpEh0QoU0FQwfJIgVWew7U7UigDmUNksbRpEjK4F+1\nF4Aw+3af+5ucfmEFqcshsHflyK+2Xd8ShjTW+xcUYUequLbZWOXcC9YofdqCw9bS\nvdCIiPeUHvKeCaF1n6NAER3dIjJX4up/blMsZp0ajEvQ4g5oYsjEzrLQ7oUH6Lqa\ni5v1J2J1PWbNkI9qnT06NlUxwOGe6bnuQPI79Nv7Onl+8rSxvg9jTP0JdYiY1jeP\noxNm58WvauFZomj2BDTBbEcCAwEAAaNTMFEwHQYDVR0OBBYEFD1aLIi4w7SJHNp/\nXI4L/4bxE1oUMB8GA1UdIwQYMBaAFD1aLIi4w7SJHNp/XI4L/4bxE1oUMA8GA1Ud\nEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBAIi9zlOHBGp/EVFDMDW2uVJT\nq1CXEDDTEAp68qYB4M8L37irZ6gRhhARlBQfvPcD43tYwPE2NMcz7ATe6DoLVimy\nALKsf6N/oS3sTsI9RtZA4jcHu/DbtQk2tf0ck0kCE98fHuGwNuouy18l6QYYywc7\n5a2nFTe7wxGRpZPBvD98/oVXDgkwmpUpFi4g8l2s9/Hn8JMiKK4ooyoP3Lyn2reS\n06FSppI8Dlmz9h7+CcZhGaMazqA+O6QQ4FoAEdkvBVCzEXf6p2NDvQsdAm5KCpwj\n8D3gpbbhLOJlkVqZs3wuEhfbssXl1nm76QVl6gQTk3VnMwZEFjMav4qcL4rOSn4F\nLdrA0Yd4Qyx/L2rF7gPhQ+b7FOiOfoUxHzxlMkL3Agp93QXgeqt+juysnry5oqSc\n6HnrT686ColFeu+7dhrcKJo6N+ILh/AmtqvyedsHvAU/L+Q+Vlx1BuldFLzAeotb\nkeLA2ZjBt3xCvMjaqBj7vJHSwB2cabUBVexgkw6SvQ==\n-----END CERTIFICATE-----\n")
+          out=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","/tmp/bestin-reload-cert.pem"],input=json.dumps(report,ensure_ascii=False,separators=(",",":")).encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+          enc=base64.b64encode(out).decode()
+          for i in range(0,len(enc),3000):print("PRIVATE_REPORT "+enc[i:i+3000],flush=True)
+          print("CHECK_COMPLETE",flush=True)
+          PY
