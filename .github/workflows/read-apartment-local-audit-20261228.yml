@@ -114,4 +114,4 @@ jobs:
           enc=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","/tmp/local-cert.pem"],input=gzip.compress(json.dumps(r,ensure_ascii=False,default=str).encode()),stdout=subprocess.PIPE,check=True).stdout
           b64=base64.b64encode(enc).decode()
           for i in range(0,len(b64),3000):print("PRIVATE_REPORT "+b64[i:i+3000])
-                    PY
+          PY
