@@ -1,0 +1,78 @@
+name: Read kitchen outlet history
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-kitchen-power-history-20261228.yml']
+permissions: {}
+jobs:
+  read:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,datetime as dt,urllib.request,urllib.parse,urllib.error,subprocess,base64,gzip,statistics,math
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              r=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+              with op.open(r,timeout=90) as resp:return json.load(resp)
+          kst=dt.timezone(dt.timedelta(hours=9))
+          now=dt.datetime.now(kst);start=now.replace(hour=0,minute=0,second=0,microsecond=0)
+          ids=["sensor.bestin_outlet_1_powercons_1","sensor.bestin_outlet_1_powercons_2","sensor.bestin_energy_electric_realtime"]
+          def fmt(t):return dt.datetime.fromtimestamp(t,kst).strftime("%m-%d %H:%M:%S")
+          def number(x):
+              try:
+                  v=float(x);return v if math.isfinite(v) else None
+              except:return None
+          def stats(points,a,b):
+              vals=[];secs=0;ws=0
+              for i,(t,v) in enumerate(points):
+                  e=points[i+1][0] if i+1<len(points) else now.timestamp()
+                  dur=max(0,min(b,e)-max(a,t))
+                  if dur and v is not None: vals.append(v);secs+=dur;ws+=v*dur
+              return {"avg":round(ws/secs,1),"min":min(vals),"max":max(vals),"coverage":round(secs/(b-a)*100)} if secs else None
+          report={}
+          try:
+              data=get("/api/history/period/"+urllib.parse.quote(start.isoformat(),safe="")+"?"+urllib.parse.urlencode({"filter_entity_id":",".join(ids),"end_time":now.isoformat(),"minimal_response":"true","no_attributes":"true"}))
+              for rows in data:
+                  if not rows:continue
+                  eid=rows[0].get("entity_id")
+                  if eid not in ids:continue
+                  points=[]
+                  for v in rows:
+                      ts=v.get("last_changed") or v.get("last_updated")
+                      if ts: points.append((dt.datetime.fromisoformat(ts.replace("Z","+00:00")).timestamp(),number(v.get("state"))))
+                  points.sort()
+                  a=start.timestamp();b=now.timestamp()
+                  output={"count":len(points),"last":points[-1][1] if points else None,"hourly":[],"recent_10min":[],"low_periods":[]}
+                  for t in range(int(a),int(b),3600):
+                      output["hourly"].append([fmt(t),stats(points,t,min(t+3600,b))])
+                  for t in range(int(a+16*3600),int(b),600):
+                      output["recent_10min"].append([fmt(t),stats(points,t,min(t+600,b))])
+                  # Record sustained zero/unknown spans and preceding hour.
+                  zero=None
+                  for i,(t,v) in enumerate(points+[(b,999999)]):
+                      islow=v is None or v<1
+                      if islow and zero is None:zero=t
+                      elif not islow and zero is not None:
+                          if t-zero>=900:
+                              pre=[(x,y) for x,y in points if x<zero]
+                              output["low_periods"].append({"from":fmt(zero),"to":fmt(t),"minutes":round((t-zero)/60,1),"pre_last":pre[-1][1] if pre else None,"pre_30min":stats(points,zero-1800,zero),"pre_60min":stats(points,zero-3600,zero),"first_after":v if t<b else None})
+                          zero=None
+                  report[eid]=output
+          except Exception as e:
+              report["error"]=type(e).__name__+(" HTTP "+str(e.code) if isinstance(e,urllib.error.HTTPError) else "")
+          finally:
+              with open("recipient.pem","w") as f:f.write("-----BEGIN CERTIFICATE-----\nMIIEHzCCAoegAwIBAgIUQCfwKzJxg7/s1nz/k8gHfftQxb0wDQYJKoZIhvcNAQEL\nBQAwHzEdMBsGA1UEAwwUUHJpdmF0ZSBsb2FkIGhpc3RvcnkwHhcNMjYxMjI4MTEw\nMDI4WhcNMjYxMjMwMTEwMDI4WjAfMR0wGwYDVQQDDBRQcml2YXRlIGxvYWQgaGlz\ndG9yeTCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBAJuX5ygcD7Ed+Z/9\nXfjC41cgp1LWXQ/PCu5XLH/4xWU2dg6eGmarKRlshN0jqE44zbcmZhvaMHBQ646k\npYxtY0bLj/ogvgyqLCkp2IfqenFAtKTlzX/V2VdD8Tu0SWNbYjcdtxYntCgeevaX\nDr8CIbNXeIX7iyVbM64WloBSwaq0usboDJkwzHYumVYgyk2Hxgm5yhdMcB0UaSL2\nS3kVdmJRcLM1GAn/w7SBYzSC0Rt8CC24zlDWsYJFImkUQEj5YZyIeFbB/iKhu+Of\nL1fVJoLpopm0jMuFOFUnoHtl980eTXpzrgvXeuo2UuE47NX/uB/RWzZoTAr63fdU\nxQ4NP7DnsIRXZG94gl1Fy3kzZXbQwPAjZUbRpKDIjMuXzF8TUiXPcj+qtzCwEgb9\nCCXO2SPOr8qmdG8uOngXKNfq7Fbl/mDrgXcP28ZwDq9HxYLE7WrrfoHmCAMuY0HE\n+dqgMA3kDT1CCGqdRU9tiZR01Vkl/+G/kQBhc2Dsn7xlFO2hAQIDAQABo1MwUTAd\nBgNVHQ4EFgQUeS3pM2PLUdegeou546KqNtjpSHowHwYDVR0jBBgwFoAUeS3pM2PL\nUdegeou546KqNtjpSHowDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOC\nAYEAS5iEs85V51vvb3M+2P203FDn0w37jKR+ipBL3H53FHHBGw0zb2LHb2fUVfn1\ntO/F6n2jpgmTjMQCwOCitVzjDGIWtZOiVy2aNwmAr8XuZ3ZrXB1rkwnY4MreBf/3\nfjKJktUzopQeQksgKy65qQqz9mu7fyZ7ieOZMAoPrTSMnsQ+y2646hMM/m/iGySy\n0BZtFWtmN7r1yUpC1YkWSfQuYE1k++BBm9hhn33k8LdP6O78+nDSboz4YUmcPJYl\n6ef2sEh3nsQ5aYbtc9ZRsWz4nDNK5+kYA5X7bwE8AGEHRQQdjLgMAFUSke6W3k6H\nbr9tXMbmvbvvneZW9XWGQNtghpbW79XHsvPMzUunmpdbgMsNPPZGipqCRXiS6Qff\nb4Zh1Ume0ty7+XLc7n0RWv9WqWFa/kKhgeE72CAI+X+AiYDrbYE3Ros0JAIbKG50\nJaEmlQGsiLHOyT+9QA/5yxW9/vGVcfE/zMtGY4kNz/Cu5AeMPFBntzPLn4ZiZvua\n4Ea1\n-----END CERTIFICATE-----\n")
+              cipher=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","recipient.pem"],input=gzip.compress(json.dumps(report).encode()),stdout=subprocess.PIPE,check=True).stdout
+              enc=base64.b64encode(cipher).decode()
+              for i in range(0,len(enc),1600):print("PRIVATE_REPORT "+enc[i:i+1600])
+          PY
