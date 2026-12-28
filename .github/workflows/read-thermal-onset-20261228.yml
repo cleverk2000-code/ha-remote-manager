@@ -1,0 +1,64 @@
+name: Read-only meter correlation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-thermal-onset-20261228.yml']
+permissions: {}
+jobs:
+  read:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,datetime as dt,subprocess,base64,gzip,websocket
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=40) as r:return json.load(r)
+          kst=dt.timezone(dt.timedelta(hours=9));now=dt.datetime.now(kst)
+          report={}
+          try:
+              states=get('/api/states')
+              power='sensor.bestin_energy_electric_realtime'
+              total='sensor.bestin_energy_electric_total'
+              ids=[]
+              report['states']={}
+              for s in states:
+                  k=s['entity_id'];unit=s['attributes'].get('unit_of_measurement','')
+                  if any(x in k for x in ['anbang_hwajang','anbanghwajang','himpel','huezent','hyujen','onpung','bidet','bideu','yogsil','bathroom']) and k.startswith(('sensor.','binary_sensor.','switch.','light.','climate.','fan.','automation.')):
+                      report['states'][k]=[s['state'],unit,s['last_changed'],s['attributes'].get('hvac_action')]
+                      ids.append(k)
+              report['now']=dt.datetime.now(kst).isoformat()
+              report['hist']={}
+              begin=dt.datetime(2026,12,28,3,tzinfo=kst)
+              for i in range(0,len(ids),35):
+                  q=urllib.parse.urlencode({'filter_entity_id':','.join(ids[i:i+35]),'minimal_response':'true','no_attributes':'true'})
+                  rows=get('/api/history/period/'+urllib.parse.quote(begin.isoformat(),safe='')+'?'+q)
+                  for group in rows:
+                      if not group:continue
+                      k=group[0]['entity_id']
+                      data=[[dt.datetime.fromisoformat(v['last_changed']).astimezone(kst).strftime('%d%H%M%S'),v['state']] for v in group]
+                      if len(data)<400 or 'temperature' in k:report['hist'][k]=data
+                      else:
+                          d={}
+                          for t,s in data:
+                              try:d.setdefault(t[:4],[]).append(float(s))
+                              except:pass
+                          report['hist'][k]=[[h,min(v),round(sum(v)/len(v),2),max(v)] for h,v in d.items() if v]
+          except Exception as e:report['err']=type(e).__name__
+          with open("/tmp/power-compare-cert.pem","w") as f:f.write("-----BEGIN CERTIFICATE-----\nMIIECzCCAnOgAwIBAgIULTlhz2YX4sxqHRYb51lNSz8j+GAwDQYJKoZIhvcNAQEL\nBQAwFTETMBEGA1UEAwwKZGlhZ25vc3RpYzAeFw0yNjEyMjgwODQyMDFaFw0yNzAx\nMjcwODQyMDFaMBUxEzARBgNVBAMMCmRpYWdub3N0aWMwggGiMA0GCSqGSIb3DQEB\nAQUAA4IBjwAwggGKAoIBgQDDg/JT8qq8Uj3d4MlFHxVD+z3r3x1pd98ziU1oAXZW\nT8Vv6bUK0NfLahBjmfj+DBaFSfAboIjnLN9YnEVGs4byNmPKEiN8nKvxY7nJTpp4\nLZA1sFyAvHxyBP4y2gNB+RFxjAXlnLr7ujwT+JwojlI4X29I4UZW4UhBbC17NUED\nkxKEaEDDPnQ85l/LH6XlZiD6BJVBgmWdV6+m6ew+xnvsiKrDFrCPwMv+A6NJP1qO\n5yWq4ImVauGLqrN+qeikNPnHTJC1QfZkuEPIsbZ+jcnzGn0ulbziC0rMqYoT6Ayw\n7yfOjA3rd1utQxYDrOPxYbvPXTVznV3rgTYrb2H9Lq3Fy9ASANfHHJiWU+3f323V\nvg7I7s5QvQmpPr/q/pTIMC9jSu/YBvT7DZpzHzz4uRmrGFeoZxw8Ci7qHtXFKcKv\npkyaMpGbNmaxVJ8X/V3Az2Gwo0S89A+BHubxx8jlrDEV2h2F3psk7NOBR/laTe0g\ngCtDMBScIJ2iwXFEGYKuHL0CAwEAAaNTMFEwHQYDVR0OBBYEFL1UmOStfWLlyoQ3\nLWnaZnNJr/JxMB8GA1UdIwQYMBaAFL1UmOStfWLlyoQ3LWnaZnNJr/JxMA8GA1Ud\nEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBACfuAALKvrItol/L8cV2aVuz\ndNO7XhVB1GyuYU+j5YeqTqu2ona4A/pvlAqhmZu92IRbBcfQbKRMZsMlwTSWIArE\n8+QWGN+mpC2JzYTRbURA68YEJYyskn4bwdsePbLaNJlYne3TkBK7TbJ3/Bh925cd\nLl0C3Bmf4DRtFOVY/3al2TaT8jyz79hWxvNaFvSLCEDe4OA4psjrELTiH2bXeaZp\ntxJcizVTPSpejZU1lx5OL688dQ12QEduvm6w+8N7f6bjDulnJVTJmrbRsMJCKArE\nCPBEc+I6ba7FpKrFQHAymwRoEGs5ukGFaC/bJvfZT0Hy/hO1R89t4Ha1S8D79tYE\nIux4LTTQ7BU2K1zPxgre5wA4mB05D6gawwhqELEks4UNzYb+k8AkMPTGkIYqd6Cp\nKrXEyeQitDO8LR+9zzo+KIATYYvdIDvraLD3K9Z+Y74aL1m6fy0u+bsDL9KL4W+I\nkuXT5bYo5gEgt/LsdmKsKOVzgxAY2deKRO117AzjTQ==\n-----END CERTIFICATE-----\n")
+          out=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","/tmp/power-compare-cert.pem"],input=gzip.compress(json.dumps(report,ensure_ascii=False,separators=(",",":")).encode()),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+          enc=base64.b64encode(out).decode()
+          for i in range(0,len(enc),3000):print("PRIVATE_REPORT "+enc[i:i+3000],flush=True)
+          print("READ_COMPLETE",flush=True)
+          PY
