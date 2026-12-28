@@ -1,0 +1,85 @@
+name: Read-only power overview
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-power-overview-20261228.yml']
+permissions: {}
+jobs:
+  read:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.parse,datetime as dt,subprocess,base64,math
+          u=urllib.parse.urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              req=urllib.request.Request("https://"+u.netloc+path,headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=45) as r:return json.load(r)
+          def num(x):
+              try:
+                  n=float(x);return n if math.isfinite(n) else None
+              except:return None
+          kst=dt.timezone(dt.timedelta(hours=9));now=dt.datetime.now(kst);today=now.replace(hour=0,minute=0,second=0,microsecond=0);start=today-dt.timedelta(days=2)
+          def meta(s):
+              a=s.get("attributes",{});return {"id":s["entity_id"],"name":a.get("friendly_name"),"state":s["state"],"unit":a.get("unit_of_measurement"),"updated":s.get("last_updated")}
+          report={"now":now.isoformat(),"power":[],"energy":[],"active":[],"hours":{},"error":[]}
+          try:
+              states=get("/api/states")
+              power=[s for s in states if s["entity_id"].startswith("sensor.") and str(s["attributes"].get("unit_of_measurement","")).lower() in ("w","kw")]
+              energy=[s for s in states if s["entity_id"].startswith("sensor.") and "bestin" in s["entity_id"] and str(s["attributes"].get("unit_of_measurement","")).lower() in ("kwh","wh")]
+              report["power"]=[meta(s) for s in power];report["energy"]=[meta(s) for s in energy]
+              report["active"]=[meta(s) for s in states if s["entity_id"].split(".")[0] in ("light","fan","humidifier","climate","switch","water_heater") and s["state"] not in ("off","unavailable","unknown") and (s["entity_id"].split(".")[0]!="switch" or any(k in s["entity_id"] for k in ("mat","plug","peulreogeu","zigbee_switch","study","power_active")))]
+              ids=[s["entity_id"] for s in power+energy]
+              cur={s["entity_id"]:s for s in power+energy}
+              for i in range(0,len(ids),12):
+                  group=ids[i:i+12]
+                  q=urllib.parse.urlencode({"filter_entity_id":",".join(group),"end_time":now.isoformat(),"minimal_response":"true","no_attributes":"true"})
+                  try:
+                      hist=get("/api/history/period/"+urllib.parse.quote(start.isoformat(),safe="")+"?"+q)
+                      for rows in hist:
+                          if not rows:continue
+                          eid=rows[0].get("entity_id")
+                          if eid not in cur:continue
+                          points=[]
+                          for r in rows:
+                              stamp=r.get("last_changed") or r.get("last_updated")
+                              if not stamp:continue
+                              try:t=dt.datetime.fromisoformat(stamp.replace("Z","+00:00")).astimezone(kst)
+                              except:continue
+                              v=num(r.get("state"))
+                              points.append((t,v))
+                          if not points:continue
+                          points.sort();unit=str(cur[eid]["attributes"].get("unit_of_measurement","")).lower()
+                          hours={};h=start
+                          while h<now:
+                              end=min(h+dt.timedelta(hours=1),now)
+                              if unit in ("w","kw"):
+                                  weighted=seconds=0
+                                  for j,(t,v) in enumerate(points):
+                                      t2=points[j+1][0] if j+1<len(points) else now
+                                      overlap=max(0,(min(t2,end)-max(t,h)).total_seconds())
+                                      if v is not None and overlap:weighted+=v*overlap;seconds+=overlap
+                                  if seconds:hours[h.isoformat()]=[round(weighted/seconds*(1000 if unit=="kw" else 1),1),round(seconds)]
+                              else:
+                                  before=[v for t,v in points if t<=h and v is not None]
+                                  after=[v for t,v in points if t<=end and v is not None]
+                                  if before and after:hours[h.isoformat()]=round((after[-1]-before[-1])*(.001 if unit=="wh" else 1),3)
+                              h=end
+                          report["hours"][eid]=hours
+                  except Exception as e:report["error"].append({"group":i,"type":type(e).__name__})
+          except Exception as e:report["error"].append({"type":type(e).__name__})
+          with open("/tmp/power-audit-cert.pem","w") as f:f.write("-----BEGIN CERTIFICATE-----\nMIIEHTCCAoWgAwIBAgIUdiuFdf8yz05CJKqaa6UuLm3fCKYwDQYJKoZIhvcNAQEL\nBQAwHjEcMBoGA1UEAwwTSEEgcmVhZC1vbmx5IHJlcG9ydDAeFw0yNjEyMjgwNDAy\nMjJaFw0yNjEyMzAwNDAyMjJaMB4xHDAaBgNVBAMME0hBIHJlYWQtb25seSByZXBv\ncnQwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQC2g2JOC2IHlYHJZzW6\nILDZ80OLz0rnZKlLcF7p0qs0p6Zj6+rb0vI2zl8f1V6N2xKOmXQIlPN/QI3nsFf+\n2+7DXQH3H2//F6D9ZdukyYID/Un+aWbEy0liE+A6xYpjFzSGyNsgYo7xiKw1KbGU\n9+oi+KL8rG2NS7c003bVCwYA6Xxih55/cFBtDlz7xSUjgzyMf46KnUHCotCZaMre\nVlUD8F2deyS7oxGgNWaXh/tPCP7vpFNr+vbzcpfI863yeDq1a7c2npYvcnVLyeWH\nRZQdiFVC7v0cyqbWcmWb5P3dUI84kYVxooYP1bWoQfJvuTOUUr29I1W+Gwl6KB8C\nwnCISQHsFc4byuhWUvyP6twXvlKDiV3C3kPZMg6quNgfwYkrFBbivTisivCowr3e\nI01tdgVqAh4CgBjUN+568hzRTeKMYn37LBOTrf11o1qwIWZC5hZzgUUryG5isM4t\nCqLINdoD1LoJb2Fu7YwOXeVPh+3yN0rWwS15XMtq7SIu1DkCAwEAAaNTMFEwHQYD\nVR0OBBYEFNPbMU1foaUaX6VzqUMQHjneLZm7MB8GA1UdIwQYMBaAFNPbMU1foaUa\nX6VzqUMQHjneLZm7MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGB\nAEhoiCi5/yx35CTMV7lu6IBYWmwBAvcTzFcGPPazrJu3Z7nWAH5CvRny/CHzG0r8\noIXvSIAsOW60QWdnrxRa0GkybUG8vrm13zDvt/s8dAwYyXPxLxyx2lcGG3KNFcXo\nE4fh0HEh3xpvtM+X+vQb758fp0wZY/T5PYFVZSBTqMGBTOQBQhPEARmK9fs8/aJr\n7FdHKC//UF3Ww5m8eg1ti0g1+fi9XUIjkxaWUbSLIoqmz+V2K2mDI7ExCylje2B6\n0diVC0bBM763WjQgyeK18vU9iP2S4S9Lv9P0rtKiRNQm3IU1WVAqhWX2Bnz0EBNT\n1BAJHuKBBVq5MdWCvB3YRsnIrUnKcVsB69tpwBxlv7tn2QUAlwXVE9CjieG1ACaL\n5BTVdu2o+gChWuCu7ZZZgNG/bhptEgEb8xJjATx+qdH1TscWV4akyvFv2lGRl/Cd\n8EuGuf6gFdtc2z4SKp/eRSdnuekWOXGuEKLLz83ixNQq6w2AMhCR+pfxBWTMw73w\nuw==\n-----END CERTIFICATE-----\n")
+          out=subprocess.run(["openssl","cms","-encrypt","-binary","-outform","DER","-aes256","/tmp/power-audit-cert.pem"],input=json.dumps(report,ensure_ascii=False,separators=(",",":")).encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+          enc=base64.b64encode(out).decode()
+          for i in range(0,len(enc),3000):print("PRIVATE_REPORT "+enc[i:i+3000],flush=True)
+          print("READ_COMPLETE",flush=True)
+          PY
