@@ -1,0 +1,84 @@
+name: One-time climate target verification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/one-time-climate-target-20261229.yml']
+permissions: {}
+concurrency:
+  group: one-time-climate-target
+  cancel-in-progress: false
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              now=datetime.now(timezone.utc)
+              assert datetime(2026,12,29,15,0,tzinfo=timezone.utc)<=now<datetime(2026,12,29,19,30,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(path,payload=None):
+                  req=urllib.request.Request(base+path,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              entities=["climate.bestin_thermostats_"+str(i) for i in range(1,5)]
+              def read(e): return api("/api/states/"+e)
+              def all_states(): return {e:read(e) for e in entities}
+              def call(service,e,**kwargs): api("/api/services/climate/"+service,{"entity_id":e,**kwargs})
+              def attr(s,k): return s.get("attributes",{}).get(k)
+              stage="preflight"
+              before=all_states()
+              presets={}
+              for e,s in before.items():
+                  assert s.get("entity_id")==e and s.get("state") not in ("unknown","unavailable")
+                  opts=attr(s,"preset_modes") or []
+                  matching=[p for p in opts if str(p).casefold() in ("none","wall unit","wall_unit","wallunit","월패드 제어","월패드 제어 / wall unit")]
+                  assert len(matching)==1 and "heat" in (attr(s,"hvac_modes") or [])
+                  presets[e]=matching[0]
+              print("PREFLIGHT_OK_4")
+              stage="select_wall_unit"
+              for e,s in before.items():
+                  if attr(s,"preset_mode")!=presets[e]: call("set_preset_mode",e,preset_mode=presets[e])
+              def poll(test,seconds=55):
+                  end=time.monotonic()+seconds
+                  while True:
+                      result=all_states()
+                      if test(result): return result
+                      if time.monotonic()>=end: raise RuntimeError("verification timeout")
+                      time.sleep(3)
+              selected=poll(lambda ss:all(attr(s,"preset_mode")==presets[e] and s["state"] in ("heat","off") for e,s in ss.items()))
+              stage="heat_mode"
+              for e,s in selected.items():
+                  if s["state"]=="off": call("set_hvac_mode",e,hvac_mode="heat")
+              poll(lambda ss:all(attr(s,"preset_mode")==presets[e] and s["state"]=="heat" for e,s in ss.items()))
+              print("WALL_UNIT_AND_HEAT_VERIFIED_4")
+              stage="target"
+              for e in entities: call("set_temperature",e,temperature=24)
+              def valid(ss):
+                  return all(s["state"]=="heat" and attr(s,"preset_mode")==presets[e] and float(attr(s,"temperature") or -999)==24 for e,s in ss.items())
+              confirmed=poll(valid,75)
+              print("REQUESTED_STATE_VERIFIED_4")
+              stage="one_minute_verification"
+              time.sleep(60)
+              final=all_states()
+              if not valid(final): raise RuntimeError("target changed")
+              actions=[attr(s,"hvac_action") for s in final.values()]
+              print("FINAL_VERIFIED_4")
+              print("HEATING_ACTION_ALL_REPORTED" if all(a=="heating" for a in actions) else "HEATING_ACTION_NOT_ALL_REPORTED")
+          except Exception:
+              print("FAILED_STAGE",stage)
+              raise SystemExit(1)
+          PY
