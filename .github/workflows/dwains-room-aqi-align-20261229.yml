@@ -1,0 +1,152 @@
+name: Install and verify Dwains More aligned AQI
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-room-aqi-align-20261229.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: |
+          git clone --depth 1 https://github.com/cleverk2000-code/dwains-lovelace-the-more.git source
+          test "$(git -C source rev-parse HEAD)" = "826de7071f430dde2cca10ca7c3df216938bf052"
+          node source/scripts/test-room-aqi-title.cjs
+          npm install --no-save playwright
+          npx playwright install chromium
+          node source/scripts/test-room-aqi-alignment.cjs
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          def layout(domain):
+              d=ws(domain+"/configuration/get")
+              d.pop("installed_version",None)
+              return hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+          more=layout("dwains_more")
+          manager=api("/api/dwain_addon/layout")
+          assert manager.get("target")=="dwains_more"
+          target="826de7071f430dde2cca10ca7c3df216938bf052"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          print("BEFORE_MORE_LAYOUT",more,flush=True)
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          assert hashlib.sha256(served).hexdigest()=="d5ccad0667de9cc3c1599260475aa149c6a0d44d0f91b49e5e6a6a140d44a434"
+          assert b"dwains-more-080e53c4.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-080e53c4.js")==served
+          import subprocess
+          with open("/tmp/more-energy-check.js","wb") as f:f.write(served)
+          subprocess.run(["node","--check","/tmp/more-energy-check.js"],check=True)
+          api("/api/services/dwains_more/reload",{})
+          assert more==layout("dwains_more")
+          assert api("/api/dwain_addon/layout")["revision"]==manager["revision"]
+          assert ws("frontend/get_system_data",key="core")["value"]["default_panel"]=="dwains-more"
+          print("ROOM_BUNDLE_VERIFIED_RELOADED_LAYOUT_UNCHANGED",flush=True)
+          w.close()
+          PY
+
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > badge-verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+          const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();
+            await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const cards=page.locator('.area-button.dd-more-room-card');
+            await cards.first().waitFor({state:'attached',timeout:55000});
+            await page.locator('h3 .room-title-aqi').first().waitFor({state:'visible',timeout:45000});
+            async function check(){
+              const result=await cards.evaluateAll(nodes=>nodes.filter(card=>card.getBoundingClientRect().width>0&&card.getBoundingClientRect().height>0).map(card=>{
+                const h=card.querySelector('h3'),n=h?.querySelector('.room-title-aqi'),label=h?.querySelector('.room-title-label');
+                const name=(label||h)?.textContent.trim()||'';
+                const old=!!card.querySelector('.info .room-aqi-badge');
+                if(!n)return {name,hasAqi:false,ok:!old};
+                const style=getComputedStyle(n),bounds=n.getBoundingClientRect(),lb=label?.getBoundingClientRect();
+                const cb=card.getBoundingClientRect(),mr=card.querySelector('.dd-more-room-main').getBoundingClientRect();
+                const target=cb.left+cb.width*2/3,offset=bounds.right-target,clamp=Math.min(target,mr.right),alignment=Math.abs(bounds.right-clamp)<1.5;
+                const checks={offset,relative:(bounds.right-cb.left)/cb.width,alignment,numeric:/^\d+$/.test(n.textContent.trim()),aria:n.getAttribute('aria-label')==='AQI '+n.textContent.trim(),color:style.backgroundColor,border:style.borderTopWidth,width:bounds.width,gap:bounds.left-lb.right,old};
+                return {name,hasAqi:true,checks,ok:!!label&&/^\\d+$/.test(n.textContent.trim())&&n.getAttribute('aria-label')==='AQI '+n.textContent.trim()&&style.backgroundColor==='rgba(0, 0, 0, 0)'&&style.borderTopWidth==='0px'&&bounds.width>0&&bounds.left>=lb.right-1&&!old};
+              }));
+              const want=['거실','안방','해담이방','하늘이방'];
+              console.log('AQI_GEOMETRY',JSON.stringify(result));
+              assert(want.every(name=>result.some(r=>r.name===name&&r.hasAqi))&&result.every(r=>!r.hasAqi||r.checks.numeric&&r.checks.aria&&!r.checks.old&&r.checks.alignment&&r.checks.gap>=-1&&r.checks.border==='0px'&&r.checks.color==='rgba(0, 0, 0, 0)'),'AQI placement mismatch: '+JSON.stringify(result));
+              assert(result.filter(r=>r.hasAqi).every(r=>want.includes(r.name)),'Unexpected AQI room');
+              assert(result.filter(r=>r.hasAqi).every(r=>Math.abs(r.checks.offset)<1.5),'2/3 width mismatch: '+JSON.stringify(result));
+              console.log('AQI_ALIGNMENT_VERIFIED 4 rooms; right edge 2/3; no AQI mini-badge.');
+            }
+            await check();
+            await page.setViewportSize({width:844,height:390});
+            await page.waitForTimeout(1200);
+            await check();
+          }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node badge-verify.cjs
