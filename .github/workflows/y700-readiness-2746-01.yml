@@ -1,0 +1,66 @@
+name: Check Y700 update prerequisites
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-readiness-2746-01.yml']
+permissions:
+  contents: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Read-only eligibility check
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+        run: |
+          python3 -u - <<'PY'
+          import hashlib,io,json,os,re,sys,time,urllib.request,urllib.error,zipfile
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          def main():
+              origin=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and origin.scheme=="https" and origin.hostname and not (origin.username or origin.password or origin.query or origin.fragment) and origin.path in ("","/")
+              root="https://"+origin.netloc
+              expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+              op=urllib.request.build_opener(NoRedirect())
+              def ha(service,payload,timeout=35):
+                  req=urllib.request.Request(root+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=timeout) as res:
+                      return json.load(res)["service_response"]
+              def status():
+                  st=ha("status",{})
+                  assert st.get("hardware_serial")==expected and st.get("model")=="TB320FC","Unexpected device"
+                  return st["slideshow"]
+              def eligible():
+                  template="""{% set d=states.device_tracker.sm_s938n %}
+                  {% if d is not none and d.state == 'home' and not d.attributes.get('restored',false) and d.attributes.get('source_type') == 'gps' and 0 <= as_timestamp(now()) - as_timestamp(d.last_updated,0) < 1200 and (d.attributes.get('gps_accuracy',9999)|float(9999)) <= 100 %}
+                  PASS
+                  {% elif d is none or d.state in ['unavailable','unknown'] %} UNKNOWN
+                  {% else %} HOLD
+                  {% endif %}"""
+                  req=urllib.request.Request(root+"/api/template",data=json.dumps({"template":template}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                  with op.open(req,timeout=20) as res:
+                      return res.read().decode().strip()
+              gate=eligible()
+              if gate!="PASS":
+                  print("CHECK_2746", "WAIT" if gate=="HOLD" else "NO_SIGNAL")
+                  return
+              try:
+                  value=status()
+              except Exception:
+                  print("CHECK_2746 DEVICE_PENDING")
+                  return
+              if re.fullmatch(r"versionName=\d+\.\d+\.\d+",value):
+                  print("CHECK_2746",value)
+              else:print("CHECK_2746 INVALID")
+          try:main()
+          except Exception as e:print("CHECK_2746 ERROR",type(e).__name__)
+          PY
