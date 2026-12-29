@@ -1,0 +1,44 @@
+name: Read room sensor font sizes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-room-font-size-20261229.yml']
+permissions: {}
+jobs:
+  verify:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > badge-verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          (async()=>{
+          const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();
+            await page.goto(base.origin+'/dwains-more/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const cards=page.locator('.area-button.dd-more-room-card');
+            await cards.first().waitFor({state:'attached',timeout:55000});
+            await page.locator('.sensors .room-sensor-aqi').first().waitFor({state:'visible',timeout:45000});
+            for(const [width,height] of [[390,844],[360,800],[412,900],[844,390]]){
+              await page.setViewportSize({width,height});
+              await page.waitForTimeout(700);
+              const result=await cards.evaluateAll(nodes=>nodes.filter(card=>card.getBoundingClientRect().width>0&&card.getBoundingClientRect().height>0).map(card=>{
+                const row=card.querySelector('.sensors'),chip=row?.querySelector('.sensor-chip'),aqi=row?.querySelector('.room-sensor-aqi');
+                if(!row||!chip)return null;
+                return {name:card.querySelector('h3')?.textContent.trim(),cardWidth:card.getBoundingClientRect().width,font:getComputedStyle(chip).fontSize,row:getComputedStyle(row).fontSize,aqi:aqi?getComputedStyle(aqi).fontSize:null,root:getComputedStyle(document.documentElement).fontSize};
+              }).filter(Boolean));
+              console.log('ROOM_FONT',width,height,JSON.stringify(result));
+            }
+          }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1;});
+          JS
+          node badge-verify.cjs
