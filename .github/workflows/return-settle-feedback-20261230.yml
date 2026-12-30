@@ -1,0 +1,75 @@
+name: Allow delayed device feedback before final home recovery verification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/return-settle-feedback-20261230.yml']
+permissions: {}
+jobs:
+  check:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              import copy
+              path="/api/config/automation/config/1794581479489"
+              def seq(c):return c["actions"][6]["then"][6]["parallel"][0]["sequence"]
+              updated=copy.deepcopy(cfg)
+              a=seq(updated)
+              assert len(a)==7 and "repeat" in a[4]
+              v=a[5]["variables"]["failed_restore"].strip()
+              assert v.endswith("{{ ns.ids }}") and "purifier_fans" in v and "heating_restore_steps" in v
+              assert a[6]["if"][0]["value_template"].strip()=="{{ failed_restore | count == 0 }}"
+              vent=a[6]["then"][1]["if"][0]
+              assert vent=={"condition":"state","entity_id":"automation.beseutin_hwangi_5hoe_yeyag_unjeon","state":"on"}
+              predicate=v[:-len("{{ ns.ids }}")]+"""{{ not heating_plan_ok or (ns.ids | count == 0 and is_state('automation.beseutin_hwangi_5hoe_yeyag_unjeon','on')) }}"""
+              a[5:5]=[{"delay":{"seconds":2}},{"wait_template":predicate,"timeout":"00:01:15","continue_on_timeout":True}]
+              test=copy.deepcopy(updated)
+              del seq(test)[5:7]
+              assert test==cfg
+              stage="idle"
+              assert all(api("/api/states/input_boolean.away_"+k)["state"]=="off" for k in ["active","processing"])
+              def status():
+                  return next(x for x in api("/api/states") if x.get("attributes",{}).get("id")=="1794581479489")
+              def idle():
+                  x=status()
+                  return x["state"]=="on" and x["attributes"].get("current")==0
+              assert idle() and api(path)==cfg
+              stage="save"
+              api(path,updated)
+              stage="verify"
+              time.sleep(3)
+              saved=api(path)
+              if saved==updated and idle():
+                  print("VERIFIED_SETTLE_WAIT_AND_ORIGINAL_CHECKS_ENABLED")
+              else:
+                  if saved==updated and status()["state"]!="on":
+                      api(path,cfg)
+                      print("ROLLBACK",api(path)==cfg)
+                  print("CONFIG_MATCH",saved==updated,"SEQUENCE_MATCH",seq(saved)==a,"ENABLED",status()["state"]=="on")
+                  raise RuntimeError()
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
