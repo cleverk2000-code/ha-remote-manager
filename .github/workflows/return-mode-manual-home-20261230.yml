@@ -1,0 +1,60 @@
+name: Execute existing manual home event
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/return-mode-manual-home-20261230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              t=[x for x in ts if x.get("id")=="manual_home" and x.get("event_type")=="away_home_manual_request" and x.get("trigger",x.get("platform"))=="event"]
+              assert len(t)==1 and isinstance(t[0].get("event_data"),dict) and any(str(v).lower() in ("home","return","manual_home") for v in t[0]["event_data"].values())
+              active="input_boolean.away_active";processing="input_boolean.away_processing"
+              def state(e):return api("/api/states/"+e)["state"]
+              a,p=state(active),state(processing)
+              assert a in ("on","off") and p in ("on","off")
+              if a==p=="off":print("RETURN_MODE_ALREADY_CONFIRMED");raise SystemExit(0)
+              assert p=="off"
+              stage="fire_manual_home"
+              api("/api/events/away_home_manual_request",t[0]["event_data"])
+              print("MANUAL_HOME_EVENT_SENT")
+              stage="verify"
+              end=time.monotonic()+180
+              while time.monotonic()<end:
+                  if state(active)==state(processing)=="off":
+                      time.sleep(5)
+                      if state(active)==state(processing)=="off":print("RETURN_MODE_CONFIRMED");break
+                  time.sleep(3)
+              else:
+                  print("AWAY_HELPER_CLEARED",state(active)=="off")
+                  print("PROCESSING_CLEARED",state(processing)=="off")
+                  raise RuntimeError("confirmation timeout")
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
