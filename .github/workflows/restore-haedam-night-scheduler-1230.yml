@@ -1,0 +1,112 @@
+name: restore-haedam-night-scheduler-1230
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/restore-haedam-night-scheduler-1230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,31,0,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              import re,zlib,base64
+              from cryptography.hazmat.primitives import hashes,serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              def send(out):
+                  k=os.urandom(32)
+                  pub=serialization.load_der_public_key(base64.b64decode("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0K5g3/J7Kj9N85InGV0074WHWwFCL1Mj8seu9Cduo8FkWPBgp4c0wNCpVkl0tleiDG22BPbVQcz/CwuKs/ddyKl1/jZ29lpBWqRPj5kE2zLy2zWVQCkWshPLTBRngzsC0lt9NnltL0M1m0Ide7uLGlJpDYcCOs/uJuNja2duZ8HYpAhOFnVuxh/hOpfEH/fHpRCs5zhOdmsdkXCDqQH+b2gXRPOIb0MOvMNrco/kFcCa/EKeRdN3GuLUQ1KB29DGHj/fignxmdGwZ5Ic1cAwHTo/XpxBtZavKD0cQfEzg45Wr6qvvTSJXejPI6+yI8AUgIxwx+W0TDLvOGJ1Ll5SuwIDAQAB"))
+                  b=base64.b64encode(pub.encrypt(k,padding.OAEP(padding.MGF1(hashes.SHA256()),hashes.SHA256(),None))+AESGCM(k).encrypt(bytes(12),zlib.compress(json.dumps(out,ensure_ascii=False).encode()),None)).decode()
+                  for i in range(0,len(b),1500):print("SEALED",b[i:i+1500])
+              out={}
+              states={x["entity_id"]:x for x in api("/api/states")}
+              def getcfg(e):return api("/api/config/automation/config/"+states[e]["attributes"]["id"])
+              def view(e):
+                  x=states.get(e,{})
+                  return [x.get("state"),x.get("last_changed"),x.get("attributes",{}).get("last_triggered"),bool(x.get("context",{}).get("user_id"))]
+              import copy
+              stage="preflight"
+              e="automation.haedamibang_beseutin_jomyeong_yagan_jadong_sodeung"
+              original=getcfg(e)
+              assert original==json.loads(r'''{"id":"1794228171683","alias":"해담이방 베스틴 조명 야간 자동 소등","description":"매일 21:00~22:00 해담이방 베스틴 전등 2개 반복 자동 소등. 시간 조건으로 항상 활성 유지, HA 재시작 시 15초 후 시간 재판단. 그 외 시간 미작동. 별도 시간 관리 자동화 없음. 소등 명령 0.5초 간격 유지. 소등 후 2초 확인하여 여전히 켜진 조명만 한 번 재시도.","triggers":[{"trigger":"state","entity_id":["light.bestin_light_3_0","light.bestin_light_3_1"],"to":"on"},{"trigger":"time","at":"21:00:00"},{"trigger":"homeassistant","event":"start","id":"boot"}],"conditions":[{"condition":"template","value_template":"{{ 21 <= now().hour < 22 }}"}],"actions":[{"if":[{"condition":"template","value_template":"{{ (trigger is defined and trigger.id | default('manual') == 'boot') }}"}],"then":[{"delay":"00:00:15"},{"condition":"template","value_template":"{{ 21 <= now().hour < 22 }}"}]},{"if":[{"condition":"template","value_template":"{{ is_state('light.bestin_light_3_0','on') }}"}],"then":[{"action":"light.turn_off","target":{"entity_id":"light.bestin_light_3_0"},"continue_on_error":true}]},{"delay":{"milliseconds":500}},{"if":[{"condition":"template","value_template":"{{ is_state('light.bestin_light_3_1','on') }}"}],"then":[{"action":"light.turn_off","target":{"entity_id":"light.bestin_light_3_1"},"continue_on_error":true}]},{"delay":{"milliseconds":500}},{"delay":{"milliseconds":1500}},{"if":[{"condition":"template","value_template":"{{ is_state('light.bestin_light_3_0','on') }}"}],"then":[{"action":"light.turn_off","target":{"entity_id":"light.bestin_light_3_0"},"continue_on_error":true}],"alias":"아직 켜진 첫 번째 조명만 한 번 재시도"},{"delay":{"milliseconds":500}},{"if":[{"condition":"template","value_template":"{{ is_state('light.bestin_light_3_1','on') }}"}],"then":[{"action":"light.turn_off","target":{"entity_id":"light.bestin_light_3_1"},"continue_on_error":true}],"alias":"아직 켜진 두 번째 조명만 한 번 재시도"}],"mode":"restart"}''')
+              assert api("/api/config")["time_zone"]=="Asia/Seoul"
+              root="/api/config/automation/config/"
+              mid="1798632100123"
+              assert not any(x["attributes"].get("id")==mid for x in states.values())
+              try:api(root+mid);raise ValueError()
+              except urllib.error.HTTPError as err:assert err.code==404
+              for i,x in states.items():
+                  if i.startswith("automation.") and i!=e and x["attributes"].get("id"):
+                      try:v=getcfg(i)
+                      except urllib.error.HTTPError:continue
+                      assert e not in str(v)
+              lights=original["triggers"][0]["entity_id"]
+              gate=original["conditions"][0]
+              active="input_boolean.away_active"
+              assert active in states
+              def state(i):return api("/api/states/"+i)["state"]
+              def setauto(i,service,**kw):api("/api/services/automation/"+service,dict(entity_id=i,**kw))
+              def night():return api("/api/template",{"template":"{{ 1 if 21 <= now().hour < 22 else 0 }}"})==1
+              def auto(action,**kw):return {"action":"automation."+action,"target":{"entity_id":e},**kw}
+              manager={"id":mid,"alias":"해담이방 자동 소등 시간 관리","description":"매일 21시 자동 소등을 활성화하고 켜진 전등도 즉시 소등합니다. 22시에는 자동 소등만 비활성화합니다. 귀가 및 HA 재시작·자동화 다시 불러오기 시 현재 시각에 맞춰 복구합니다.","mode":"restart","triggers":[{"trigger":"time","at":"21:00:00","id":"start"},{"trigger":"time","at":"22:00:00","id":"end"},{"trigger":"state","entity_id":active,"from":"on","to":"off","id":"home"},{"trigger":"homeassistant","event":"start","id":"boot"},{"trigger":"event","event_type":"automation_reloaded","id":"reload"}],"conditions":[],"actions":[{"if":[{"condition":"template","value_template":"{{ trigger is defined and trigger.id | default('') in ['boot','reload'] }}"}],"then":[{"delay":"00:00:15"}]},{"if":[gate],"then":[auto("turn_on"),{"if":[{"condition":"or","conditions":[{"condition":"state","entity_id":l,"state":"on"} for l in lights]}],"then":[auto("trigger",data={"skip_condition":False})]}],"else":[auto("turn_off",data={"stop_actions":True})]}]}
+              def locate():
+                  return next((x["entity_id"] for x in api("/api/states") if x["entity_id"].startswith("automation.") and x["attributes"].get("id")==mid),None)
+              stage="create"
+              api(root+mid,manager)
+              for i in range(10):
+                  m=locate()
+                  if m:break
+                  time.sleep(1)
+              out["manager"]=m
+              out["saved"]=api(root+mid)==manager
+              assert m and out["saved"]
+              if state(m)=="off":setauto(m,"turn_on")
+              assert state(m)=="on"
+              stage="align"
+              adjusted=copy.deepcopy(original)
+              adjusted["description"]="해담이방 자동 소등 시간 관리에서 21시 활성화 및 최초 소등, 22시 비활성화, 귀가·재시작 복구를 담당합니다. 21~22시 재점등 시 두 조명을 0.5초 간격으로 소등하고 2초 뒤 켜진 조명만 재시도합니다."
+              adjusted["triggers"]=adjusted["triggers"][:1]
+              adjusted["actions"]=adjusted["actions"][1:]
+              assert getcfg(e)==original
+              api(root+original["id"],adjusted)
+              time.sleep(2)
+              assert getcfg(e)==adjusted and state(m)=="on"
+              stage="test"
+              try:
+                  if night() and state(e)=="on" and all(state(l)=="off" for l in lights):
+                      setauto(e,"turn_off")
+                      out["off_test"]=state(e)
+                  setauto(m,"trigger",skip_condition=False)
+                  time.sleep(1)
+                  out["live"]=[state(m),state(e),night(),[state(l) for l in lights]]
+                  assert state(e)==("on" if night() else "off")
+              finally:
+                  if state(e)!=("on" if night() else "off"):setauto(e,"turn_on" if night() else "turn_off")
+              out["gate"]=[api("/api/template",{"template":"{{ 1 if ("+gate["value_template"][2:-2].replace("now().hour",str(h))+") else 0 }}"}) for h in [20,21,22,23]]
+              out["time"]=str(datetime.now(timezone.utc))
+              send(out)
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
