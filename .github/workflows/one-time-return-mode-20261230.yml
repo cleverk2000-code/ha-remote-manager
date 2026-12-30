@@ -1,0 +1,57 @@
+name: One-time return mode
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/one-time-return-mode-20261230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request
+          from urllib.parse import urlsplit
+          from datetime import datetime,timezone
+          stage="preflight"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              def state(e): return api("/api/states/"+e)["state"]
+              e="switch.bogdo_oeculmodeuseuwici"
+              active="input_boolean.away_active"
+              processing="input_boolean.away_processing"
+              s=state(e); a=state(active); p=state(processing)
+              assert s in ("on","off") and a in ("on","off") and p in ("on","off")
+              stage="return_switch"
+              if s=="on":
+                  api("/api/services/switch/turn_off",{"entity_id":e})
+                  print("RETURN_SWITCH_REQUEST_SENT")
+              else: print("RETURN_SWITCH_ALREADY_OFF")
+              stage="verify"
+              deadline=time.monotonic()+210
+              while time.monotonic()<deadline:
+                  if state(e)==state(active)==state(processing)=="off":
+                      time.sleep(5)
+                      if state(e)==state(active)==state(processing)=="off":
+                          print("RETURN_MODE_CONFIRMED")
+                          break
+                  time.sleep(4)
+              else: raise RuntimeError("confirmation timeout")
+          except Exception:
+              print("FAILED_STAGE",stage)
+              raise SystemExit(1)
+          PY
