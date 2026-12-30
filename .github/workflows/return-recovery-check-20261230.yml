@@ -1,0 +1,65 @@
+name: Correlate light events with recovery and helper transitions
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/return-recovery-check-20261230.yml']
+permissions: {}
+jobs:
+  check:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              s=api("/api/states")
+              for x in s:
+                  if x["entity_id"].startswith("persistent_notification.") and "귀가" in str(x):
+                      print("notice",[w for w in ["난방","시간표","공기","복구","실패","미완료","환기","저장"] if w in str(x)])
+              def walk(v,path=""):
+                  if isinstance(v,list):
+                      for i,x in enumerate(v):walk(x,path+"."+str(i))
+                  if isinstance(v,dict):
+                      if "action" in v and isinstance(v["action"],str) and any(k in str(v) for k in ["away_active","away_processing","실패","미완료","귀가"]):print(path,v["action"].split(".")[0], [k for k in ["away_active","away_processing","실패","미완료","귀가","turn_off","turn_on"] if k in str(v)])
+                      for k,x in v.items():
+                          if k in ["conditions","value_template","condition","run_home"] and isinstance(x,str) and any(z in x for z in ["failed_restore","run_home","16.0","snapshot","saved_"]):print(path,x[:450])
+                          walk(x,path+"."+k)
+              walk(cfg)
+              ids=[x["entity_id"] for x in s if x["entity_id"].startswith(("light.","climate.bestin_thermostats_","input_boolean.away_","input_text.away_heating_snapshot","fan.")) or x["attributes"].get("id")=="1794581479489"]
+              h=api("/api/history/period/2026-12-29T20:00:00Z?end_time=2026-12-30T00:34:00Z&filter_entity_id="+",".join(ids))
+              def dt(r):return datetime.fromisoformat(r.get("last_updated",r["last_changed"])).timestamp()
+              t0=min(dt(r) for rows in h if rows[0]["entity_id"].startswith("light.") for r in rows[1:] if r["state"]=="on")
+              for rows in h:
+                  e=rows[0]["entity_id"]
+                  if e.startswith("light.") and not any(r["state"]=="on" for r in rows[1:]):continue
+                  out=[]
+                  for r in rows:
+                      t=round(dt(r)-t0)
+                      a=r["attributes"]
+                      val=(r["state"] if not e.startswith("input_text") else "len"+str(len(r["state"])),a.get("temperature")==16 if "temperature" in a else None, a.get("last_triggered") if e.startswith("automation") else None)
+                      if not out or out[-1][1]!=val:out.append((t,val))
+                  print(e if e.startswith("input_boolean") else e.split(".")[0],[(t,v[:2]) for t,v in out if t>=0 or (t,v)==out[0]][:15])
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
