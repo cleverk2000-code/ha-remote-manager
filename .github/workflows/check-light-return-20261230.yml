@@ -1,0 +1,62 @@
+name: Check light trigger eligibility without device changes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-light-return-20261230.yml']
+permissions: {}
+jobs:
+  check:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              import re
+              for t in ts:
+                  print("trigger",t.get("id"),t.get("trigger"),len(t.get("entity_id",[])),t.get("from"),t.get("to"),t.get("for"))
+              def scan(v):
+                  if isinstance(v,dict):
+                      for k,x in v.items():
+                          if k in ("value_template","conditions","condition","variables","if") and isinstance(x,(str,dict)) and re.search("light|away_|heating|climate|manual_home",str(x)):
+                              s=str(x)
+                              if not re.search("https|token|password|notify|secret",s,re.I):print("gate",re.sub(r"[a-z_]+\.[a-z0-9_]{4,}",lambda m:m[0] if m[0].startswith(("input_","trigger.","light.","climate.")) else "entity",s)[:900])
+                          scan(x)
+                  elif isinstance(v,list):
+                      for x in v:scan(x)
+              scan(cfg)
+              stage="history"
+              states=api("/api/states")
+              ids=[x["entity_id"] for x in states if x["entity_id"].startswith("light.") or x["entity_id"] in ("input_boolean.away_active","input_boolean.away_processing","switch.bogdojeondeung_switch","switch.bogdo_oeculmodeuseuwici") or x["attributes"].get("id")=="1794581479489"]
+              tracked=[e for t in ts for e in t.get("entity_id",[])]
+              h=api("/api/history/period/2026-12-29T20:00:00Z?end_time=2026-12-30T00:33:17Z&filter_entity_id="+",".join(ids)+"&no_attributes")
+              for rows in h:
+                  e=rows[0]["entity_id"]
+                  if e.startswith("light.") or "jeondeung" in e:
+                      for i,r in enumerate(rows):
+                          if i and r["state"]=="on":print("rise",e in tracked,rows[i-1]["state"],"sustained",i+1==len(rows) or (datetime.fromisoformat(rows[i+1]["last_changed"])-datetime.fromisoformat(r["last_changed"])).total_seconds()>1)
+                  else:print(e.split(".")[0],e.split("_")[-1] if e.startswith("input_") else "",[r["state"] for r in rows][:15])
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
