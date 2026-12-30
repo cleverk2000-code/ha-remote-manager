@@ -1,0 +1,77 @@
+name: Read encrypted laundry plug telemetry
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-laundry-plug-focused-20261230.yml']
+permissions: {}
+jobs:
+  read:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install -q websocket-client
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,urllib.parse,datetime,gzip,subprocess,base64,re
+          import websocket
+          stage="guard"
+          try:
+              now=datetime.datetime.now(datetime.timezone.utc)
+              assert datetime.datetime(2026,12,30,11,4,tzinfo=datetime.timezone.utc)<=now<datetime.datetime(2026,12,30,11,25,tzinfo=datetime.timezone.utc)
+              u=urllib.parse.urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*a,**k):return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def get(p):
+                  req=urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token,"Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r:return json.loads(r.read())
+              stage="discover"
+              states=get("/api/states")
+              ws=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+              assert json.loads(ws.recv())["type"]=="auth_required"
+              ws.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(ws.recv())["type"]=="auth_ok"
+              serial=0
+              def call(t,**kw):
+                  global serial
+                  serial+=1;ws.send(json.dumps({"id":serial,"type":t,**kw}));a=json.loads(ws.recv())
+                  assert a["id"]==serial and a["success"];return a["result"]
+              regs=call("config/entity_registry/list"); devs=call("config/device_registry/list"); areas=call("config/area_registry/list")
+              rx=re.compile("세탁기|세탁실|washer|washing|setagsil|음식물처리기",re.I)
+              deviceids={d["id"] for d in devs if rx.search(str(d.get("name_by_user") or d.get("name") or ""))}
+              areaids={a["area_id"] for a in areas if re.search("세탁실|laundry",a["name"],re.I)}
+              deviceids|={d["id"] for d in devs if d.get("area_id") in areaids}
+              related=[r for r in regs if r.get("device_id") in deviceids or r.get("area_id") in areaids or rx.search(str(r.get("name") or "")+" "+r["entity_id"])]
+              ids={r["entity_id"] for r in related};ids|={s["entity_id"] for s in states if rx.search(s["entity_id"]+" "+str(s.get("attributes",{}).get("friendly_name","")))}
+              relevant=[]
+              for s in states:
+                  a=s.get("attributes",{})
+                  if s["entity_id"] in ids and (s["entity_id"].startswith(("switch.","binary_sensor.")) or a.get("device_class") in ("power","current","energy","voltage") or a.get("unit_of_measurement") in ("W","kW")):
+                      relevant.append({"entity_id":s["entity_id"],"name":a.get("friendly_name"),"unit":a.get("unit_of_measurement"),"state":s["state"],"last_changed":s["last_changed"]})
+              relevantregs=[{k:r.get(k) for k in ("entity_id","device_id","area_id","name","original_name","platform","disabled_by","hidden_by")} for r in related if r["entity_id"] in ids]
+              stage="history"
+              power=[s["entity_id"] for s in relevant if s["unit"] in ("W","kW") and (rx.search(s["entity_id"]+" "+str(s["name"])) or s["entity_id"]=="sensor.zigbee_switch_power_2")][:4]
+              power=power or ["sensor.zigbee_switch_power_2"]
+              start=now-datetime.timedelta(hours=4)
+              q=urllib.parse.urlencode({"filter_entity_id":",".join(power),"end_time":now.isoformat(),"minimal_response":"","no_attributes":""})
+              try:raw=get("/api/history/period/"+urllib.parse.quote(start.isoformat(),safe="")+"?"+q)
+              except Exception:raw=[]
+              hist=[{"entity_id":series[0].get("entity_id"),"points":[[s.get("last_changed",s.get("last_updated")),s.get("state")] for s in series]} for series in raw if series]
+              stage="dwains"
+              cfg=call("dwains_more/configuration/get")
+              filtered={k:{eid:v for eid,v in cfg.get(k,{}).items() if eid in ids or eid in areaids} for k in ("entities","areas","devices") if isinstance(cfg.get(k),dict)}
+              ws.close()
+              stage="encrypt"
+              data=gzip.compress(json.dumps({"now":now.isoformat(),"states":relevant,"regs":relevantregs,"devs":[{k:d.get(k) for k in ("id","name","name_by_user","area_id","model")} for d in devs if d["id"] in deviceids],"areas":[a for a in areas if a["area_id"] in areaids],"history":hist,"config":filtered},ensure_ascii=False,separators=(",",":")).encode())
+              with open("/tmp/cert.pem","w") as f:f.write("-----BEGIN CERTIFICATE-----\nMIIDFzCCAf+gAwIBAgIUMafHMsYqPfk2Y9suTNDqgBoNClkwDQYJKoZIhvcNAQEL\nBQAwGzEZMBcGA1UEAwwQV2FzaGVyIHRlbGVtZXRyeTAeFw0yNjEyMzAxMTA1MDVa\nFw0yNjEyMzExMTA1MDVaMBsxGTAXBgNVBAMMEFdhc2hlciB0ZWxlbWV0cnkwggEi\nMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDd6zOpfxqKZUbfYFmqYiishK3m\n8O3joz28O9EPD+rxJcWrekfAtXRw4O5A2+KItkX+49LmEv8Qy922EUK+6un7U62F\nt2kF/0eNmmU23nIRstSU68RTzWFKJbdmiiNVtxi6anlSzJmyRiPgS3XFfsb0vKfN\nWNH5tMqBj/H+6/SkOWT2tpldut4rNlCYaFolDre+svYhgVs2qNh4rQxnSdbMJxCj\nOFYYIGXjnK3ZWkiXfkVP98lz7d7jJOUywEvnXF85n5FY3QCd4ezPJnMTVVfa0zV6\nuxvV8d0700i5ZdabNhoMKin7cWmjJPALsvUAY2gQ+/BsP/r1rob58RX/ZvbXAgMB\nAAGjUzBRMB0GA1UdDgQWBBQKyqBHkhf5PM/uwPtgojt8WymgazAfBgNVHSMEGDAW\ngBQKyqBHkhf5PM/uwPtgojt8WymgazAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3\nDQEBCwUAA4IBAQCs3E75lII6rqvGIKOkqOu6XAFvha40mKXRR3rCDWfq2G9qjJFq\nvj5Xp+iN4PDD4dX5f9mOVEcupK+BTK+oGtcXy8yD6g88R8mJqx4Dqnl60HY+CC2g\n/0fccW5VGWGVl9eXOYSxHhZ2uMwEuM4Dus1UlbSQzUDm2J8e6x36GcONrhuuFIZ8\n60o6DeS/QzgLjWZFxMZbPnFYmPEyNKplrJvh/LJSTLFJ48axi8ziBGVYwMDtNYDd\niVUlF2633CD+zB/JvCK9HpxV4jGJrrUpVaeg3h8g66UbYkEKtsMlyiH0/lgITgQ1\nZNZb/95ZTBPwNMbTBbAJ4F6Si9HX2WIBJshW\n-----END CERTIFICATE-----\n")
+              enc=subprocess.run(["openssl","cms","-encrypt","-binary","-aes256","-outform","DER","/tmp/cert.pem"],input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+              b=base64.b64encode(enc).decode()
+              for i in range(0,len(b),3000):print("WASHDATA",i//3000,b[i:i+3000])
+              print("WASH_READ_OK")
+          except urllib.error.HTTPError as e:print("FAILED_STAGE",stage,"HTTP",e.code);raise SystemExit(1)
+          except Exception as e:print("FAILED_STAGE",stage,type(e).__name__);raise SystemExit(1)
+          PY
