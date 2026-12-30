@@ -1,0 +1,100 @@
+name: Verify return control from automation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/return-mode-resolve-control-20261230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          from datetime import datetime,timezone
+          import websocket
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip();assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ss={s["entity_id"]:s for s in api("/api/states")}
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              if isinstance(ts,dict):ts=[ts]
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+              assert json.loads(w.recv())["type"]=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+              w.send(json.dumps({"id":1,"type":"config/entity_registry/list"}));result=json.loads(w.recv());assert result.get("success");w.close()
+              regs=result["result"]; aliases={x.get("id"):x["entity_id"] for x in regs if x.get("id")}
+              active="input_boolean.away_active"; processing="input_boolean.away_processing"
+              def is_target(e):
+                  if e in (active,processing): return False
+                  if e not in ss:return False
+                  if e.split(".")[0] not in ("switch","light","input_boolean"):return False
+                  n=str(ss[e].get("attributes",{}).get("friendly_name",""))
+                  return "외출" in n or "oecul" in e.lower() or "away" in e.lower()
+              candidates={e for e in ss if is_target(e)}
+              linked=set(); off_triggers=set()
+              for t in ts:
+                  if not isinstance(t,dict):continue
+                  raw=t.get("entity_id",[])
+                  raw=[raw] if isinstance(raw,str) else raw if isinstance(raw,list) else []
+                  es={aliases.get(e,e) for e in raw}
+                  platform=str(t.get("trigger",t.get("platform","")))
+                  kind=str(t.get("type",""))
+                  to=t.get("to")
+                  print("TRIGGER_SUMMARY",platform if platform in ("state","device","template","event","time","numeric_state") else "other",kind if kind in ("turned_off","turned_on") else "other",len(es),sum(e in ss for e in es),sorted({e.split(".")[0] for e in es if e in ss}),to=="off")
+                  linked|={e for e in es if is_target(e)}
+                  if to=="off" or kind=="turned_off":
+                      off_triggers|={e for e in es if is_target(e)}
+              print("CANDIDATES",len(candidates),"LINKED",len(linked),"OFF_LINKED",len(off_triggers))
+              print("HELPERS_PRESENT",active in ss,processing in ss)
+              assert active in ss and processing in ss
+              guard=cfg.get("conditions",cfg.get("condition",[]))
+              actions=cfg.get("actions",cfg.get("action",[]))
+              ret=actions[6] if len(actions)>6 and isinstance(actions[6],dict) else {}
+              gate=ret.get("if",[])
+              gating=json.dumps([guard,gate],ensure_ascii=False).lower()
+              print("RETURN_GATE_REFERENCES_CLIMATE",bool(any(x in gating for x in ("climate.","heating","난방","temperature","preset_mode"))))
+              print("RETURN_GATE_PRESENT",bool(gate))
+              if len(off_triggers)==1:e=next(iter(off_triggers))
+              elif len(linked)==1:e=next(iter(linked))
+              elif len(candidates)==1:e=next(iter(candidates))
+              else:raise RuntimeError("ambiguous control")
+              s,a,p=(ss[x]["state"] for x in (e,active,processing));assert all(x in ("on","off") for x in (s,a,p))
+              stage="return_control"
+              if s=="on":
+                  api("/api/services/"+e.split(".")[0]+"/turn_off",{"entity_id":e})
+                  print("RETURN_SWITCH_REQUEST_SENT")
+              else:print("RETURN_SWITCH_ALREADY_OFF")
+              def state(e):return api("/api/states/"+e)["state"]
+              stage="verify"
+              deadline=time.monotonic()+180
+              while time.monotonic()<deadline:
+                  if state(e)==state(active)==state(processing)=="off":
+                      time.sleep(5)
+                      if state(e)==state(active)==state(processing)=="off":print("RETURN_MODE_CONFIRMED");break
+                  time.sleep(4)
+              else:
+                  print("SWITCH_OFF_CONFIRMED",state(e)=="off")
+                  print("AWAY_HELPER_CLEARED",state(active)=="off")
+                  print("PROCESSING_CLEARED",state(processing)=="off")
+                  raise RuntimeError("confirmation timeout")
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
