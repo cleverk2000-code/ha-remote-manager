@@ -1,0 +1,58 @@
+name: Read encrypted CO2 history
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-co2-series-20261230.yml']
+permissions: {}
+jobs:
+  read:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,urllib.parse,datetime,gzip,subprocess,base64
+          stage="guard"
+          try:
+              now=datetime.datetime.now(datetime.timezone.utc)
+              assert datetime.datetime(2026,12,30,7,40,tzinfo=datetime.timezone.utc)<=now<datetime.datetime(2026,12,30,10,0,tzinfo=datetime.timezone.utc)
+              u=urllib.parse.urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*a,**k):return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def get(p):
+                  req=urllib.request.Request("https://"+u.netloc+p,headers={"Authorization":"Bearer "+token,"Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r:return json.loads(r.read())
+              stage="discover"
+              states=get("/api/states")
+              candidates=[]
+              for s in states:
+                  a=s.get("attributes",{})
+                  if s["entity_id"].startswith("sensor.") and (a.get("device_class")=="carbon_dioxide" or "co2" in s["entity_id"].lower() or "carbon_dioxide" in s["entity_id"].lower() or "이산화탄소" in str(a.get("friendly_name",""))):
+                      candidates.append({"entity_id":s["entity_id"],"name":a.get("friendly_name"),"unit":a.get("unit_of_measurement"),"state":s["state"],"last_changed":s["last_changed"]})
+              assert candidates and len(candidates)<40
+              stage="history"
+              start=now-datetime.timedelta(hours=24)
+              q=urllib.parse.urlencode({"filter_entity_id":",".join(x["entity_id"] for x in candidates),"end_time":now.isoformat(),"minimal_response":"","no_attributes":""})
+              raw=get("/api/history/period/"+urllib.parse.quote(start.isoformat(),safe="")+"?"+q)
+              history=[]
+              for series in raw:
+                  if not series:continue
+                  history.append({"entity_id":series[0].get("entity_id"),"points":[[s.get("last_changed",s.get("last_updated")),s.get("state")] for s in series]})
+              stage="encrypt"
+              data=gzip.compress(json.dumps({"now":now.isoformat(),"start":start.isoformat(),"candidates":candidates,"history":history},ensure_ascii=False,separators=(",",":")).encode())
+              cert="-----BEGIN CERTIFICATE-----\nMIIDHTCCAgWgAwIBAgIUGYi460Ul9dWnEz4YRGIA9ioIE7MwDQYJKoZIhvcNAQEL\nBQAwHjEcMBoGA1UEAwwTUmVhZC1vbmx5IHRlbGVtZXRyeTAeFw0yNjEyMzAwNzQ4\nNTlaFw0yNjEyMzEwNzQ4NTlaMB4xHDAaBgNVBAMME1JlYWQtb25seSB0ZWxlbWV0\ncnkwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC34CaTZR4iydI+PTVm\n1U1ezIMRkQ7UIqwzcenzo3/ItusZGC5GU09cYUlC/fbStnBn2/1d8cjUfqRqQxMh\nRfyCVvfoWnqNpW6mMkZYlt6btvm5XyMiSHxzY43ib1r7xANbo+ej9iP8n2kGCP8V\nrVdF1abxvWoXCAEbF0GoTPMlplW12qi0jV2pFtYEGlZtazPUhnoLNKtwv3W8FBej\nNHem34557Nmxq/zUq2ZzVBt5ICa7Wrv+shr2HDyWiKXjlBcMyLx8COiku1iUuTV5\nyNiMDFsaPlfBos8pV55qo98aTdGItj+ESFbjBYql62rj0kGfDaVt0xt/8uZRJ7iP\n8rhRAgMBAAGjUzBRMB0GA1UdDgQWBBR6MtHDRCQfduIdQ2W82HVVxbEzvjAfBgNV\nHSMEGDAWgBR6MtHDRCQfduIdQ2W82HVVxbEzvjAPBgNVHRMBAf8EBTADAQH/MA0G\nCSqGSIb3DQEBCwUAA4IBAQAQ1HafaIbQ911dmdo2iRCo4LBfF6DweEisEu0QBFeM\n+vaaFQMHebb6wItZtZix3MlCnoTZlOk3L4adq50k3B8aHNXEThDM5yOpc2Z20IV3\n+UZu08j4G4PhYE/hXk7M+chK3ldH4Nipv+aZcHL8uZ5RH0NEEhDxdpQAxs2HkPqw\nreUm3zul3j9pCtKAcrGJ0f6hSsc/seG2cszW4YrDU4oSJ6aJg7gzqcytAf43ULrS\nH86K3eczPiUm89pCS1YkckCBJtKgWzQtGOdzK6rRru7MaV04E/pfP/RT/22YVW7t\nYJ50hkEpM+O+8rWB9oRBn+ApUDnyWfa30KVTw9lLj/Y4\n-----END CERTIFICATE-----"
+              with open("/tmp/co2-cert.pem","w") as f:f.write(cert)
+              enc=subprocess.run(["openssl","cms","-encrypt","-binary","-aes256","-outform","DER","/tmp/co2-cert.pem"],input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+              b=base64.b64encode(enc).decode()
+              for i in range(0,len(b),3000):print("CO2DATA",i//3000,b[i:i+3000])
+              print("CO2_READ_OK")
+          except urllib.error.HTTPError as e:print("FAILED_STAGE",stage,"HTTP",e.code);raise SystemExit(1)
+          except Exception as e:print("FAILED_STAGE",stage,type(e).__name__);raise SystemExit(1)
+                    PY
