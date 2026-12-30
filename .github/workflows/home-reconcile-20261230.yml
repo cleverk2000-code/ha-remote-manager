@@ -1,0 +1,70 @@
+name: Ensure home request and check restoration paths
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/home-reconcile-20261230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              t=[x for x in ts if x.get("id")=="manual_home" and x.get("event_type")=="away_home_manual_request" and x.get("trigger",x.get("platform"))=="event"]
+              assert len(t)==1 and isinstance(t[0].get("event_data"),dict) and any(str(v).lower() in ("home","return","manual_home") for v in t[0]["event_data"].values())
+              active="input_boolean.away_active";processing="input_boolean.away_processing"
+              def state(e):return api("/api/states/"+e)["state"]
+              a,p=state(active),state(processing)
+              assert a in ("on","off") and p in ("on","off")
+              stage="home"
+              assert p=="off"
+              if a=="on":
+                  api("/api/events/away_home_manual_request",t[0]["event_data"])
+                  time.sleep(3)
+                  for _ in range(60):
+                      if state(processing)=="off":break
+                      time.sleep(2)
+              print("home",state(active)==state(processing)=="off")
+              v=cfg["actions"][3]["variables"]
+              s=state("input_text.away_heating_snapshot")
+              fans=v["purifier_fans"]
+              if len(s)==35 and s.startswith("v2|"):print("match",sum(state(e)==("on" if int(s[-1],16)&(1<<i) else "off") for i,e in enumerate(fans)))
+              print("vent",state("automation.beseutin_hwangi_5hoe_yeyag_unjeon")=="on")
+              home=cfg["actions"][6]["then"]
+              def outline(x):
+                  if "action" in x:return x["action"].split(".")[0]
+                  return list(x)
+              print([outline(x) for x in home])
+              z=home[6]["parallel"][0]["sequence"]
+              print([outline(x) for x in z])
+              f=z[-1]
+              print(f["then"][1]["then"][0])
+              for x in [f["else"][1],f["then"][1]["else"][1],home[2]["then"][1]]:
+                  print(list(x.get("data",{})),[k for k in ["외출","유지","실패","미완료","해제","중단"] if k in str(x)])
+              print("parallel",[[outline(x) for x in y["sequence"]] for y in home[6]["parallel"]])
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
