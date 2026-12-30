@@ -1,0 +1,145 @@
+name: Return Y700 to Fotoo through Slideshow
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-frame-resume-2746.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.46\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  src="#!/bin/sh\nset -eu\nd=\"$(mktemp -d /tmp/yv-local.XXXXXX)\"\nscreen=\"\"\nprior=\"\"\nopened=0\nserial=\"$1\"\nhost=\"$2\"\nexpect=\"$3\"\npkg=local.y700.googlevoice\nact=\"$pkg/local.y700.sensevoice.DirectVoiceActivity\"\nremote=/sdcard/.y700ui-voice-request.xml\nsh_y(){\n  bash -c '\n    set -e\n    exec 3<>\"/dev/tcp/$1/5037\"\n    send(){\n      LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3\n      IFS= read -r -N 4 -t 10 result <&3\n      test \"$result\" = OKAY\n    }\n    send \"host:transport:$2\"\n    send \"shell:$3\"\n    timeout 25 cat <&3\n  ' _ \"$host\" \"$serial\" \"$*\"\n}\nfocus(){ sh_y dumpsys window 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' || true; }\nawake(){ sh_y dumpsys power 2>/dev/null | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON'; }\ncleanup(){\n  sh_y rm -f \"$remote\" >/dev/null 2>&1 || true\n  if [ \"$opened\" = 1 ]; then\n    case \"$prior\" in\n      *DirectVoiceActivity*) : ;;\n      *) if focus | grep -q DirectVoiceActivity; then sh_y input keyevent KEYCODE_BACK >/dev/null 2>&1 || true; fi ;;\n    esac\n    if [ \"$screen\" = off ]; then sh_y input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true; fi\n  fi\n  rm -rf \"$d\"\n}\ntrap cleanup EXIT\ntest \"$(sh_y getprop ro.serialno | tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model | tr -d '\\r\\n')\" = \"TB320FC\"\nprintf '%s\\n' 'VOICE_ADB_DEVICE_CONFIRMED'\nif awake; then screen=on; else screen=off; fi\nprior=\"$(focus)\"\nopen(){\n  if ! awake; then sh_y input keyevent KEYCODE_WAKEUP >/dev/null; fi\n  sh_y wm dismiss-keyguard >/dev/null 2>&1 || true\n  # Fotoo is opened by the screen-on receiver. Let that transition finish first.\n  sleep 2.5\n  opened=1\n  for k in 1 2 3; do\n    sh_y am start -W -n \"$act\" >\"$d/start\" 2>&1\n    grep -Eq 'Status: ok|Warning: Activity not started' \"$d/start\" || continue\n    sleep 0.55\n    if focus | grep -q DirectVoiceActivity; then\n      printf '%s\\n' VOICE_FOREGROUND_SETTINGS\n      return 0\n    fi\n    sleep 1.3\n  done\n  printf '%s\\n' 'VOICE_SETTINGS_WON_BY_FOTOO' >&2\n  return 1\n}\nsnapshot(){\n  for retry in 1 2; do\n    if sh_y uiautomator dump \"$remote\" >\"$d/dump\" 2>&1 &&\n       sh_y cat \"$remote\" >\"$d/ui.xml\" 2>\"$d/pull\" &&\n       grep -q '</hierarchy>' \"$d/ui.xml\"; then\n      printf 'VOICE_XML_LOCAL_BYTES %s\\n' \"$(wc -c <\"$d/ui.xml\")\" >&2\n      for check in local.y700.googlevoice android.widget.ScrollView com.android.systemui com.android.permissioncontroller com.android.launcher com.bo.fotoo; do\n        case \"$check\" in\n          local.*) flag=app;; android.widget.*) flag=scroll;; *systemui*) flag=systemui;;\n          *permission*) flag=permission;; *launcher*) flag=launcher;; *fotoo*) flag=fotoo;;\n        esac\n        grep -qF \"$check\" \"$d/ui.xml\" && printf 'VOICE_VIEW_OWNER %s\\n' \"$flag\" >&2 || true\n      done\n      if focus | grep -q DirectVoiceActivity; then printf '%s\\n' VOICE_FOREGROUND_SETTINGS >&2; fi\n      return 0\n    fi\n    sleep 0.4\n  done\n  printf '%s\\n' 'VOICE_UI_DUMP_OR_PULL_FAILED' >&2\n  return 1\n}\nnode(){\n  sed 's/></>\\n</g' \"$d/ui.xml\" | grep -F \"package=\\\"$pkg\\\"\" | awk -v wanted=\"$1\" '\n  function attr(k,   line){\n    line=$0\n    if(!sub(\"^.* \" k \"=\\\"\",\"\",line))return \"\"\n    sub(\"\\\".*$\",\"\",line);return line\n  }\n  function coords(line,a){gsub(/[^0-9]+/,\" \",line);sub(/^ +/,\"\",line);sub(/ +$/,\"\",line);return split(line,a,/ +/)}\n  wanted==\"SCROLL\"&&attr(\"class\")==\"android.widget.ScrollView\"{\n    if(coords(attr(\"bounds\"),p)==4&&p[4]>p[2])print p[1],p[2],p[3],p[4]\n    exit\n  }\n  index(attr(\"text\"),\"화면 켜짐\") && index(attr(\"text\"),\"Fotoo\") && index(attr(\"text\"),\"음성 호출\"){frame=1}\n  wanted==\"START\" && frame && attr(\"text\")==\"시작 / 재시작\" && attr(\"clickable\")==\"true\" && attr(\"enabled\")==\"true\" {\n    if(coords(attr(\"bounds\"),p)==4&&p[4]-p[2]>40)print p[1],p[2],p[3],p[4]\n    exit\n  }\n  wanted==\"BUTTON\"&&attr(\"text\")==\"Fotoo 바로 실행\"&&attr(\"clickable\")==\"true\"&&attr(\"enabled\")==\"true\"{\n    if(coords(attr(\"bounds\"),p)==4&&p[4]-p[2]>15&&p[3]-p[1]>20)print p[1],p[2],p[3],p[4]\n    exit\n  }'\n}\nopen\nfor step in $(seq 1 18); do\n  snapshot\n  limits=\"$(node START)\"\n  if [ -n \"$limits\" ]; then\n    set -- $limits\n    focus | grep -q DirectVoiceActivity\n    sh_y input tap \"$((($1+$3)/2))\" \"$((($2+$4)/2))\" >/dev/null\n    sleep 2\n    sh_y dumpsys activity services \"$pkg\" | grep -E 'ServiceRecord.*FrameService' | grep -v MotionFrame >/dev/null\n    echo VOICE_FRAME_STARTED\n    break\n  fi\n  set -- $(node SCROLL)\n  test \"$#\" = 4\n  x=$((($1+$3)/2)); height=$(($4-$2))\n  sh_y input swipe \"$x\" \"$(($2+height*70/100))\" \"$x\" \"$(($2+height*46/100))\" 420 >/dev/null\n  sleep 0.4\ndone\ntest -n \"$limits\"\nif ! focus | grep -q com.bo.fotoo; then\nfor step in 1 2 3 4 5 6 7 8 9; do\n  snapshot\n  limits=\"$(node BUTTON)\"\n  if [ -n \"$limits\" ]; then\n    set -- $limits\n    sh_y input tap \"$((($1+$3)/2))\" \"$((($2+$4)/2))\" >/dev/null\n    printf '%s\\n' VOICE_FOTOO_BUTTON_TAPPED\n    break\n  fi\n  bounds=\"$(node SCROLL)\"\n  test -n \"$bounds\"\n  set -- $bounds\n  x=$((($1+$3)/2)); height=$(($4-$2))\n  sh_y input swipe \"$x\" \"$(($2+height*79/100))\" \"$x\" \"$(($2+height*33/100))\" 375 >/dev/null\ndone\ntest -n \"$limits\"\nfi\nfor j in 1 2 3 4 5 6; do\n  sleep 1\n  if focus | grep -q 'com.bo.fotoo'; then\n    sh_y dumpsys activity services \"$pkg\" >\"$d/services\"\n    if grep -E 'ServiceRecord\\{.*local.y700.googlevoice/.+FrameService' \"$d/services\" | grep -v 'MotionFrame' > /dev/null; then\n      if sh_y settings get secure enabled_accessibility_services | grep -q FotooDateService; then echo VOICE_ACCESSIBILITY_ENABLED; fi\n      if grep -q WakeService \"$d/services\"; then echo VOICE_WAKE_RUNNING; fi\n      opened=0\n      printf '%s\\n' VOICE_FOTOO_WITH_SLIDESHOW_VERIFIED\n      exit 0\n    fi\n  fi\ndone\nprintf '%s\\n' VOICE_FOTOO_UNVERIFIED\nexit 1\n".encode()
+                  enc=base64.b64encode(src).decode()
+                  ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                  assert "FILEREADY" in ret,"Could not stage scoped settings script"
+                  try:
+                      for offset in range(0,len(enc),560):
+                          now=run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                          assert "CHUNKOK" in now
+                      current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                      assert "STAGEOK" in current,"Scoped script transfer mismatch"
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected))
+                      output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",230)
+                      for line in output.splitlines():
+                          ln=line.strip()
+                          if re.fullmatch(r"(?:VOICE_(?:FRAME_STARTED|ACCESSIBILITY_ENABLED|WAKE_RUNNING|FOTOO_BUTTON_TAPPED|FOTOO_WITH_SLIDESHOW_VERIFIED|FOTOO_UNVERIFIED|VIEW_OWNER|FOREGROUND_SETTINGS|SETTINGS_WON_BY_FOTOO|ADB_DEVICE_CONFIRMED|XML_LOCAL_BYTES|UI_DUMP_OR_PULL_FAILED|SETTINGS_NOT_VISIBLE|BEFORE|READBACK|TUNING_PERSISTED)|SCRIPTEXIT)(?: [a-zA-Z0-9+ -]+)?",ln):
+                              print(ln,flush=True)
+                      assert "SCRIPTEXIT 0" in output and "VOICE_FOTOO_WITH_SLIDESHOW_VERIFIED" in output,"Slideshow Fotoo foreground and service not verified"
+                  finally:
+                      run('test -n "$td" && rm -f "$td/script.b64" "$td/run.sh" && rmdir "$td"')
+              finally:
+                  if term:term.close()
+                  sock.close()
+          main()
+          PY
