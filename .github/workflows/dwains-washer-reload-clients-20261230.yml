@@ -1,0 +1,72 @@
+name: Reconcile washer room card and notify open Dwains clients
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-washer-reload-clients-20261230.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,re
+          now=datetime.datetime.now(datetime.timezone.utc)
+          assert datetime.datetime(2026,12,30,11,20,tzinfo=datetime.timezone.utc)<=now<datetime.datetime(2026,12,30,11,40,tzinfo=datetime.timezone.utc)
+          wd="switch.setagsil_washer_power_active"; raw_id="switch.setaggi_switch"; p="sensor.setaggi_power"
+          food="switch.setagsil_plug_power_active"
+          cfg=ws("dwains_more/configuration/get")
+          actual=cfg["entity_cards"].get(wd)
+          target={"type":"custom:ddmore-dual-plug-card","entity":wd,"relay":raw_id,"power_sensor":p,"name":"세탁기"}
+          assert cfg["entity_cards"][food]["type"]==target["type"]
+          assert cfg["entities"][raw_id]["excluded"] and cfg["entities"][raw_id]["hidden_in_area"] and cfg["entities"][p]["hidden_in_area"]
+          assert actual==target and cfg["entities"][wd]["custom_card"],"Washer dual card config not installed"
+          html=raw("/").decode()
+          revs=set(re.findall(r'/dwains_more/js/dwains-dashboard-loader\.js\?version=(\d+\.\d+\.\d+-[0-9a-f]{16})',html))
+          assert len(revs)==1
+          rev=next(iter(revs))
+          loader=raw("/dwains_more/js/dwains-dashboard-loader.js?version="+rev)
+          assert b"dwains-more-0756525c.js" in loader
+          bundle=raw("/dwains_more/js/dwains-more-0756525c.js?version="+rev)
+          assert b'"switch.setagsil_washer_power_active": ["switch.setaggi_switch","sensor.setaggi_power"]' in bundle
+          assert hashlib.sha256(bundle).hexdigest()=="5157af5451fc6060f5671e4ca419c7fcdc692e355f92e30f4a91d7a041451f8a"
+          # Existing clients that missed the install event are explicitly informed of the current disk revision.
+          result=api("/api/events/dwains_more_reload",{"frontend_revision":rev})
+          print("DUAL_CARD_CONFIRMED_AND_CURRENT_REVISION_BROADCAST",rev,result.get("message",""),flush=True)
+          assert ws("dwains_more/configuration/get")["entity_cards"][wd]==target
+          w.close()
+          PY
