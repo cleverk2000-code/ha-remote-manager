@@ -1,0 +1,79 @@
+name: humidifier-level-transitions-1230
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/humidifier-level-transitions-1230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,31,0,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              import re,zlib,base64
+              from cryptography.hazmat.primitives import hashes,serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              def send(out):
+                  k=os.urandom(32)
+                  pub=serialization.load_der_public_key(base64.b64decode("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArlWMp9+rcOxfiJ+twvDqSCdCYdVtdPmnUGxeFud/onTZ/764M7p4M63wpyICgYTiTP+VuHfAhOpk3KD7a9HMUOtjV+9UtZ6oVbS4Ftsl2JpIM0MDutrqAE2KwtI8FAG1vX3YFKdqUkJILmtFSRycMRXnNK3gb1zHwMKKJ8skGr9BzCvoqSPfSPHRd5r8wUCJ+Aq4cwvZncHs2xKUjZm3OWgBQidAJ/v6uwgEJUTTfIX3aBAMSFJOCLWPwBfBIyrLvlJ0+fAP/Sl7SGP4h5j4hHUArCP4+btS379QjhoWTE95HKzAtFd3itytcVBV93vAzFwXiqb/Spr8+LSOsnjR+wIDAQAB"))
+                  b=base64.b64encode(pub.encrypt(k,padding.OAEP(padding.MGF1(hashes.SHA256()),hashes.SHA256(),None))+AESGCM(k).encrypt(bytes(12),zlib.compress(json.dumps(out,ensure_ascii=False).encode()),None)).decode()
+                  for i in range(0,len(b),1500):print("SEALED",b[i:i+1500])
+              out={}
+              states={x["entity_id"]:x for x in api("/api/states")}
+              def getcfg(e):return api("/api/config/automation/config/"+states[e]["attributes"]["id"])
+              def view(e):
+                  x=states.get(e,{})
+                  return [x.get("state"),x.get("last_changed"),x.get("attributes",{}).get("last_triggered"),bool(x.get("context",{}).get("user_id"))]
+              import websocket
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+              assert json.loads(w.recv())["type"]=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(w.recv())["type"]=="auth_ok"
+              def ws(kind,**kw):
+                  ws.n+=1
+                  w.send(json.dumps(dict(type=kind,id=ws.n,**kw)))
+                  while True:
+                      a=json.loads(w.recv())
+                      if a.get("id")==ws.n:return a.get("result") if a.get("success") else None
+              ws.n=0
+              pairs=[["humidifier.zhimi_ca4_f876_humidifier","sensor.zhimi_ca4_f876_water_level"],["humidifier.zhimi_ca4_6f97_humidifier","sensor.zhimi_ca4_6f97_water_level"],["humidifier.zhimi_ca6_9d67_humidifier_2","sensor.zhimi_ca6_9d67_water_level"]]
+              out["related"]=[[i,x["attributes"].get("friendly_name"),x["attributes"].get("id"),x["state"]] for i,x in states.items() if i.startswith("automation.") and re.search("가습|물 채|물채|gaseub|humid|mul_cae",i+str(x["attributes"].get("friendly_name","")))]
+              out["old"]={i:getcfg(i) for i,x in states.items() if i.startswith("automation.") and re.search("가습기|gaseubgi",i+str(x["attributes"].get("friendly_name",""))) and "물" in x["attributes"].get("friendly_name","")}
+              out["sensors"]={i:x["attributes"] for i,x in states.items() if i in [p[1] for p in pairs]}
+              out["cat"]=ws("config/category_registry/list",scope="automation")
+              out["helpers"]=[i for i in states if i.startswith("input_boolean.") and ("humid" in i or "gaseub" in i)]
+              stage="history"
+              ids=[e for p in pairs for e in p]
+              w.settimeout(85)
+              h=ws("history/history_during_period",start_time="2026-12-21T00:00:00Z",end_time="2026-12-30T14:59:59Z",entity_ids=ids,minimal_response=True,no_attributes=True,significant_changes_only=True)
+              for e,rows in (h or {}).items():
+                  out[e]=[]
+                  for x in rows:
+                      if not out[e] or out[e][-1][1]!=x["s"]:out[e].append([str(datetime.fromtimestamp(x["lu"],timezone.utc))[5:19],x["s"]])
+              w.close()
+              send(out)
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
