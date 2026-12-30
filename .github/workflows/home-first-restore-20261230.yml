@@ -1,0 +1,91 @@
+name: Commit home mode before device restoration and retry mismatched purifiers
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/home-first-restore-20261230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              t=[x for x in ts if x.get("id")=="manual_home" and x.get("event_type")=="away_home_manual_request" and x.get("trigger",x.get("platform"))=="event"]
+              assert len(t)==1 and isinstance(t[0].get("event_data"),dict) and any(str(v).lower() in ("home","return","manual_home") for v in t[0]["event_data"].values())
+              active="input_boolean.away_active";processing="input_boolean.away_processing"
+              def state(e):return api("/api/states/"+e)["state"]
+              a,p=state(active),state(processing)
+              assert a in ("on","off") and p in ("on","off")
+              import copy
+              stage="precheck"
+              path="/api/config/automation/config/1794581479489"
+              def idle():
+                  x=next(x for x in api("/api/states") if x["attributes"].get("id")=="1794581479489")
+                  return x["state"]=="on" and x["attributes"]["current"]==0
+              assert idle() and a==p=="off"
+              updated=copy.deepcopy(cfg)
+              h=updated["actions"][6]
+              assert "run_home" in str(h["if"])
+              home=h["then"]
+              z=home[6]["parallel"][0]["sequence"]
+              assert len(z)==9 and "failed_restore" in z[7]["variables"] and "wait_template" in z[6]
+              f=z[-1]
+              release=copy.deepcopy(f["then"][1]["then"][0])
+              assert release["action"]=="input_boolean.turn_off" and release["target"]["entity_id"]==[active,processing]
+              release["target"]["entity_id"]=active
+              release.pop("continue_on_error",None)
+              assert "stored_snapshot" in str(home[2]["if"])
+              for branch,msg in [(home[2]["then"],"귀가 요청 처리 중 저장된 외출 정보가 유효하지 않아 기기 복구를 중단했습니다."),(f["else"],"귀가 처리 후 복구 미완료 항목이 있습니다. {{ failed_restore | join(', ') }}"),(f["then"][1]["else"],"귀가 처리 후 환기 예약이 켜지지 않았습니다.")]:
+                  assert branch[0]["action"]=="input_boolean.turn_off" and branch[1]["action"].startswith("notify.") and "유지" in branch[1]["data"]["message"]
+                  branch[0]["target"]["entity_id"]=[active,processing]
+                  branch[1]["data"]["message"]=msg
+              retry=copy.deepcopy(z[4])
+              loop=retry["repeat"]["sequence"][2]["repeat"]
+              assert "not is_state(current_entity, desired_fan_state)" in loop["while"][0]["value_template"]
+              assert retry["repeat"]["for_each"]==[0,1,2,3]
+              loop["while"][0]["value_template"]="{{ repeat.index <= 2 and is_state('input_boolean.away_active','off') and is_state('input_boolean.away_processing','on') and not is_state(current_entity, desired_fan_state) }}"
+              loop["sequence"].append({"delay":{"seconds":2}})
+              z.insert(6,retry)
+              home.insert(0,release)
+              stage="validate"
+              assert updated["triggers"]==cfg["triggers"] and updated["actions"][:6]==cfg["actions"][:6]
+              assert updated["actions"][7:]==cfg["actions"][7:]
+              assert home[0]["target"]["entity_id"]==active and z[7]["timeout"]=="00:01:15"
+              assert api(path)==cfg and idle() and state(active)==state(processing)=="off"
+              stage="save"
+              api(path,updated)
+              time.sleep(3)
+              stage="readback"
+              saved=api(path)
+              if saved!=updated or not idle():
+                  if saved==updated and state(processing)=="off":
+                      api(path,cfg)
+                      print("rollback",api(path)==cfg)
+                  raise RuntimeError()
+              print("HOME_FIRST_RETRY_VERIFIED",state(active)==state(processing)=="off")
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
