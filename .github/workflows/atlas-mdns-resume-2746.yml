@@ -1,0 +1,278 @@
+name: Restore existing paired Atlas link and update voice app
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atlas-mdns-resume-2746.yml']
+permissions:
+  contents: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  ip=str(ipaddress.IPv4Address(json.loads(os.environ["HA_LAN_CONFIG"])["LAN_ADDR_3"]))
+                  assert ipaddress.ip_address(ip).is_private
+                  def query(msg):
+                      payload="%04x"%len(msg)+msg
+                      rep=run("timeout 12 bash -c "+shlex.quote("exec 3<>/dev/tcp/"+host+"/5037; printf %s "+payload+" >&3; head -c 4096 <&3"),18)
+                      return rep.split("OKAY")[-1][4:] if "OKAY" in rep else ""
+                  def discover():
+                      check=query("host:mdns:check")
+                      md=query("host:mdns:services")
+                      print("MDNS",bool(check),"openscreen" in check.lower(),"_adb-tls-connect" in md,expected.lower() in md.lower())
+                      for line in md.splitlines():
+                          if expected.lower() in line.lower() and "_adb-tls-connect" in line:
+                              a=re.search(re.escape(ip)+r":\d{1,5}\b",line)
+                              if a:return a[0]
+                      return ip+":35485"
+                  def linked():
+                      dev=query("host:devices-l")
+                      print("LINK", "TB320FC" in dev,"offline" in dev,"unauthorized" in dev)
+                      return bool(dev.strip())
+                  def connect():
+                      target=discover()
+                      if not linked():
+                          reply=query("host:connect:"+target)
+                          print("REQUEST", "connected to" in reply,"failed" in reply)
+                          time.sleep(3)
+                      return linked()
+                  print("TOOLS",[k for k in ["python3","avahi-browse","dig","nc"] if "/"+k in run("command -v "+k)])
+                  if not connect() and query("host:version").strip() and not linked():
+                      supervisor("/addons/e22a62a5_adb_server/restart",method="post",timeout=70)
+                      print("ATLAS_RESTART")
+                      time.sleep(12)
+                      atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                      assert atlas.get("state")=="started"
+                      host=str(ipaddress.IPv4Address(atlas["ip_address"])) if atlas.get("ip_address") else "e22a62a5-adb-server"
+                      connect()
+              finally:
+                  if term:term.close()
+                  sock.close()
+          main()
+          PY
+
+      - name: Check exact release and model assets, install via existing HA service
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -u - <<'PY'
+          import hashlib,io,json,os,re,sys,time,urllib.request,urllib.error,zipfile
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          def main():
+              version="2.7.46"
+              commit="80ce9049486f4160618ffbc36ae5b62749865de1"
+              repo="cleverk2000-code/y700-voice-ha-apk"
+              relurl="https://api.github.com/repos/"+repo+"/releases/tags/google-v"+version
+              # Wait for the already authorized, separately running signed release build.
+              for attempt in range(48):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(relurl,headers={"User-Agent":"Y700-release-check","Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"}),timeout=30) as response:
+                          rel=json.load(response)
+                      break
+                  except urllib.error.HTTPError as exc:
+                      if exc.code!=404 or attempt==47: raise
+                      time.sleep(15)
+              assert rel["target_commitish"]==commit and not rel["draft"] and not rel["prerelease"],"Unexpected release"
+              print("EXACT_RELEASE_METADATA_VERIFIED")
+              name="Y700-GoogleVoice-"+version+".apk"
+              asset=next(a for a in rel["assets"] if a["name"]==name)
+              assert asset["state"]=="uploaded" and re.fullmatch(r"sha256:[a-f0-9]{64}",asset.get("digest") or ""), "Missing signed asset digest"
+              url="https://github.com/"+repo+"/releases/download/google-v"+version+"/"+name
+              assert asset["browser_download_url"]==url
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"Y700-release-check"}),timeout=90) as response:
+                      apk=response.read(70000001)
+              except urllib.error.URLError as exc:
+                  print("PUBLIC_ASSET_CHECK_UNAVAILABLE",getattr(exc,"code",type(exc).__name__))
+                  apk=None
+              assert asset["digest"]=="sha256:0a3a99b96a0f7f479de73917bb6329199a6e0bdc5eb0900644d83ba7b71793ca"
+              assert apk is not None
+              if apk is not None:
+                  import subprocess,glob,tempfile
+                  tools=sorted(glob.glob(os.environ["ANDROID_HOME"]+"/build-tools/*/aapt"))[-1]
+                  with tempfile.NamedTemporaryFile(suffix=".apk") as tmp:
+                      tmp.write(apk);tmp.flush()
+                      subprocess.run([os.path.join(os.path.dirname(tools),"apksigner"),"verify",tmp.name],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                      meta=subprocess.check_output([tools,"dump","badging",tmp.name],stderr=subprocess.DEVNULL).decode().splitlines()[0]
+                      assert "name='local.y700.googlevoice'" in meta and "versionCode='90'" in meta and "versionName='2.7.46'" in meta
+                      print("PACKAGE_VERSION_SIGNATURE_OK")
+                  assert len(apk)==asset["size"] and len(apk)<70000000
+                  assert "sha256:"+hashlib.sha256(apk).hexdigest()==asset["digest"]
+                  with zipfile.ZipFile(io.BytesIO(apk)) as z:
+                      assert "lib/arm64-v8a/liby700voiceafe.so" in z.namelist()
+                      assert "assets/third_party/SpeexDSP-COPYING.txt" in z.namelist()
+                      print("NATIVE_AFE_AND_LICENSE_PACKAGED")
+                      for name,digest in {
+                          "ariya-weights-v1.bin":"46e182a6ea3bdda4bbcae929f8e53a545cfa4579f9aef9cccd4664bdae668e33",
+                          "ariya-mel.tflite":"96fa0adccb6e8cf95cb14465409a1a2898ee4a96a85bb9ed3c7eb0e68bf163e8",
+                          "ariya-embedding.tflite":"c0aea21eb84a4ce90a08c870da41b7a7173b45269e6a3207c71d67c40f3a59d8"
+                      }.items():
+                          assert hashlib.sha256(z.read(("assets/wake-models/" if name.endswith(".bin") else "assets/wake-ko/")+name)).hexdigest()==digest
+                  print("EXACT_SIGNED_RELEASE_AND_THREE_MODEL_ASSETS_VERIFIED")
+              else:
+                  print("USING_EXISTING_HA_SIGNED_RELEASE_SHA256_INSTALLER")
+              origin=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and origin.scheme=="https" and origin.hostname and not (origin.username or origin.password or origin.query or origin.fragment) and origin.path in ("","/")
+              root="https://"+origin.netloc
+              expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+              op=urllib.request.build_opener(NoRedirect())
+              def ha(service,payload,timeout=35):
+                  req=urllib.request.Request(root+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=timeout) as res:
+                      return json.load(res)["service_response"]
+              def status():
+                  st=ha("status",{})
+                  assert st.get("hardware_serial")==expected and st.get("model")=="TB320FC","Unexpected device"
+                  return st["slideshow"]
+              def eligible():
+                  # Supplement explicit return confirmation with current HA status, veto a contrary fresh report.
+                  template="""{% set d=states.device_tracker.sm_s938n %}
+                  {% set contrary=d is not none and d.state not in ['unknown','unavailable','home'] and not d.attributes.get('restored',false) and 0 <= as_timestamp(now()) - as_timestamp(d.last_updated,0) < 1200 and (d.attributes.get('gps_accuracy',9999)|float(9999)) <= 100 %}
+                  {% if not contrary and is_state('input_boolean.away_active','off') and is_state('input_boolean.away_processing','off') %}PASS{% else %}HOLD{% endif %}"""
+                  req=urllib.request.Request(root+"/api/template",data=json.dumps({"template":template}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                  with op.open(req,timeout=20) as res:
+                      return res.read().decode().strip()
+              assert eligible()=="PASS"
+              try:before=status()
+              except Exception as e:
+                  print("ADB_CHECK",type(e).__name__,getattr(e,"code",None))
+                  req=urllib.request.Request(root+"/api/services",headers={"Authorization":"Bearer "+token})
+                  with op.open(req,timeout=20) as res:
+                      print("SERVICES",list(next(i for i in json.load(res) if i["domain"]=="y700adb")["services"]))
+                  raise
+              assert re.fullmatch(r"versionName=2\.\d+\.\d+",before)
+              print("VERIFIED_BEFORE",before)
+              if tuple(map(int,before.split("=")[1].split(".")))>=(2,7,46):print("ALREADY_CURRENT");return
+              assert eligible()=="PASS" and status()==before
+              if before!="versionName="+version:
+                  try:
+                      result=ha("install_apk",{"version":version,"confirm":True},180)
+                      assert result.get("installed") and result.get("version_requested")==version
+                      assert result.get("sha256") in (asset["digest"],asset["digest"].removeprefix("sha256:"))
+                      print("SIGNED_INSTALL_OK")
+                  except (TimeoutError,urllib.error.URLError) as exc:
+                      if getattr(exc,"code",None) in (401,403,404):raise
+                      print("INSTALL_RESPONSE_UNCERTAIN_VERIFYING")
+              for attempt in range(5):
+                  if status()=="versionName="+version:
+                      print("INSTALLED_VERSION_VERIFIED",version)
+                      break
+                  time.sleep(5)
+              else:raise RuntimeError("Installation not verified")
+              print("READY_FOR_SILENT_UI_CHECK")
+          try: main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              sys.exit(1)
+          PY
