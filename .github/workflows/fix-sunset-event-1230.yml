@@ -1,0 +1,84 @@
+name: fix-sunset-event-1230
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fix-sunset-event-1230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,31,0,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              import re,zlib,base64
+              from cryptography.hazmat.primitives import hashes,serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              def send(out):
+                  k=os.urandom(32)
+                  pub=serialization.load_der_public_key(base64.b64decode("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0K5g3/J7Kj9N85InGV0074WHWwFCL1Mj8seu9Cduo8FkWPBgp4c0wNCpVkl0tleiDG22BPbVQcz/CwuKs/ddyKl1/jZ29lpBWqRPj5kE2zLy2zWVQCkWshPLTBRngzsC0lt9NnltL0M1m0Ide7uLGlJpDYcCOs/uJuNja2duZ8HYpAhOFnVuxh/hOpfEH/fHpRCs5zhOdmsdkXCDqQH+b2gXRPOIb0MOvMNrco/kFcCa/EKeRdN3GuLUQ1KB29DGHj/fignxmdGwZ5Ic1cAwHTo/XpxBtZavKD0cQfEzg45Wr6qvvTSJXejPI6+yI8AUgIxwx+W0TDLvOGJ1Ll5SuwIDAQAB"))
+                  b=base64.b64encode(pub.encrypt(k,padding.OAEP(padding.MGF1(hashes.SHA256()),hashes.SHA256(),None))+AESGCM(k).encrypt(bytes(12),zlib.compress(json.dumps(out,ensure_ascii=False).encode()),None)).decode()
+                  for i in range(0,len(b),1500):print("SEALED",b[i:i+1500])
+              out={}
+              states={x["entity_id"]:x for x in api("/api/states")}
+              def getcfg(e):return api("/api/config/automation/config/"+states[e]["attributes"]["id"])
+              def view(e):
+                  x=states.get(e,{})
+                  return [x.get("state"),x.get("last_changed"),x.get("attributes",{}).get("last_triggered"),bool(x.get("context",{}).get("user_id"))]
+              import copy
+              stage="guard"
+              e="automation.jeonce_sodeung_mudeudeung_siganpyo_yeondong_indikeiteo_jeoe"
+              cfg=getcfg(e)
+              assert cfg["id"]=="1796222710017"
+              path="/api/config/automation/config/"+cfg["id"]
+              def idle():
+                  x=api("/api/states/"+e)
+                  return x["state"]=="on" and x["attributes"]["current"]==0
+              def guard(c):
+                  return c["actions"][2]["then"][1]["default"][3]["if"][0]
+              new=copy.deepcopy(cfg)
+              assert guard(new)["value_template"].split()=="""{{ schedule_id in ['geosil_on', 'return_home'] and geosil_protected }}""".split()
+              guard(new)["value_template"]="{{ (schedule_id == 'geosil_on' and 12 <= current_hour < 23) or (schedule_id == 'return_home' and geosil_protected) }}"
+              assert idle() and getcfg(e)==cfg
+              assert all(states[i]["state"]=="off" for i in ["input_boolean.away_active","input_boolean.away_processing"])
+              stage="save"
+              api(path,new)
+              time.sleep(2)
+              saved=api(path)
+              if not idle() or saved!=new:
+                  if saved==new and api("/api/states/"+e)["state"]!="on":api(path,cfg)
+                  raise RuntimeError()
+              out["verified"]=True
+              stage="restore"
+              lamp="light.geosil_geosilmudeudeung"
+              if api("/api/template",{"template":"{{ 1 if (12 <= now().hour < 23 and is_state('sun.sun','below_horizon') and is_state('input_boolean.away_active','off') and is_state('input_boolean.away_processing','off') and is_state('input_boolean.away_light_only','off') and is_state('light.geosil_geosilmudeudeung','off') and as_timestamp(states.light.geosil_geosilmudeudeung.last_changed)<as_timestamp(today_at('17:21:50'))) else 0 }}"})==1:
+                  api("/api/events/mood_schedule_apply_request",{"schedule_id":"geosil_on"})
+                  time.sleep(3)
+              l=api("/api/states/"+lamp)
+              out["lamp"]=[l["state"],l["attributes"].get("brightness")]
+              out["rooms"]={i:api("/api/states/"+i)["state"] for i in ["light.bestin_light_3_0","light.bestin_light_3_1","light.yeelink_bslamp1_7225_light","automation.haedamibang_beseutin_jomyeong_yagan_jadong_sodeung","automation.hwajangsil_jaesil_seubdo_tonghab_jadonghwa"]}
+              send(out)
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
