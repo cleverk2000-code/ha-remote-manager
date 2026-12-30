@@ -1,0 +1,106 @@
+name: Reduce washer zero-watt hold to 3 minutes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-washer-zero-hold-3m-20261230.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime
+          now=datetime.datetime.now(datetime.timezone.utc)
+          assert datetime.datetime(2026,12,30,11,19,tzinfo=datetime.timezone.utc)<=now<datetime.datetime(2026,12,30,11,35,tzinfo=datetime.timezone.utc)
+          entity="switch.setagsil_washer_power_active"
+          relay="switch.setaggi_switch"
+          power="sensor.setaggi_power"
+          old_state="{% set w = states('sensor.setaggi_power') | float(-1) %}\n{% set was_on = this is defined and this.state == 'on' %}\n{% set zero_age = as_timestamp(now()) - as_timestamp(states.sensor.setaggi_power.last_changed, 0) if w == 0 else 0 %}\n{{ is_state('switch.setaggi_switch','on') and (w >= 3 or (was_on and (w > 0 or (w == 0 and zero_age < 300)))) }}"
+          new_state="{% set w = states('sensor.setaggi_power') | float(-1) %}\n{% set was_on = this is defined and this.state == 'on' %}\n{% set zero_age = as_timestamp(now()) - as_timestamp(states.sensor.setaggi_power.last_changed, 0) if w == 0 else 0 %}\n{{ is_state('switch.setaggi_switch','on') and (w >= 3 or (was_on and (w > 0 or (w == 0 and zero_age < 180)))) }}"
+          availability="{{ is_state('switch.setaggi_switch','off') or (is_state('switch.setaggi_switch','on') and is_number(states('sensor.setaggi_power')) and states('sensor.setaggi_power')|float(-1) >= 0) }}"
+          regs=ws("config/entity_registry/list")
+          r=next(x for x in regs if x["entity_id"]==entity)
+          assert r.get("platform")=="template" and r.get("config_entry_id") and r.get("area_id")=="setagsil"
+          entry=r["config_entry_id"]
+          physical=api("/api/states/"+relay)["state"]
+          dashboard=ws("dwains_more/configuration/get")
+          assert dashboard["entity_cards"][entity]["relay"]==relay and dashboard["entity_cards"][entity]["power_sensor"]==power
+          def form():
+              f=api("/api/config/config_entries/options/flow",{"handler":entry})
+              assert f["type"]=="form" and f.get("data_schema"),str({k:f.get(k) for k in ("type","step_id","reason")})
+              return f
+          def suggested(field):
+              return field.get("default",field.get("description",{}).get("suggested_value",field.get("suggested_value")))
+          f=form()
+          fields={x["name"]:x for x in f["data_schema"]}
+          assert "value_template" in fields,"Template field missing"
+          current=suggested(fields["value_template"])
+          assert current==old_state or old_state in json.dumps(fields["value_template"],ensure_ascii=False).replace("\\n","\n"),"Expected original five minute template not present"
+          inputs={}
+          for k,field in fields.items():
+              v=suggested(field)
+              if v is not None:inputs[k]=v
+          inputs["value_template"]=new_state
+          # Keep existing switch actions and availability, only change the duration.
+          if "turn_on" in fields:inputs["turn_on"]=[{"action":"switch.turn_on","target":{"entity_id":relay}}]
+          if "turn_off" in fields:inputs["turn_off"]=[{"action":"switch.turn_off","target":{"entity_id":relay}}]
+          if "additional_options" in fields:
+              opts=inputs.get("additional_options",{})
+              if not isinstance(opts,dict):opts={}
+              opts["availability"]=availability
+              inputs["additional_options"]=opts
+          if "availability" in fields:inputs["availability"]=availability
+          if "name" in fields and "name" not in inputs:inputs["name"]="세탁기"
+          def render(t):return raw("/api/template",{"template":t}).decode().lower().strip()
+          for seconds,expected in [(0,True),(179,True),(180,False),(181,False)]:
+              prefix="{% set w=0 %}{% set was_on=true %}{% set zero_age="+str(seconds)+" %}"
+              assert render(prefix+"{{ w >= 3 or (was_on and (w > 0 or (w == 0 and zero_age < 180))) }}")==str(expected).lower()
+          result=api("/api/config/config_entries/options/flow/"+f["flow_id"],inputs)
+          assert result["type"]=="create_entry",str({k:result.get(k) for k in ("type","step_id","errors")})
+          time.sleep(2)
+          reread=form()
+          field=next(x for x in reread["data_schema"] if x["name"]=="value_template")
+          assert suggested(field)==new_state or new_state in json.dumps(field,ensure_ascii=False).replace("\\n","\n"),"Saved three minute threshold not verified"
+          try:
+              req=urllib.request.Request(base+"/api/config/config_entries/options/flow/"+reread["flow_id"],method="DELETE",headers={"Authorization":"Bearer "+token})
+              with opener.open(req,timeout=15):pass
+          except urllib.error.HTTPError:pass
+          assert ws("dwains_more/configuration/get")==dashboard
+          print("WASHER_3_MINUTES_VERIFIED",api("/api/states/"+entity)["state"],"W",api("/api/states/"+power)["state"],"relay before/after",physical,api("/api/states/"+relay)["state"])
+          w.close()
+          PY
