@@ -55,4 +55,4 @@ jobs:
               print("CO2_READ_OK")
           except urllib.error.HTTPError as e:print("FAILED_STAGE",stage,"HTTP",e.code);raise SystemExit(1)
           except Exception as e:print("FAILED_STAGE",stage,type(e).__name__);raise SystemExit(1)
-                    PY
+          PY
