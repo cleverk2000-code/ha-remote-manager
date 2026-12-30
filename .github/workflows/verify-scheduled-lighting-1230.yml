@@ -1,0 +1,73 @@
+name: verify-scheduled-lighting-1230
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-scheduled-lighting-1230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,31,0,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              import re,zlib,base64
+              from cryptography.hazmat.primitives import hashes,serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              def send(out):
+                  k=os.urandom(32)
+                  pub=serialization.load_der_public_key(base64.b64decode("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0K5g3/J7Kj9N85InGV0074WHWwFCL1Mj8seu9Cduo8FkWPBgp4c0wNCpVkl0tleiDG22BPbVQcz/CwuKs/ddyKl1/jZ29lpBWqRPj5kE2zLy2zWVQCkWshPLTBRngzsC0lt9NnltL0M1m0Ide7uLGlJpDYcCOs/uJuNja2duZ8HYpAhOFnVuxh/hOpfEH/fHpRCs5zhOdmsdkXCDqQH+b2gXRPOIb0MOvMNrco/kFcCa/EKeRdN3GuLUQ1KB29DGHj/fignxmdGwZ5Ic1cAwHTo/XpxBtZavKD0cQfEzg45Wr6qvvTSJXejPI6+yI8AUgIxwx+W0TDLvOGJ1Ll5SuwIDAQAB"))
+                  b=base64.b64encode(pub.encrypt(k,padding.OAEP(padding.MGF1(hashes.SHA256()),hashes.SHA256(),None))+AESGCM(k).encrypt(bytes(12),zlib.compress(json.dumps(out,ensure_ascii=False).encode()),None)).decode()
+                  for i in range(0,len(b),1500):print("SEALED",b[i:i+1500])
+              out={}
+              states={x["entity_id"]:x for x in api("/api/states")}
+              def getcfg(e):return api("/api/config/automation/config/"+states[e]["attributes"]["id"])
+              def view(e):
+                  x=states.get(e,{})
+                  return [x.get("state"),x.get("last_changed"),x.get("attributes",{}).get("last_triggered"),bool(x.get("context",{}).get("user_id"))]
+              e="automation.haedamibang_beseutin_jomyeong_yagan_jadong_sodeung"
+              stage="schedule"
+              if states[e]["state"]=="on" and api("/api/template",{"template":"{{ now().hour }}"})==21 and any(states["light.bestin_light_3_"+str(i)]["state"]=="on" for i in range(2)):
+                  api("/api/services/automation/trigger",{"entity_id":e,"skip_condition":False})
+              out["check"]=[api("/api/states/"+i)["state"] for i in [e,"light.bestin_light_3_0","light.bestin_light_3_1"]]
+              ids=[i for i in states if (i.startswith(("binary_sensor.","sensor.","light.")) and re.search("hwajangsil|화장실",i+str(states[i]["attributes"].get("friendly_name"))) and not i.startswith("sensor.bestin")) or i in ("light.geosil_geosilmudeudeung","light.yeelink_bslamp1_7225_light")]
+              out["current"]={i:view(i)+[states[i]["last_updated"],states[i].get("last_reported"),states[i]["attributes"].get("friendly_name")] for i in ids}
+              def history(start,ids,end):
+                  h=api("/api/history/period/"+start+"?end_time="+end+"&filter_entity_id="+",".join(ids))
+                  return {rows[0]["entity_id"]:[[x["last_updated"][5:19],x["state"],(x["attributes"].get("last_triggered") or "")[5:19],bool(x["context"].get("user_id")) if "context" in x else None] for x in rows[-50:]] for rows in h if rows}
+              
+              
+              stage="history"
+              ids=[i for i in ids if i.startswith(("binary_sensor.","light."))]
+              out["h"]=history("2026-12-30T07:00:00Z",ids,"2026-12-30T14:00:00Z")
+              out["logs"]={}
+              for i in ids:
+                  if i.startswith("light.") and "indicator" not in i:
+                      try:
+                          log=api("/api/logbook/2026-12-30T07:00:00Z?entity="+i+"&end_time=2026-12-30T14:00:00Z")
+                          out["logs"][i]=[[x.get("when","")[11:19],x.get("state"),x.get("context_name"),bool(x.get("context_user_id"))] for x in log[-10:]]
+                      except:pass
+              send(out)
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
