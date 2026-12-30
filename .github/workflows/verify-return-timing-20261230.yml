@@ -1,0 +1,52 @@
+name: Verify delayed purifier feedback before adjusting return checks
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-return-timing-20261230.yml']
+permissions: {}
+jobs:
+  check:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              a=cfg["actions"][6]["then"][6]["parallel"][0]["sequence"]
+              for i,x in enumerate(a):print(i,list(x.keys()))
+              print(a[5].get("variables",{}).get("failed_restore"))
+              print(str(a[6]["then"][1]["if"])[:400])
+              print(str(a[6]["then"][0])[:300])
+              fans=cfg["actions"][3]["variables"]["purifier_fans"]
+              h=api("/api/history/period/2026-12-30T00:24:40Z?end_time=2026-12-30T00:26:25Z&filter_entity_id="+",".join(fans+["input_boolean.away_processing","input_text.away_heating_snapshot"]))
+              for rows in h:
+                  e=rows[0]["entity_id"]
+                  if e.startswith("input_text"):mask=int(rows[0]["state"][-1],16)
+              for rows in h:
+                  e=rows[0]["entity_id"]
+                  if e.startswith("input_text"):continue
+                  print("desired",((mask>>fans.index(e))&1) if e in fans else "processing",[(round(datetime.fromisoformat(r["last_changed"]).timestamp()%3600-1480,2),r["state"]) for r in rows if r["last_changed"]==r["last_updated"]][:10])
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
