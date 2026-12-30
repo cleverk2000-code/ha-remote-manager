@@ -1,0 +1,152 @@
+name: install-winter-humidifier-refill-1230
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/install-winter-humidifier-refill-1230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,31,0,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              import re,zlib,base64
+              from cryptography.hazmat.primitives import hashes,serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              def send(out):
+                  k=os.urandom(32)
+                  pub=serialization.load_der_public_key(base64.b64decode("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArlWMp9+rcOxfiJ+twvDqSCdCYdVtdPmnUGxeFud/onTZ/764M7p4M63wpyICgYTiTP+VuHfAhOpk3KD7a9HMUOtjV+9UtZ6oVbS4Ftsl2JpIM0MDutrqAE2KwtI8FAG1vX3YFKdqUkJILmtFSRycMRXnNK3gb1zHwMKKJ8skGr9BzCvoqSPfSPHRd5r8wUCJ+Aq4cwvZncHs2xKUjZm3OWgBQidAJ/v6uwgEJUTTfIX3aBAMSFJOCLWPwBfBIyrLvlJ0+fAP/Sl7SGP4h5j4hHUArCP4+btS379QjhoWTE95HKzAtFd3itytcVBV93vAzFwXiqb/Spr8+LSOsnjR+wIDAQAB"))
+                  b=base64.b64encode(pub.encrypt(k,padding.OAEP(padding.MGF1(hashes.SHA256()),hashes.SHA256(),None))+AESGCM(k).encrypt(bytes(12),zlib.compress(json.dumps(out,ensure_ascii=False).encode()),None)).decode()
+                  for i in range(0,len(b),1500):print("SEALED",b[i:i+1500])
+              out={}
+              states={x["entity_id"]:x for x in api("/api/states")}
+              def getcfg(e):return api("/api/config/automation/config/"+states[e]["attributes"]["id"])
+              def view(e):
+                  x=states.get(e,{})
+                  return [x.get("state"),x.get("last_changed"),x.get("attributes",{}).get("last_triggered"),bool(x.get("context",{}).get("user_id"))]
+              import websocket
+              w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=30,redirect_limit=0)
+              assert json.loads(w.recv())["type"]=="auth_required"
+              w.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(w.recv())["type"]=="auth_ok"
+              def ws(kind,**kw):
+                  ws.n+=1
+                  w.send(json.dumps(dict(type=kind,id=ws.n,**kw)))
+                  while True:
+                      a=json.loads(w.recv())
+                      if a.get("id")==ws.n:return a.get("result") if a.get("success") else None
+              ws.n=0
+              pairs=[["humidifier.zhimi_ca4_f876_humidifier","sensor.zhimi_ca4_f876_water_level"],["humidifier.zhimi_ca4_6f97_humidifier","sensor.zhimi_ca4_6f97_water_level"],["humidifier.zhimi_ca6_9d67_humidifier_2","sensor.zhimi_ca6_9d67_water_level"]]
+              names=["해담이방","하늘이방","안방"]
+              aid="1798634876124"
+              path="/api/config/automation/config/"+aid
+              alias="가습기 물 보충 시 자동 재가동"
+              stage="preflight"
+              assert all(states[h]["attributes"]["device_class"]=="humidifier" and states[h]["state"] in ["on","off"] and states[s]["state"] not in ["unknown","unavailable"] for h,s in pairs)
+              assert not any(x["attributes"].get("id")==aid or x["attributes"].get("friendly_name")==alias for x in states.values() if x["entity_id"].startswith("automation."))
+              cat=next(x["category_id"] for x in ws("config/category_registry/list",scope="automation") if x["name"]=="겨울")
+              def auto(service,e):return {"action":service,"target":{"entity_id":e}}
+              def cond(t):return {"condition":"template","value_template":"{{ "+t+" }}"}
+              def state(e,v):return {"condition":"state","entity_id":e,"state":v}
+              def trigger(e,a,b,tag):
+                  t={"trigger":"state","entity_id":e,"to":b,"id":tag}
+                  if a:t["from"]=a
+                  return t
+              triggers=[]
+              choices=[]
+              def create_cfg(flags):
+                  triggers=[]
+                  choices=[]
+                  for j,(h,s) in enumerate(pairs):
+                      flag=flags[j]
+                      low=f"is_state('{s}', 'empty')" if j==2 else f"0 <= states('{s}') | float(-1) <= 10"
+                      ok=f"states('{s}') in ['normal','full']" if j==2 else f"states('{s}') | float(-1) >= 15"
+                      def add(t,seq):
+                          triggers.append(t)
+                          choices.append({"conditions":[{"condition":"trigger","id":[t["id"]]}],"sequence":seq})
+                      clear=auto("input_boolean.turn_off",flag)
+                      arm=auto("input_boolean.turn_on",flag)
+                      manual="trigger.to_state.context.user_id is not none or trigger.to_state.context.parent_id is not none"
+                      add(trigger(h,"on","off","stop"+str(j)),[{"if":[cond(manual)],"then":[clear],"else":[{"wait_template":"{{ ("+low+") or is_state('"+h+"','on') }}","timeout":"00:01:30","continue_on_timeout":False},state(h,"off"),cond(low),arm]}])
+                      add(trigger(h,None,"on","on"+str(j)),[state(flag,"on"),clear])
+                      add(trigger(h,"on",["unavailable","unknown"],"lost"+str(j)),[cond(low),arm])
+                      t={"trigger":"template","id":"filled"+str(j),"value_template":"{{ is_state('"+flag+"','on') and is_state('"+h+"','off') and ("+ok+") }}","for":"00:00:10"}
+                      checks=[state(flag,"on"),state(h,"off"),cond(ok)]
+                      run=auto("humidifier.turn_on",h)
+                      add(t,checks+[run,{"wait_template":"{{ is_state('"+h+"','on') }}","timeout":"00:00:30","continue_on_timeout":False},clear])
+                  return {"id":aid,"alias":alias,"description":"해담이방·하늘이방은 수위 10% 이하에서 정지하고 15% 이상으로 보충되면, 안방은 empty에서 normal 또는 full로 바뀌면 재가동합니다. 수위 갱신 지연 90초 허용, 보충 10초 유지, HA 수동 종료 제외. 전원만 켜며 습도와 모드는 변경하지 않습니다.","mode":"parallel","max":24,"triggers":triggers,"conditions":[],"actions":[{"choose":choices}]}
+              stage="precheck"
+              try:api(path);raise ValueError()
+              except urllib.error.HTTPError as er:assert er.code==404
+              flags=[]
+              for j,(h,s) in enumerate(pairs):
+                  stage="flag"+str(j)
+                  helper="humidifier_refill_"+h.split(".")[1].split("_")[2]
+                  flag="input_boolean."+helper
+                  label=names[j]+" 가습기 물 보충 대기"
+                  if flag not in states:
+                      obj=ws("input_boolean/create",name=helper,icon="mdi:water-alert-outline")
+                      assert obj and obj["id"]==helper
+                      assert ws("input_boolean/update",input_boolean_id=helper,name=label) is not None
+                  else:assert states[flag]["attributes"]["friendly_name"]==label
+                  assert api("/api/states/"+flag)["state"]=="off"
+                  flags.append(flag)
+              stage="config"
+              cfg=create_cfg(flags)
+              out["flags"]=flags
+              out["before"]=[states[h]["state"] for h,s in pairs]
+              out["cat"]=cat
+              api(path,cfg)
+              stage="locate"
+              for _ in range(12):
+                  ent=next((x["entity_id"] for x in api("/api/states") if x["entity_id"].startswith("automation.") and x["attributes"].get("id")==aid),None)
+                  if ent:break
+                  time.sleep(1)
+              assert ent
+              stage="category"
+              out["ent"]=ent
+              res=ws("config/entity_registry/update",entity_id=ent,categories={"automation":cat})
+              entry=ws("config/entity_registry/get",entity_id=ent)
+              out["category_ok"]=entry.get("categories",{}).get("automation")==cat
+              out["active"]=api("/api/states/"+ent)["state"]
+              out["same"]=api(path)==cfg
+              out["after"]=[api("/api/states/"+h)["state"] for h,s in pairs]
+              out['tests']=[]
+              stage="tests"
+              for j,(h,s) in enumerate(pairs):
+                  checks=cfg["actions"][0]["choose"][4*j+3]["sequence"]
+                  ok=checks[2]["value_template"]
+                  low=cfg["actions"][0]["choose"][4*j]["sequence"][0]["else"][2]["value_template"]
+                  vals=(["empty","normal","full","unavailable","unknown"] if j==2 else ["0","7.5","10","10.833","15","104.167","unknown","unavailable"])
+                  terms=[]
+                  for expression in [low,ok]:
+                      for v in vals:
+                          terms.append("("+expression[2:-2].replace("states('"+s+"')",repr(v)).replace("is_state('"+s+"', 'empty')",repr(v)+" == 'empty'")+") | int")
+                  out['tests'].append(api("/api/template",{"template":"{{ ["+",".join(terms)+"] }}"}))
+              w.close()
+              send(out)
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
