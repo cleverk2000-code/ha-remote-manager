@@ -1,0 +1,34 @@
+name: Read Y700 readiness for TTS
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-supertonic-readiness-20261230.yml']
+permissions: {}
+jobs:
+  probe:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+        run: |
+          python3 -u - <<'PY'
+          import datetime,json,os,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          try:
+              now=datetime.datetime.now(datetime.timezone.utc)
+              assert datetime.datetime(2026,12,30,14,36,tzinfo=datetime.timezone.utc)<now<datetime.datetime(2026,12,30,15,12,tzinfo=datetime.timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*a,**k):return None
+              op=urllib.request.build_opener(NoRedirect())
+              req=urllib.request.Request("https://"+u.netloc+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+              with op.open(req,timeout=30) as res: st=json.load(res)["service_response"]
+              assert st.get("hardware_serial")==json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"] and st.get("model")=="TB320FC"
+              print("Y700_CONNECTED_VERIFIED",st.get("slideshow"))
+          except Exception as e: print("Y700_STATUS_ERROR",type(e).__name__,getattr(e,"code",None));raise SystemExit(1)
+          PY
