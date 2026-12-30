@@ -1,0 +1,198 @@
+name: Install washer measured card and zero-watt hold
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dwains-washer-power-20261230.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: |
+          git clone --depth 1 https://github.com/cleverk2000-code/dwains-lovelace-the-more.git source
+          test "$(git -C source rev-parse HEAD)" = "d4ea64dd9d678f82da5e13e89f1da733937d60a1"
+          node source/scripts/test-washer-power.cjs
+          node --check source/custom_components/dwains_more/js/dwains-dashboard.js
+          node source/scripts/test-room-aqi-title.cjs
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import copy,datetime,subprocess
+          now=datetime.datetime.now(datetime.timezone.utc)
+          assert datetime.datetime(2026,12,30,11,7,tzinfo=datetime.timezone.utc)<=now<datetime.datetime(2026,12,30,11,33,tzinfo=datetime.timezone.utc)
+          raw_id="switch.setaggi_switch"; power="sensor.setaggi_power"; new="switch.setagsil_washer_power_active"; area="setagsil"
+          original=ws("dwains_more/configuration/get")
+          assert original.get("installed_version")=="3.12.8"
+          manager=api("/api/dwain_addon/layout")
+          assert manager.get("target")=="dwains_more" and not manager.get("pending")
+          regs=ws("config/entity_registry/list"); devs=ws("config/device_registry/list")
+          rr=next(x for x in regs if x["entity_id"]==raw_id); pp=next(x for x in regs if x["entity_id"]==power)
+          assert rr["device_id"]==pp["device_id"] and rr.get("platform")==pp.get("platform")=="mqtt"
+          device=next(x for x in devs if x["id"]==rr["device_id"])
+          assert device.get("name_by_user")=="세탁기" or device.get("name")=="세탁기"
+          assert device.get("area_id") in (None,area)
+          assert api("/api/states/"+power)["attributes"].get("unit_of_measurement")=="W"
+          physical_initial=api("/api/states/"+raw_id)["state"]
+          assert new not in {x["entity_id"] for x in regs}
+          target="d4ea64dd9d678f82da5e13e89f1da733937d60a1"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          source=open("source/custom_components/dwains_more/js/dwains-dashboard.js","rb").read()
+          assert served==source
+          assert b"dwains-more-0756525c.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-0756525c.js")==served
+          api("/api/services/dwains_more/reload",{})
+          print("SOURCE_AND_SERVED_BUNDLE_IDENTICAL",hashlib.sha256(served).hexdigest(),flush=True)
+          # State-only Jinja tests on HA; no physical switch calls.
+          state="{% set w = states('sensor.setaggi_power') | float(-1) %}\n{% set was_on = this is defined and this.state == 'on' %}\n{% set zero_age = as_timestamp(now()) - as_timestamp(states.sensor.setaggi_power.last_changed, 0) if w == 0 else 0 %}\n{{ is_state('switch.setaggi_switch','on') and (w >= 3 or (was_on and (w > 0 or (w == 0 and zero_age < 300)))) }}"
+          avail="{{ is_state('switch.setaggi_switch','off') or (is_state('switch.setaggi_switch','on') and is_number(states('sensor.setaggi_power')) and states('sensor.setaggi_power')|float(-1) >= 0) }}"
+          def render(t):return raw("/api/template",{"template":t}).decode().strip().lower()
+          logic="{{ relay and (w >= 3 or (was_on and (w > 0 or (w == 0 and zero_age < 300)))) }}"
+          for on,watt,was,elapsed,expected in [(True,3,False,0,True),(True,2.9,False,0,False),(True,0,True,60,True),(True,0,True,299,True),(True,0,True,300,False),(True,0.5,True,900,True),(False,10,True,0,False)]:
+              prefix="{% set relay = "+str(on).lower()+" %}{% set w = "+str(watt)+" %}{% set was_on = "+str(was).lower()+" %}{% set zero_age = "+str(elapsed)+" %}"
+              assert render(prefix+logic)==str(expected).lower()
+          assert render(avail) in ("true","false")
+          assert render(state) in ("true","false")
+          print("HA_JINJA_THRESHOLD_CASES_VERIFIED",flush=True)
+          flow=api("/api/config/config_entries/flow",{"handler":"template","show_advanced_options":True})
+          assert flow["type"]=="menu" and "switch" in flow["menu_options"]
+          path="/api/config/config_entries/flow/"+flow["flow_id"]
+          flow=api(path,{"next_step_id":"switch"})
+          assert flow["type"]=="form" and flow["step_id"]=="switch"
+          assert {"name","value_template","turn_on","turn_off","additional_options"}<={x["name"] for x in flow["data_schema"]}
+          def command(service,e):return {"action":service,"target":{"entity_id":e}}
+          created=api(path,{"name":"세탁기","value_template":state,"turn_on":[command("switch.turn_on",raw_id)],"turn_off":[command("switch.turn_off",raw_id)],"additional_options":{"availability":avail}})
+          assert created["type"]=="create_entry",str({k:created.get(k) for k in ("type","errors","step_id")})
+          entry=created["result"]["entry_id"]
+          for _ in range(20):
+              match=[r for r in ws("config/entity_registry/list") if r.get("config_entry_id")==entry and r["entity_id"].startswith("switch.")]
+              if len(match)==1:break
+              time.sleep(1)
+          else:raise RuntimeError("Template switch registry missing")
+          ws("config/entity_registry/update",entity_id=match[0]["entity_id"],new_entity_id=new,area_id=area,icon="mdi:power-plug",name="세탁기")
+          ws("config/device_registry/update",device_id=device["id"],area_id=area)
+          for _ in range(20):
+              try: current=api("/api/states/"+new);break
+              except urllib.error.HTTPError:time.sleep(1)
+          else:raise RuntimeError("Template switch missing")
+          assert current["state"] in ("on","off","unavailable","unknown")
+          card={"type":"custom:ddmore-dual-plug-card","entity":new,"relay":raw_id,"power_sensor":power,"name":"세탁기"}
+          result=ws("dwains_more/edit_entity_card",entityId=new,cardData=json.dumps(card,ensure_ascii=False))
+          assert result["card"]==card
+          initial_food=original["entities"]["switch.setagsil_plug_power_active"]
+          patch={raw_id:{"excluded":True,"hidden_in_area":True},power:{"hidden_in_area":True},new:{"hidden_in_area":False,"excluded":False,"disabled":False,"hidden":False,"friendly_name":"세탁기","sort_order":int(initial_food.get("sort_order",2))+1}}
+          for k in ("col_span","row_span","col_span_lg","row_span_lg","col_span_xl","row_span_xl"):
+              if k in initial_food:patch[new][k]=initial_food[k]
+          snap=api("/api/dwain_addon/layout")
+          assert snap["target"]=="dwains_more" and not snap.get("pending")
+          req={"revision":snap["revision"],"patch":{"entities":patch}}
+          preview=api("/api/dwain_addon/layout",{"action":"preview",**req});assert "error" not in preview
+          applied=api("/api/dwain_addon/layout",{"action":"apply",**req});assert "error" not in applied
+          final=ws("dwains_more/configuration/get")
+          assert final["area_cards"]==original["area_cards"]
+          assert final["entities"][raw_id]["excluded"] is True and final["entities"][power]["hidden_in_area"] is True
+          assert final["entities"][new]["custom_card"] is True and final["entities"][new]["hidden_in_area"] is False
+          assert final["entity_cards"][new]==card
+          assert all(final["entity_cards"].get(k)==v for k,v in original["entity_cards"].items())
+          assert all(final["entities"].get(k)==v for k,v in original["entities"].items() if k not in patch)
+          observed={r["entity_id"]:r for r in ws("config/entity_registry/list")}
+          assert observed[new]["area_id"]==area
+          final_relay=api("/api/states/"+raw_id)["state"]
+          print("WASHER_CARD_APPLIED",api("/api/states/"+new)["state"],"watts",api("/api/states/"+power)["state"],"physical_before_after",physical_initial,final_relay,flush=True)
+          w.close()
+          PY
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-washer.cjs <<'JS'
+          const {chromium}=require('playwright'),assert=require('node:assert/strict');
+          (async()=>{
+            const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();
+            assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+            const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+            try{
+              const context=await browser.newContext({viewport:{width:390,height:844}});
+              await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+              const page=await context.newPage();
+              await page.goto(base.origin+'/dwains-more/home#setagsil',{waitUntil:'domcontentloaded',timeout:60000});
+              await page.waitForFunction(()=>[...document.querySelectorAll('body *')].length>0);
+              const cards=page.locator('ddmore-dual-plug-card,ddmore-dual-plug-card-ddfix');
+              await cards.first().waitFor({state:'attached',timeout:55000});
+              const result=await cards.evaluateAll(els=>els.map(el=>({entity:el._config?.entity,relay:el._config?.relay,power:el._config?.power_sensor,label:el.shadowRoot?.querySelector('.name')?.textContent,usage:el.shadowRoot?.querySelector('.usage')?.dataset.state,physical:el.shadowRoot?.querySelector('.relay')?.dataset.state,actualUsage:el.hass?.states?.[el._config?.entity]?.state,actualRelay:el.hass?.states?.[el._config?.relay]?.state})));
+              const washer=result.find(c=>c.entity==='switch.setagsil_washer_power_active');
+              const food=result.find(c=>c.entity==='switch.setagsil_plug_power_active');
+              assert(washer&&food);
+              assert.equal(washer.relay,'switch.setaggi_switch');assert.equal(washer.power,'sensor.setaggi_power');assert.equal(washer.label,'세탁기');
+              assert.equal(washer.usage,washer.actualUsage==='unknown'?'unavailable':washer.actualUsage);
+              assert.equal(washer.physical,washer.actualRelay==='unknown'?'unavailable':washer.actualRelay);
+              console.log('WASHER_AND_FOOD_ROOM_CARDS_VERIFIED',washer.usage,washer.physical);
+            }finally{await browser.close()}
+          })().catch(e=>{console.log(e.message);process.exitCode=1});
+          JS
+          node verify-washer.cjs
