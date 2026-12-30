@@ -1,0 +1,98 @@
+name: Return mode diagnosis and confirmation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/one-time-return-mode-verify-20261230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              stage="read_states"
+              ss={s["entity_id"]:s for s in api("/api/states")}
+              def ids(obj):
+                  if isinstance(obj,dict):
+                      for k,v in obj.items():
+                          if k=="entity_id":
+                              for e in ([v] if isinstance(v,str) else v if isinstance(v,list) else []):
+                                  if isinstance(e,str):yield e
+                          else:yield from ids(v)
+                  elif isinstance(obj,list):
+                      for p in obj:yield from ids(p)
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              candidates={e for e in ids(ts) if e.startswith("switch.") and e in ss}
+              e0="switch.bogdo_oeculmodeuseuwici"
+              print("EXACT_EXPECTED_TRIGGER_FOUND",e0 in candidates)
+              print("TRIGGER_SWITCH_COUNT",len(candidates))
+              def match(e):
+                  n=str(ss[e].get("attributes",{}).get("friendly_name",""))
+                  return "외출" in n or "oecul" in e or "away" in e
+              candidates={e for e in candidates if match(e)}
+              print("AWAY_TRIGGER_MATCH_COUNT",len(candidates))
+              assert len(candidates)==1
+              e=candidates.pop()
+              active="input_boolean.away_active";processing="input_boolean.away_processing"
+              print("HELPER_ENTITIES_PRESENT",active in ss,processing in ss)
+              assert active in ss and processing in ss
+              s,a,p=(ss[x]["state"] for x in (e,active,processing))
+              assert all(x in ("on","off") for x in (s,a,p)), "unavailable"
+              print("PRECHECK_VALID")
+              # Inspect only the gating predicates, not downstream heating actions.
+              guard=cfg.get("conditions",cfg.get("condition",[]))
+              actions=cfg.get("actions",cfg.get("action",[]))
+              ret=actions[6] if len(actions)>6 and isinstance(actions[6],dict) else {}
+              gate=ret.get("if",[])
+              gating=json.dumps([guard,gate],ensure_ascii=False).lower()
+              print("RETURN_GATE_REFERENCES_CLIMATE",bool(any(x in gating for x in ("climate.","heating","난방","temperature","preset_mode"))))
+              stage="return_switch"
+              if s=="on":
+                  api("/api/services/switch/turn_off",{"entity_id":e})
+                  print("RETURN_SWITCH_REQUEST_SENT")
+              else:
+                  print("RETURN_SWITCH_ALREADY_OFF")
+              def state(e): return api("/api/states/"+e)["state"]
+              stage="verify"
+              deadline=time.monotonic()+210
+              while time.monotonic()<deadline:
+                  if state(e)==state(active)==state(processing)=="off":
+                      time.sleep(5)
+                      if state(e)==state(active)==state(processing)=="off":
+                          print("RETURN_MODE_CONFIRMED")
+                          break
+                  time.sleep(4)
+              else:
+                  print("SWITCH_OFF_CONFIRMED",state(e)=="off")
+                  print("AWAY_HELPER_CLEARED",state(active)=="off")
+                  print("PROCESSING_CLEARED",state(processing)=="off")
+                  raise RuntimeError("confirmation timeout")
+          except urllib.error.HTTPError as ex:
+              print("FAILED_STAGE",stage,"HTTP",ex.code)
+              raise SystemExit(1)
+          except Exception as ex:
+              print("FAILED_STAGE",stage,type(ex).__name__)
+              raise SystemExit(1)
+          PY
