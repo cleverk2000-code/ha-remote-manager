@@ -1,0 +1,84 @@
+name: Resolve authorized return event
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/return-mode-event-20261230.yml']
+permissions: {}
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,re
+          from urllib.parse import urlsplit,quote
+          from datetime import datetime,timezone
+          stage="guard"
+          try:
+              assert datetime(2026,12,30,0,0,tzinfo=timezone.utc)<=datetime.now(timezone.utc)<datetime(2026,12,30,3,0,tzinfo=timezone.utc)
+              u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip();assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+              base="https://"+u.netloc
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): return None
+              opener=urllib.request.build_opener(NoRedirect())
+              def api(p,payload=None):
+                  req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+                  with opener.open(req,timeout=30) as r: return json.loads(r.read())
+              stage="read_config"
+              cfg=api("/api/config/automation/config/1794581479489")
+              ts=cfg.get("triggers",cfg.get("trigger",[]))
+              acts=cfg.get("actions",cfg.get("action",[]))
+              ret=acts[6].get("if",[]) if len(acts)>6 and isinstance(acts[6],dict) else []
+              gate=json.dumps(ret,ensure_ascii=False).lower()
+              active="input_boolean.away_active";processing="input_boolean.away_processing"
+              def state(e):return api("/api/states/"+e)["state"]
+              a,p=state(active),state(processing)
+              assert a in ("on","off") and p in ("on","off")
+              print("RETURN_GATE_REFERENCES_CLIMATE",any(x in gate for x in ("climate.","heating","난방","temperature","preset_mode")))
+              if a==p=="off":print("RETURN_MODE_CONFIRMED_ALREADY");raise SystemExit(0)
+              assert p=="off"
+              def returnlike(s):
+                  s=str(s).casefold()
+                  return bool(re.search(r"(^|[^a-z])(return|arrive|arrival|arrived|come_home|go_home|home_mode|home|away_off|away_end|away_release|away_disable|away_cancel|귀가|해제)($|[^a-z])",s)) and not any(x in s for x in ("homeassistant","away_on","depart","leave","departure"))
+              candidates=[]
+              for t in ts:
+                  if not isinstance(t,dict) or t.get("trigger",t.get("platform"))!="event":continue
+                  typ=t.get("event_type"); tid=t.get("id",""); data=t.get("event_data",{})
+                  if not isinstance(typ,str) or not isinstance(data,dict):continue
+                  # Choose explicit, uniquely return-named configured event rather than toggling an unrelated entity.
+                  flag=returnlike(tid) or returnlike(typ) or any(returnlike(v) for v in data.values() if isinstance(v,str))
+                  print("EVENT_CLASSIFICATION",bool(returnlike(tid)),bool(returnlike(typ)),bool(any(returnlike(v) for v in data.values() if isinstance(v,str))),len(data),str(tid).lower() in gate if tid else False)
+                  if flag:candidates.append((typ,data,tid))
+              print("RETURN_EVENT_CANDIDATES",len(candidates))
+              if len(candidates)!=1:
+                  # Classify safe names for further diagnosis, without exposing event data values or household identifiers.
+                  for t in ts:
+                      if isinstance(t,dict):
+                          tid=str(t.get("id",""))
+                          typ=str(t.get("event_type",""))
+                          print("TRIGGER_GENERIC_LABEL",tid if re.fullmatch(r"[a-z_]{1,40}",tid) else "other",typ if re.fullmatch(r"[a-z_]{1,40}",typ) else "other")
+                  raise RuntimeError("return event not unique")
+              typ,data,tid=candidates[0]
+              stage="fire_return_event"
+              assert re.fullmatch(r"[A-Za-z0-9_.]+",typ) and len(typ)<100
+              api("/api/events/"+quote(typ,safe=""),data)
+              print("RETURN_EVENT_SENT")
+              stage="verify"
+              deadline=time.monotonic()+180
+              while time.monotonic()<deadline:
+                  if state(active)==state(processing)=="off":
+                      time.sleep(5)
+                      if state(active)==state(processing)=="off":print("RETURN_MODE_CONFIRMED");break
+                  time.sleep(4)
+              else:
+                  print("AWAY_HELPER_CLEARED",state(active)=="off")
+                  print("PROCESSING_CLEARED",state(processing)=="off")
+                  raise RuntimeError("confirmation timeout")
+          except urllib.error.HTTPError as ex:print("FAILED_STAGE",stage,"HTTP",ex.code);raise SystemExit(1)
+          except Exception as ex:print("FAILED_STAGE",stage,type(ex).__name__);raise SystemExit(1)
+          PY
