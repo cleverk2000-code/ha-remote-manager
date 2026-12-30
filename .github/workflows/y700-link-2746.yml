@@ -1,0 +1,60 @@
+name: Check Y700 update prerequisites
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-link-2746.yml']
+permissions:
+  contents: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Read-only eligibility check
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+        run: |
+          python3 -u - <<'PY'
+          import hashlib,io,json,os,re,sys,time,urllib.request,urllib.error,zipfile
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          def main():
+              origin=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and origin.scheme=="https" and origin.hostname and not (origin.username or origin.password or origin.query or origin.fragment) and origin.path in ("","/")
+              root="https://"+origin.netloc
+              expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+              op=urllib.request.build_opener(NoRedirect())
+              def ha(service,payload,timeout=35):
+                  req=urllib.request.Request(root+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=timeout) as res:
+                      return json.load(res)["service_response"]
+              def status():
+                  st=ha("status",{})
+                  assert st.get("hardware_serial")==expected and st.get("model")=="TB320FC","Unexpected device"
+                  return st["slideshow"]
+              def eligible():
+                  # Supplement explicit return confirmation with current HA status, veto a contrary fresh report.
+                  template="""{% set d=states.device_tracker.sm_s938n %}
+                  {% set contrary=d is not none and d.state not in ['unknown','unavailable','home'] and not d.attributes.get('restored',false) and 0 <= as_timestamp(now()) - as_timestamp(d.last_updated,0) < 1200 and (d.attributes.get('gps_accuracy',9999)|float(9999)) <= 100 %}
+                  {% if not contrary and is_state('input_boolean.away_active','off') and is_state('input_boolean.away_processing','off') %}PASS{% else %}HOLD{% endif %}"""
+                  req=urllib.request.Request(root+"/api/template",data=json.dumps({"template":template}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                  with op.open(req,timeout=20) as res:
+                      return res.read().decode().strip()
+              dev=ha("devices",{})["devices"]
+              print("ADB_COUNTS",[(s,len(re.findall(r"\s"+s+r"\b",dev))) for s in ["device","offline","unauthorized"]],"EMPTY",not dev.strip())
+              try:
+                  value=status()
+                  if re.fullmatch(r"versionName=\d+\.\d+\.\d+",value):print(value)
+              except urllib.error.HTTPError as e:
+                  body=e.read().decode(errors="ignore").lower()
+                  print("STATE",e.code,[x for x in ["not paired","closed","timeout","refused","mismatch","offline","unauthorized"] if x in body])
+          try:main()
+          except Exception as e:print(type(e).__name__,getattr(e,"code",None))
+          PY
