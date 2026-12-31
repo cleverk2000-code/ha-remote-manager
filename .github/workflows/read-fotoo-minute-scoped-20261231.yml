@@ -34,7 +34,7 @@ jobs:
               with m.HTTP.open(auth,timeout=12) as r: token=json.load(r).get("token","")
               tty=websocket.create_connection(h.origin.replace("https://","wss://",1)+root+"/ws",origin=h.origin,cookie=cookie,subprotocols=["tty"],timeout=25,redirect_limit=0)
               tty.send_binary(json.dumps({"AuthToken":token,"columns":1024,"rows":40}).encode())
-              tty.send_binary(b'0for x in sqlite3 python3 python openssl node docker jq sha256sum base64; do command -v "$x" >/dev/null && printf "FOTOOCAP %s\\n" "$x"; done; printf "FOTOOSINGLE_%s\\n" DONE\r')
+              tty.send_binary(b'0command -v sqlite3 >/dev/null && printf "FOTOO_%s\\n" SQL; command -v openssl >/dev/null && printf "FOTOO_%s\\n" SSL; command -v jq >/dev/null && printf "FOTOO_%s\\n" JQ; command -v docker >/dev/null && printf "FOTOO_%s\\n" DOCKER; command -v python3 >/dev/null && printf "FOTOO_%s\\n" PY; printf "FOTOOSINGLE_%s\\n" DONE\r')
               buf=""
               for _ in range(200):
                   v=tty.recv()
@@ -42,7 +42,7 @@ jobs:
                       buf+=v[1:].decode(errors="replace")
                       if "FOTOOSINGLE_DONE" in buf: break
               buf=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]","",buf).replace("\r","")
-              print("CAPS",sorted(set(re.findall(r"FOTOOCAP (sqlite3|python3|python|openssl|node|docker|jq|sha256sum|base64)\b",buf))),flush=True)
+              print("CAPS",sorted(set(re.findall(r"FOTOO_(?:SQL|SSL|JQ|DOCKER|PY)",buf))),"len",len(buf),flush=True)
           finally:
               if tty: tty.close()
               h.close()
