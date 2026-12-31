@@ -1,0 +1,61 @@
+name: Read LG ThinQ dryer operating state entities
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dryer-thinq-status-inspect-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          reg=ws("config/entity_registry/list"); dev=ws("config/device_registry/list"); states={x["entity_id"]:x for x in ws("get_states")}
+          candidates=[x for x in dev if any(k in str(x.get("name",""))+" "+str(x.get("name_by_user",""))+" "+str(x.get("model","")) for k in ("건조기","Dryer","dryer","DRYER"))]
+          for d in candidates:
+              print("DRYER_DEVICE",d.get("name"),d.get("name_by_user"),d.get("model"))
+              for r in reg:
+                  if r.get("device_id")!=d["id"]:continue
+                  e=r["entity_id"];s=states.get(e,{})
+                  a=s.get("attributes",{})
+                  out={k:a[k] for k in ("device_class","options","friendly_name","unit_of_measurement") if k in a}
+                  print("DRYER_ENTITY",e,r.get("platform"),r.get("disabled_by"),s.get("state"),json.dumps(out,ensure_ascii=False))
+          assert candidates
+          c=ws("dwains_more/configuration/get")
+          print("GROUP",json.dumps(c["area_cards"]["setagsil"]["zz-dwain-laundry-running.yaml"],ensure_ascii=False))
+          w.close()
+          PY
