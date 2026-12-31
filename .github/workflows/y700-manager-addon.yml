@@ -1,0 +1,124 @@
+name: Y700 y700-manager-addon
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-manager-addon.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result) if isinstance(result,dict) else result
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  def post(endpoint,data,timeout=150):
+                      sock.settimeout(timeout+15)
+                      return call("supervisor/api",endpoint=endpoint,method="post",data=data,timeout=timeout)
+                  url="https://github.com/cleverk2000-code/Esp32-chatbot"
+                  def listing():
+                      st=supervisor("/store")
+                      names=[r["slug"] for r in st["repositories"] if r.get("source","").rstrip("/").lower()==url.lower()]
+                      return [a["slug"] for a in st.get("addons",st.get("apps",[])) if a["slug"] in [n+"_y700_manager" for n in names]],names
+                  found,names=listing()
+                  if not names:
+                      print("ADDING_MANAGER_STORE")
+                      post("/store/repositories",{"repository":url})
+                  if not found:
+                      print("REFRESHING_MANAGER_STORE")
+                      post("/store/reload",{})
+                  found,names=listing()
+                  assert len(found)==1, "manager unavailable"
+                  slug=found[0]
+                  print("MANAGER_STORE_READY",slug)
+                  if not any(a["slug"]==slug for a in supervisor("/addons")["addons"]):
+                      print("INSTALLING_MANAGER_ADDON")
+                      post("/store/addons/"+slug+"/install",{},300)
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info.get("version")=="1.0.0"
+                  if info["state"]!="started":
+                      post("/addons/"+slug+"/start",{})
+                  if not info.get("ingress_panel"):
+                      post("/addons/"+slug+"/options",{"ingress_panel":True})
+                  time.sleep(4)
+                  info=supervisor("/addons/"+slug+"/info")
+                  assert info["state"]=="started" and info["ingress"]
+                  path,cookie=connect_ingress(slug,info)
+                  assert b"Y700 Manager" in admin(path,cookie,"")
+                  print("MANAGER_INGRESS_READY")
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              if isinstance(exc,RuntimeError):print("REQUEST_ERROR",str(exc)[:65])
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
+
