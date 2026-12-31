@@ -1,0 +1,110 @@
+name: Verify production Y700 stereo after signed update
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-normal-stereo-2752.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - name: Confirm selected route and stereo evidence with no test playback
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import datetime as dt,json,os,re,time,urllib.request as h,urllib.parse as u,websocket
+          class NoRedirect(h.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          def main():
+              now=dt.datetime.now(dt.timezone.utc)
+              event=json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+              if abs((now-dt.datetime.fromisoformat(event["head_commit"]["timestamp"])).total_seconds())>900: raise ValueError("stale")
+              base=u.urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+              if not(token and base.scheme=="https" and base.hostname and not(base.username or base.password or base.query or base.fragment) and base.path in ("","/")):raise ValueError("origin")
+              root="https://"+base.netloc; op=h.build_opener(NoRedirect())
+              def service(name,obj):
+                  req=h.Request(root+"/api/services/y700adb/"+name+"?return_response",data=json.dumps(obj).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                  with op.open(req,timeout=24) as res:return json.load(res)["service_response"]
+              data=service("status",{})
+              if data.get("model")!="TB320FC" or data.get("slideshow","").strip()!="versionName=2.7.52":raise RuntimeError("not expected installed version")
+              print("EXACT_2_7_52_INSTALLED")
+              sock=websocket.create_connection("wss://"+base.netloc+"/api/websocket",timeout=24,redirect_limit=0)
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok"
+                  serial=0
+                  def call(typ,**kw):
+                      nonlocal serial
+                      serial+=1;sock.send(json.dumps(dict(type=typ,id=serial,**kw)))
+                      reply=json.loads(sock.recv())
+                      if reply.get("id")!=serial or not reply.get("success"):raise RuntimeError("manager API")
+                      return reply["result"]
+                  def sv(endpoint,method="get"):
+                      ans=call("supervisor/api",endpoint=endpoint,method=method,timeout=20)
+                      return ans.get("data",ans)
+                  slug="53652749_y700_manager"
+                  info=sv("/addons/"+slug+"/info")
+                  assert info.get("state")=="started"
+                  path=info.get("ingress_entry","").rstrip("/")+"/"
+                  assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path)
+                  try: session=call("hassio/ingress/session",slug=slug)["session"]
+                  except RuntimeError:session=sv("/ingress/session","post")["session"]
+                  assert re.fullmatch(r"[A-Za-z0-9_.~-]+",session)
+                  def manage(opname):
+                      req=h.Request(root+path+"command",data=json.dumps({"op":opname}).encode(),headers={"Cookie":"ingress_session="+session,"Content-Type":"application/json","X-Y700":"1"})
+                      with op.open(req,timeout=16) as res:return json.load(res)
+                  def read():
+                      t=manage("status")
+                      assert t.get("version")=="2.7.52" and t.get("manager")=="1.0.0" and t.get("result")=="ok"
+                      return t
+                  def snap(label):
+                      t=read()
+                      status="beam" if t.get("micPath")=="beamform" else ("mono" if t.get("micPath") in ("mono_ns","legacy") else "pending")
+                      print("ROUTE",label,"saved",t.get("micSaved")=="beamform","actual",status,"frames",int(t.get("micFrames",0)),"distinct",bool(t.get("micPairDifferent")),"voice",bool(t.get("voice")),flush=True)
+                      return t
+                  # Selection already applied on-device; never change unrelated preferences.
+                  baseinfo=snap("initial")
+                  assert baseinfo.get("micSaved")=="beamform" and not baseinfo.get("paused")
+                  keys=("gain","sensitivity","engine","rate","speaker","fade","micSaved")
+                  def observe(phase):
+                      final=None
+                      for wait in (4,7,10):
+                          time.sleep(wait)
+                          final=snap(phase)
+                          if final.get("micPath")=="beamform" and final.get("micFrames",0)>=600 and final.get("micPairDifferent"):break
+                      return final
+                  first=observe("before_restart")
+                  assert manage("restart").get("result")=="restarting"
+                  final=observe("after_restart")
+                  intact=all(baseinfo.get(k)==final.get(k) for k in keys)
+                  print("SAVED_PREFERENCES_INTACT",intact)
+                  print("SERVICE_FLAGS",bool(final.get("voice")),bool(final.get("motion")),bool(final.get("frame")))
+                  def geometry():
+                      try:
+                          txt=service("logcat",{"lines":1000}).get("log","")
+                          for l in txt.splitlines():
+                              if "Y700AFE" not in l:continue
+                              match=re.search(r'AFE_(?:GEOMETRY|PAIR_DIFFERENT|ROUTE_READY|START_RETRY|FALLBACK|STREAM_STABLE)[\w =:.-]{0,280}',l)
+                              if match:print("MIC_METADATA",match.group(0))
+                      except Exception:print("MIC_METADATA_UNAVAILABLE")
+                  geometry()
+                  assert intact and final.get("voice") and final.get("motion") and final.get("frame")
+                  if first.get("micPath")=="beamform" and final.get("micPath")=="beamform" and final.get("micFrames",0)>=600:print("PRODUCTION_ROUTE_AND_RESTART_OK")
+                  else:print("STEREO_NOT_CONFIRMED_OR_MONO_FALLBACK")
+                  if final.get("micPairDifferent"):print("POST_RESTART_NONCOLLINEAR_PCM_CONFIRMED")
+                  else:print("PCM_DIFFERENCE_UNCONFIRMED")
+              finally:sock.close()
+          try:main()
+          except Exception as e:
+              import traceback
+              print("VALIDATION_NOT_COMPLETE",type(e).__name__,"line",traceback.extract_tb(e.__traceback__)[-1].lineno);raise SystemExit(1)
+          PY
