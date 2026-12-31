@@ -1,0 +1,144 @@
+name: Align all saved dashboard kitchen-light labels
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ha-kitchen-dashboard-names-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  apply:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import datetime,os,json,copy,re,urllib.request,urllib.error,websocket
+          from urllib.parse import urlsplit
+          now=datetime.datetime.now(datetime.timezone.utc)
+          assert datetime.datetime(2026,12,31,0,4,tzinfo=datetime.timezone.utc)<=now<datetime.datetime(2026,12,31,1,0,tzinfo=datetime.timezone.utc)
+          u=urlsplit(os.environ["HA_URL"].strip());token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(path,body=None):
+              req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=40) as r:return json.load(r)
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=60,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token}));assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**kw):
+              global seq
+              seq+=1;w.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"):raise RuntimeError(kind+" "+str(d.get("error",{}).get("code","error")))
+                      return d.get("result")
+          names={f"light.bestin_light_1_{i}":n for i,n in enumerate(["싱크대","인덕션","식탁"])}
+          norm=lambda s:re.sub(r"[\s_-]+","",str(s or ""))
+          labels=lambda eid:{"조명"+str(list(names).index(eid)+1),"주방조명"+str(list(names).index(eid)+1),"BESTINLights주방조명"+str(list(names).index(eid)+1)}
+          def change(obj,room=False):
+              if isinstance(obj,list):
+                  return sum(change(x,room) for x in obj)
+              if not isinstance(obj,dict):return 0
+              room=room or str(obj.get("title","")).strip() in ("주방","주방 조명","주방조명")
+              count=0
+              eid=obj.get("entity")
+              if isinstance(eid,str) and eid in names:
+                  for key in ("name","title","friendly_name"):
+                      val=obj.get(key)
+                      if isinstance(val,str) and norm(val) in labels(eid):
+                          obj[key]=names[eid] if room or norm(val).startswith("조명") else "주방 "+names[eid]
+                          count+=1
+              for k,v in list(obj.items()):
+                  if isinstance(v,(dict,list)):count+=change(v,room)
+              return count
+          def refs(obj):
+              if isinstance(obj,dict):
+                  if isinstance(obj.get("entity"),str) and obj["entity"] in names:yield (obj["entity"],obj.get("name") or obj.get("title"))
+                  for v in obj.values():yield from refs(v)
+              elif isinstance(obj,list):
+                  for v in obj:yield from refs(v)
+          try:
+              before=ws("dwains_more/configuration/get")
+              snap=api("/api/dwain_addon/layout")
+              assert snap["target"]=="dwains_more" and not snap.get("pending")
+              reg={e["entity_id"]:e for e in ws("config/entity_registry/list")}
+              assert all(reg[e]["name"]=="주방 "+n and reg[e]["platform"]=="bestin" for e,n in names.items())
+              planned=[]
+              for kind,page in (("area_cards","areas"),("device_cards","devices")):
+                  for area,files in before.get(kind,{}).items():
+                      if not isinstance(files,dict):continue
+                      for filename,original in files.items():
+                          if not isinstance(original,dict):continue
+                          new=copy.deepcopy(original)
+                          count=change(new,area=="jubang")
+                          if count:
+                              assert filename.endswith(".yaml") and re.fullmatch(r"[a-zA-Z0-9_.-]+",filename)
+                              assert all(k in new for k in ("position","col_span","row_span","col_span_lg","row_span_lg","col_span_xl","row_span_xl"))
+                              planned.append((kind,page,area,filename,original,new,count))
+                              print("DWAIN_CARD_PLAN",kind,area,filename,count,list(refs(new)))
+              # The configuration override wins over the HA registry in all dynamic cards and popups.
+              patch={eid:{"friendly_name":"주방 "+name} for eid,name in names.items()}
+              assert any(p[2]=="jubang" for p in planned) or all(any(eid==i and n==names[eid] for i,n in refs(before.get("area_cards",{}).get("jubang",{}))) for eid in names)
+              req={"revision":snap["revision"],"patch":{"entities":patch}}
+              preview=api("/api/dwain_addon/layout",{"action":"preview",**req});assert "error" not in preview
+              dashboards=ws("lovelace/dashboards/list")
+              plans=[]
+              for d in dashboards:
+                  path=d.get("url_path")
+                  if not path or d.get("mode")!="storage":continue
+                  old=ws("lovelace/config",url_path=path)
+                  if not isinstance(old,dict):continue
+                  new=copy.deepcopy(old);count=change(new)
+                  if count:plans.append((path,str(d.get("title","")),old,new,count));print("LOVELACE_PLAN",d.get("title"),count,list(refs(new)))
+              assert any(title=="한눈에" for _,title,_,_,_ in plans) or any(d.get("title")=="한눈에" for d in dashboards)
+              # Inspect standalone more-pages as well. Their separate navigation metadata
+              # must not be rewritten by a name-only operation.
+              extra=[]
+              pages=ws("dwains_more/more_pages/get").get("more_pages",{})
+              for folder,meta in pages.items():
+                  obj=ws("dwains_more/more_page/get",foldername=folder)
+                  card=copy.deepcopy(obj.get("card"));count=change(card)
+                  if count:extra.append((folder,str(meta.get("name","")),count))
+              print("MORE_PAGES_AUDITED",len(pages),"EXPLICIT_OLD_LABELS",json.dumps(extra,ensure_ascii=False))
+              def save_card(page,area,filename,card):
+                  areaarg={"area_id":area} if page=="areas" else {"domain":area}
+                  r=ws("dwains_more/add_card",page=page,filename=filename.removesuffix(".yaml"),card_data=json.dumps(card,ensure_ascii=False),position=card["position"],colSpan=card["col_span"],rowSpan=card["row_span"],colSpanLg=card["col_span_lg"],rowSpanLg=card["row_span_lg"],colSpanXl=card["col_span_xl"],rowSpanXl=card["row_span_xl"],**areaarg)
+                  assert r["card"]==card
+              assert ws("dwains_more/configuration/get")["area_cards"]==before["area_cards"]
+              for kind,page,area,filename,old,new,count in planned:save_card(page,area,filename,new)
+              cur=api("/api/dwain_addon/layout")
+              assert cur["configuration"]==snap["configuration"]
+              req["revision"]=cur["revision"]
+              applied=api("/api/dwain_addon/layout",{"action":"apply",**req});assert "error" not in applied
+              for path,title,old,new,count in plans:
+                  assert ws("lovelace/config",url_path=path)==old
+                  ws("lovelace/config/save",url_path=path,config=new)
+                  assert ws("lovelace/config",url_path=path)==new
+                  print("LOVELACE_VERIFIED",title,count)
+              after=ws("dwains_more/configuration/get")
+              for eid,fields in patch.items():assert after["entities"][eid]["friendly_name"]==fields["friendly_name"]
+              for kind,page,area,filename,old,new,count in planned:assert after[kind][area][filename]==new
+              for kind in ("area_cards","device_cards"):
+                  expected=copy.deepcopy(before.get(kind,{}))
+                  for k,p,a,f,o,n,c in planned:
+                      if kind==k:expected[a][f]=n
+                  assert after.get(kind,{})==expected
+              assert after.get("entity_cards")==before.get("entity_cards")
+              print("DWAIN_GLOBAL_NAME_OVERRIDES_VERIFIED",json.dumps({e:after["entities"][e]["friendly_name"] for e in names},ensure_ascii=False))
+              print("DWAIN_KITCHEN_ROWS_VERIFIED",list(refs(after["area_cards"]["jubang"])))
+              print("ALL_STORAGE_DASHBOARDS_AUDITED",len(dashboards),"CHANGED",len(plans),"MORE_PAGES_REMAINING",len(extra))
+              print("CONFIG_VERIFIED_NO_ENTITY_OR_AUTOMATION_CHANGE")
+          finally:w.close()
+          PY
