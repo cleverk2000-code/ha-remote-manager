@@ -1,0 +1,60 @@
+name: Read installed mat and appliance badge configuration
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-mat-display-20261231.yml']
+permissions: {}
+jobs:
+  inspect:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,re
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+          cfg=ws("dwains_more/configuration/get")
+          for a, cards in cfg["area_cards"].items():
+              for f,c in cards.items():
+                  if any(x in str(c) for x in ("switch.anbang_mat_power_active","switch.haneulibang_mat_power_active")):
+                      print("MAT_CARD",a,f,{k:c.get(k) for k in ("type","entity","relay","power_sensor","name")})
+          for e in ("switch.anbang_mat_power_active","switch.haneulibang_mat_power_active","switch.mein_cimsil_anbang_peulreogeu_socket","switch.haneulibang_haneulibang_peulreogeu_socket"):
+              x=api("/api/states/"+e); print("MAT_STATE",e,x["state"],x["attributes"].get("icon"),(cfg.get("entities",{}).get(e) or {}).get("excluded"))
+          print("SWITCH_ICON_OVERRIDE",(cfg.get("devices",{}).get("switch") or {}).get("icon"))
+          print("INSTALLED",api("/api/states/update.dwains_more")["attributes"].get("installed_version"))
+          asset=raw("/dwains_more/js/dwains-dashboard.js?version=mat-inspection")
+          print("ACTUAL_BUNDLE",hashlib.sha256(asset).hexdigest(),"washing-machine",b"mdi:washing-machine" in asset,"tumble-dryer",b"mdi:tumble-dryer" in asset)
+          print("ACTUAL_LOADER",re.findall(rb'dwains-more-[a-z0-9]+\.js',raw("/dwains_more/js/dwains-dashboard-loader.js?version=mat-inspection"))[:4])
+          w.close()
+          PY
