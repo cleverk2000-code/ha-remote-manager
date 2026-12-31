@@ -1,0 +1,101 @@
+name: Rename BESTIN kitchen lighting display names
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ha-kitchen-light-names-20261231.yml']
+permissions: {}
+concurrency:
+  group: ha-kitchen-light-names-20261231
+  cancel-in-progress: false
+jobs:
+  rename:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import datetime,json,os,re,time,websocket
+          from urllib.parse import urlsplit
+          now=datetime.datetime.now(datetime.timezone.utc)
+          assert datetime.datetime(2026,12,31,0,1,tzinfo=datetime.timezone.utc)<=now<datetime.datetime(2026,12,31,1,0,tzinfo=datetime.timezone.utc)
+          uri=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/")
+          ws=websocket.create_connection("wss://"+uri.netloc+"/api/websocket",timeout=25,redirect_limit=0)
+          try:
+              assert json.loads(ws.recv()).get("type")=="auth_required"
+              ws.send(json.dumps({"type":"auth","access_token":token}))
+              assert json.loads(ws.recv()).get("type")=="auth_ok"
+              seq=0
+              def call(kind,**kw):
+                  global seq
+                  seq+=1
+                  ws.send(json.dumps({"id":seq,"type":kind,**kw},ensure_ascii=False))
+                  while True:
+                      result=json.loads(ws.recv())
+                      if result.get("id")==seq:break
+                  if not result.get("success"):raise RuntimeError(kind+" "+str(result.get("error",{}).get("code","error")))
+                  return result["result"]
+              entities=call("config/entity_registry/list")
+              devices=call("config/device_registry/list")
+              state={s["entity_id"]:s for s in call("get_states")}
+              device_by_id={d["id"]:d for d in devices}
+              norm=lambda x:re.sub(r"[\s_\-:·.]+","",str(x or "")).lower()
+              names=["주방 싱크대","주방 인덕션","주방 식탁"]
+              candidates=[e for e in entities if str(e.get("platform","")).lower().startswith("bestin") and e["entity_id"].startswith("light.")]
+              targets=[]
+              for i,new in enumerate(names,1):
+                  old="주방조명"+str(i)
+                  def labels(e):
+                      d=device_by_id.get(e.get("device_id"),{})
+                      return [e.get("name"),e.get("original_name"),state.get(e["entity_id"],{}).get("attributes",{}).get("friendly_name"),d.get("name_by_user"),d.get("name")]
+                  matches=[e for e in candidates if any(norm(v) in (norm(old),norm(new),"bestin"+norm(old),"베스틴"+norm(old)) for v in labels(e))]
+                  if len(matches)!=1:
+                      print("PREFLIGHT_UNIQUE_FAILED",i,len(matches))
+                      for e in candidates:
+                          vals=[v for v in labels(e) if v and ("주방" in str(v) or "kitchen" in str(v).lower())]
+                          if vals:print("KITCHEN_CANDIDATE",e["entity_id"],str(e.get("platform")),json.dumps(vals,ensure_ascii=False))
+                      raise SystemExit(2)
+                  e=matches[0]
+                  targets.append((e,old,new))
+              assert len(set(e["entity_id"] for e,_,_ in targets))==3
+              original_ids={e["entity_id"] for e,_,_ in targets}
+              def signature(e):return tuple(e.get(k) for k in ("id","entity_id","unique_id","device_id","config_entry_id","platform","area_id","disabled_by","hidden_by"))
+              zigbee=[e for e in entities if e.get("platform") in ("zha","mqtt","zigbee2mqtt","switch_as_x") and any("주방" in str(v or "") for v in (e.get("name"),e.get("original_name"),state.get(e["entity_id"],{}).get("attributes",{}).get("friendly_name"))) and e["entity_id"].split(".")[0] in ("light","switch")]
+              print("PREFLIGHT_OK",len(targets),"ZIGBEE_KITCHEN_REFERENCES",len(zigbee))
+              for e,old,new in targets:
+                  print("TARGET",e["entity_id"],old,"->",new)
+              # Rename display labels only. Retain all IDs, integrations, and relationship fields.
+              renamed_devices=[]
+              for e,old,new in targets:
+                  d=device_by_id.get(e.get("device_id"))
+                  if d and norm(d.get("name_by_user") or d.get("name"))==norm(old):
+                      device_lights=[x for x in entities if x.get("device_id")==d["id"] and x["entity_id"].startswith("light.")]
+                      if len(device_lights)==1:
+                          call("config/device_registry/update",device_id=d["id"],name_by_user=new)
+                          renamed_devices.append((d["id"],new))
+                  if e.get("name")!=new:
+                      call("config/entity_registry/update",entity_id=e["entity_id"],name=new)
+              after={e["entity_id"]:e for e in call("config/entity_registry/list")}
+              updated_devices={d["id"]:d for d in call("config/device_registry/list")}
+              for e,old,new in targets:
+                  a=after[e["entity_id"]]
+                  assert a.get("name")==new and signature(a)==signature(e)
+                  print("RENAME_VERIFIED",e["entity_id"],new)
+              for did,new in renamed_devices:assert updated_devices[did].get("name_by_user")==new
+              assert all(signature(after[e["entity_id"]])==signature(e) and after[e["entity_id"]].get("name")==e.get("name") for e in zigbee)
+              print("ZIGBEE_REFERENCES_UNCHANGED",len(zigbee),"DEVICE_NAMES_CHANGED",len(renamed_devices))
+              time.sleep(2)
+              after_state={s["entity_id"]:s for s in call("get_states")}
+              for e,old,new in targets:
+                  s=after_state.get(e["entity_id"],{})
+                  print("LIVE_LABEL",e["entity_id"],s.get("attributes",{}).get("friendly_name","no_state"))
+              print("ALL_NAMES_CONFIRMED")
+          finally:
+              ws.close()
+          PY
