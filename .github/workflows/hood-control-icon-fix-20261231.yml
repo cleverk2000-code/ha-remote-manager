@@ -1,0 +1,83 @@
+name: Correct hood tile to standard fan icon
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/hood-control-icon-fix-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+          N="switch.kitchen_hood_control"; F="fan.kitchen_hood_ventilation_status"; area="jubang"; fn="zz-dwain-hood-control.yaml"
+          conf=ws("dwains_more/configuration/get")
+          old=conf["area_cards"][area][fn]
+          assert old["entity"]==N and old["name"]=="후드" and old["type"]=="tile"
+          before=ws("config/entity_registry/get",entity_id=N)
+          auto_ids=("1797314496001","1794020223508")
+          scripts="/api/config/script/config/kitchen_hood_power_cycle_off"
+          autos={i:api("/api/config/automation/config/"+i) for i in auto_ids}
+          script=api(scripts)
+          card={**old,"icon":"mdi:fan"}
+          def save(c):
+              res=ws("dwains_more/add_card",page="areas",area_id=area,filename=fn.removesuffix(".yaml"),card_data=json.dumps(c,ensure_ascii=False),position=c["position"],colSpan=c["col_span"],rowSpan=c["row_span"],colSpanLg=c["col_span_lg"],rowSpanLg=c["row_span_lg"],colSpanXl=c["col_span_xl"],rowSpanXl=c["row_span_xl"])
+              assert res["card"]==c
+          try:
+              ws("config/entity_registry/update",entity_id=N,icon="mdi:fan")
+              save(card)
+              after=ws("dwains_more/configuration/get")
+              assert after["area_cards"][area][fn]==card
+              assert after["entities"][F]==conf["entities"][F]
+              assert after["entities"][N]==conf["entities"][N]
+              assert after["areas"][area]==conf["areas"][area]
+              detail=ws("config/entity_registry/get",entity_id=N)
+              assert detail["icon"]=="mdi:fan" and detail.get("aliases")==before.get("aliases")
+              assert api(scripts)==script and all(api("/api/config/automation/config/"+i)==autos[i] for i in auto_ids)
+              assert api("/api/states/"+N)["attributes"]["icon"]=="mdi:fan"
+              print("HOOD_FAN_ICON_VERIFIED",N,detail["icon"],card["icon"],"control and automation unchanged")
+          except Exception:
+              try:save(old)
+              except Exception:pass
+              try:ws("config/entity_registry/update",entity_id=N,icon=before.get("icon"))
+              except Exception:pass
+              raise
+          finally:w.close()
+          PY
