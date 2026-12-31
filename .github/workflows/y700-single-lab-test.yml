@@ -1,0 +1,201 @@
+name: Verify full standalone Voice on paired Y700
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-single-lab-test.yml']
+permissions:
+  actions: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.60\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-160000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  
+                  mgrslug="53652749_y700_manager"
+                  m_info=supervisor("/addons/"+mgrslug+"/info")
+                  assert m_info.get("state")=="started"
+                  m_path,m_cookie=connect_ingress(mgrslug,m_info)
+                  def manager_status():
+                      request=urllib.request.Request(origin+m_path+"command",data=json.dumps({"op":"status"}).encode(),headers={"Cookie":m_cookie,"Content-Type":"application/json","X-Y700":"1"})
+                      with op.open(request,timeout=20) as res: return json.load(res)
+                  before=manager_status()
+                  assert before.get("version") =="2.7.60" and before.get("micSaved")=="beamform"
+                  print("BEFORE_RECOVERY",bool(before.get("paused")),bool(before.get("voice")),bool(before.get("motion")),bool(before.get("frame")),flush=True)
+                  KEYS=("gain","sensitivity","rate","speaker","engine","fade","micSaved","microphone","overlay","boxConfigured")
+                  print("ORIGINAL_SETTINGS_VERIFIED",flush=True)
+
+                  src="#!/bin/sh\nset -eu\nserial=\"$1\"; host=\"$2\"; expect=\"$3\"\npkg=local.y700.manager\napp=local.y700.googlevoice\nact=\"$app/local.y700.sensevoice.DirectVoiceActivity\"\n\nui=/sdcard/.y700-tts-check.xml\nsh_y(){\n bash -c '\n   set -e\n   exec 3<>\"/dev/tcp/$1/5037\"\n   send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n   send \"host:transport:$2\"; send \"shell:$3\"; timeout 145 cat <&3\n ' _ \"$host\" \"$serial\" \"$*\"\n}\ntest \"$(sh_y getprop ro.serialno|tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model|tr -d '\\r\\n')\" = TB320FC\n\napp=local.y700.googlevoice\nfixture=local.y700.stereolab\nact=\"$app/local.y700.sensevoice.MicIsolationActivity\"\nmain=\"$app/local.y700.sensevoice.MainActivity\"\nsh_y dumpsys package \"$app\" | grep -q versionName=2.7.60\n\nnone_value(){ case \"$1\" in ''|null|'[]') return 0;; *) return 1;;esac; }\nrole_none(){\n holder=$(sh_y \"cmd role get-role-holders --user 0 android.app.role.ASSISTANT\"|tr -d '\\r\\n')\n assistant=$(sh_y \"settings --user 0 get secure assistant\"|tr -d '\\r\\n')\n interaction=$(sh_y \"settings --user 0 get secure voice_interaction_service\"|tr -d '\\r\\n')\n none_value \"$holder\" && none_value \"$assistant\" && none_value \"$interaction\"\n}\nuid_data(){ sh_y \"dumpsys package $app | grep -E 'appId=|userId=|firstInstallTime=|dataDir=' | head -12\"|tr -d '\\r'|sort; }\nperms(){ sh_y \"dumpsys package $app | grep -E '(android.permission.|local.y700.googlevoice.MANAGE).*: granted='\"|tr -d '\\r'|sed 's/^[[:space:]]*//'|sort -u; }\nops(){ sh_y \"cmd appops get --user 0 $app;cmd appops get --uid $app\"|tr -d '\\r'|grep -E '([A-Z_]+): (allow|ignore|deny|foreground|default|errored)'|sed -E 's/;.*$//;s/ \\(running\\).*//;s/^[[:space:]]*//'|sort -u; }\nsecure(){ sh_y \"for key in assistant voice_interaction_service voice_recognition_service enabled_accessibility_services enabled_notification_listeners;do printf '%s=' \\\"\\$key\\\";settings --user 0 get secure \\\"\\$key\\\";done\"|tr -d '\\r'; }\nsnapshot(){\n pre=\"$1\"\n uid_data > \"$td/$pre.uid\"\n perms > \"$td/$pre.perms\"\n ops > \"$td/$pre.ops\" || true\n secure > \"$td/$pre.secure\"\n test -s \"$td/$pre.uid\" && test -s \"$td/$pre.perms\" && test -s \"$td/$pre.ops\" && test -s \"$td/$pre.secure\"\n}\nmatch_snapshot(){\n result=0\n snapshot check || return 1\n for k in uid perms ops secure;do\n    if cmp -s \"$td/before.$k\" \"$td/check.$k\";then echo \"YM_MATCH_$k\";else echo \"YM_CHANGED_$k\";result=1;fi\n done\n role_none || { echo YM_NONE_CHANGED;result=1; }\n return \"$result\"\n}\n\ntd=\"$(dirname \"$0\")\"\nrole_none || { echo YM_NONE_NOT_VERIFIED_PRE;exit 2; }\necho YM_NONE_VERIFIED_PRE\nif sh_y pm path \"$fixture\"|grep -q '^package:';then echo YM_FIXTURE_ALREADY_PRESENT;exit 2;fi\nhash_pkg(){\n path=$(sh_y pm path \"$1\"|head -1|tr -d '\\r\\n'|cut -d: -f2)\n case \"$path\" in /data/app/*/base.apk) sh_y sha256sum \"$path\"|cut -d' ' -f1;; *) return 1;; esac\n}\ntest \"$(hash_pkg \"$app\")\" = 3505801bc40c2e3c97ca7c22c62b22db02f26ba667e7e64a374019548ddb94ca\ntest \"$(hash_pkg local.y700.capture)\" = dceb70362ce50678ade2ea2dc7e01dc6d986f38f9fd949924d4289c487bffcce\nsnapshot before || { echo YM_BASELINE_SNAPSHOT_FAILED;exit 2; }\nawake=0\nsh_y dumpsys power|grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON' && awake=1 || true\nowned=0\nprepared=0\nrestore(){\n rc=$?\n trap - EXIT INT TERM\n set +e\n if [ \"$owned\" = 1 ];then\n   sh_y am force-stop \"$fixture\" >/dev/null\n   if sh_y pm uninstall \"$fixture\"|grep -q Success;then echo YM_FIXTURE_CLEANED;else echo YM_FIXTURE_CLEANUP_FAILED;rc=4;fi\n fi\n if [ \"$prepared\" = 1 ];then\n   sh_y input keyevent KEYCODE_WAKEUP >/dev/null\n   sh_y am start -W -n \"$act\" --es op restore >/dev/null\n   sleep 3\n fi\n sh_y am start -W -n \"$main\" >/dev/null\n sleep 7\n if sh_y dumpsys window|grep mCurrentFocus|grep -qi fotoo;then echo KO_FOTOO_RESTORED;else echo YM_FOTOO_RESTORE_UNCONFIRMED;rc=4;fi\n svc=$(sh_y dumpsys activity services \"$app\")\n for n in WakeService FrameService MotionService;do\n   if printf '%s' \"$svc\"|grep -q \"ServiceRecord.*$n\";then echo \"KO_SERVICE_$n\";else echo \"YM_MISSING_SERVICE_$n\";rc=4;fi\n done\n match_snapshot || { echo YM_MAIN_SNAPSHOT_CHANGED;rc=4; }\n role_none && echo YM_NONE_VERIFIED_POST_RESTORE || { echo YM_NONE_LOST_POST_RESTORE;rc=4; }\n if [ \"$awake\" = 0 ];then\n   sh_y input keyevent KEYCODE_SLEEP >/dev/null\n   sleep 3\n   if sh_y dumpsys power|grep -Eq 'mWakefulness=Asleep|mInteractive=false|Display Power: state=OFF';then echo KO_SCREEN_SLEEP_RESTORED;else echo YM_SCREEN_RESTORE_UNCONFIRMED;fi\n fi\n exit \"$rc\"\n}\ntrap restore EXIT INT TERM\ninstall_fixture(){\n file=\"$1\"; upgrade=\"$2\"\n timeout 100 bash -c '\n   set -e\n   exec 3<>\"/dev/tcp/$1/5037\"\n   send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n   send \"host:transport:$2\"\n   send \"exec:cmd package install $4 -S $(wc -c < \"$3\" | tr -d \" \")\"\n   cat \"$3\" >&3\n   timeout 45 cat <&3\n ' _ \"$host\" \"$serial\" \"$file\" \"$upgrade\"|grep -q Success\n}\nmode_normal(){ sh_y dumpsys audio|grep -Eq 'mAudioModeOwner:.*MODE_NORMAL|Phone state: AUDIO_MODE_NORMAL'; }\nzero_clients(){\n n=$(sh_y \"dumpsys audio | grep -E 'session:[0-9]+ -- source client=' | wc -l\"|tr -d '[:space:]')\n echo \"YM_ZERO_CLIENTS=$n\"\n test \"$n\" = 0\n}\nuid_for(){ sh_y \"pm list packages -U $1\"|tr -d '\\r'|sed -n \"s/^package:$1 uid:\\([0-9][0-9]*\\)$/\\1/p\"|head -1; }\ntest \"$(sha256sum \"$td/test.apk\"|awk '{print $1}')\" = \"$4\"\nowned=1\ninstall_fixture \"$td/test.apk\" \"\" || { echo YM_BASE_INSTALL_FAILED;exit 3; }\necho YM_FIXTURE_A_INSTALLED\nsh_y pm grant \"$fixture\" android.permission.RECORD_AUDIO >/dev/null\nsh_y dumpsys package \"$fixture\"|grep -q 'android.permission.RECORD_AUDIO: granted=true'\necho YM_LAB_AUDIO_GRANTED\nuida=$(uid_for \"$fixture\")\ncase \"$uida\" in ''|*[!0-9]*) echo YM_FIXTURE_UID_INVALID;exit 3;;esac\nsh_y \"dumpsys package $fixture | grep -E 'appId=|userId=|firstInstallTime=|dataDir='|head -12\"|tr -d '\\r'|sort > \"$td/fixture-a.uid\"\nif [ \"$awake\" = 0 ];then sh_y input keyevent KEYCODE_WAKEUP >/dev/null;sleep 3;fi\nprepared=1\nsince=$(sh_y \"date '+%m-%d %H:%M:%S.000'\"|tr -d '\\r\\n')\nsh_y am start -W -n \"$act\" --es op prepare >/dev/null\nfor i in 1 2 3 4 5;do\n if sh_y \"logcat -d -T '$since' -v raw -s Y700ColdMic:I '*:S'\"|grep -q 'PREPARED true';then break;fi\n sleep 1\ndone\nsh_y \"logcat -d -T '$since' -v raw -s Y700ColdMic:I '*:S'\"|grep -q 'PREPARED true' || { echo YM_PREPARE_LOG_MISSING;exit 3; }\necho YM_PREPARED\nsh_y am force-stop \"$app\" >/dev/null\nsleep 3\nzero_clients || exit 3\nif sh_y dumpsys activity services \"$app\"|grep -Eq 'ServiceRecord.*(WakeService|FrameService|MotionService)';then echo YM_UNEXPECTED_MAIN_SERVICE;exit 3;fi\nrole_none && mode_normal || { echo YM_NONE_OR_MODE_BAD;exit 3; }\necho YM_MODE_NORMAL\nlab=\"$fixture/local.y700.sensevoice.MicIsolationActivity\"\ntest \"$(hash_pkg \"$fixture\")\" = \"$4\"\nsh_y am start -W -n \"$lab\" --es op prepare|grep -q 'Status: ok'\nsleep 1\nfor stage in 0 4;do\n sh_y am force-stop \"$fixture\" >/dev/null\n sleep 1\n zero_clients || exit 3\n sh_y am start -W -n \"$lab\" --es op run --ei stage \"$stage\" --ez mic_query true|grep -q 'Status: ok'\n pid=$(sh_y pidof \"$fixture\"|tr -d '\\r\\n'|cut -d' ' -f1)\n case \"$pid\" in ''|*[!0-9]*) echo YM_NO_PID;exit 3;;esac\n for i in $(seq 1 43);do\n   sleep 2\n   output=$(sh_y \"logcat -d --pid=$pid -v raw -s Y700ColdMic:I '*:S'\"|tr -d '\\r')\n   if printf '%s\\n' \"$output\"|grep -q COLD_DONE;then break;fi\n   if [ \"$i\" = 5 ];then\n      sh_y \"dumpsys audio | grep -E 'session:[0-9]+ -- source client=' | grep local.y700\"|sed 's/^/REC_NATIVE_CONFIG /'\n   fi\n done\n printf '%s\\n' \"$output\"|grep -E '^COLD_(RESULT|DONE|READY)|^MODULE_STAGE' || true\n printf '%s\\n' \"$output\"|grep -q COLD_DONE || { echo YM_TIMEOUT;exit 3; }\n role_none || exit 3\ndone\nsh_y am force-stop \"$fixture\" >/dev/null\nsleep 1\nzero_clients || exit 3\nsh_y am start -W -n \"$lab\" --es op lab|grep -q 'Status: ok'\npid=$(sh_y pidof \"$fixture\"|tr -d '\\r\\n'|cut -d' ' -f1)\ncase \"$pid\" in ''|*[!0-9]*) echo YM_LAB_NO_PID;exit 3;;esac\necho YM_WAKE_LAB\nfor wait in 9 17;do\n sleep \"$wait\"\n sh_y \"dumpsys audio | grep -E 'session:[0-9]+ -- source client=' | grep local.y700\"|sed 's/^/REC_NATIVE_CONFIG /'\ndone\nsh_y \"logcat -d --pid=$pid -v raw -s Y700AFE:I '*:S'\"|grep -E '^AFE_(PAIR_DIFFERENT|ACTIVE|STREAM_STABLE|FALLBACK|START_RETRY|STEREO_BOUND)'|tail -12|sed 's/^/REC_NATIVE_WAKE /' || true\necho YM_LAB_COMPLETE\n".encode()
+                  # Request a short-lived link for this one build only.
+                  api="https://api.github.com/repos/cleverk2000-code/ha-remote-manager/actions/runs/52952501390/artifacts"
+                  def auth(url):
+                      return urllib.request.Request(url,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"]})
+                  with urllib.request.urlopen(auth(api),timeout=15) as res:
+                      asset=next(a for a in json.load(res)["artifacts"] if a["name"]=="single-voice" and not a["expired"])
+                  class Stop(urllib.request.HTTPRedirectHandler):
+                      def redirect_request(self,*args):return None
+                  try:
+                      urllib.request.build_opener(Stop()).open(auth(asset["archive_download_url"]),timeout=15)
+                      raise ValueError("Expected artifact redirect")
+                  except urllib.error.HTTPError as ex:
+                      assert ex.code==302
+                      url=ex.headers["Location"]
+                  assert urlsplit(url).scheme=="https" and urlsplit(url).hostname.endswith((".blob.core.windows.net",".actions.githubusercontent.com",".githubusercontent.com"))
+                  enc=base64.b64encode(src).decode()
+                  ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                  assert "FILEREADY" in ret
+                  try:
+                      link=base64.b64encode(url.encode()).decode()
+                      for offset in range(0,len(link),560):
+                          assert "LINKOK" in run("printf '%s' '"+link[offset:offset+560]+"' >> $td/link && printf '%s%s' LINK OK")
+                      assert "FETCHOK" in run('curl --max-time 120 --proto =https -fsS "$(base64 -d $td/link)" -o $td/lab.zip && rm -f $td/link && printf "%s%s" FETCH OK',145)
+                      print("YM_FETCHED")
+                      assert "UNZIPOK" in run('(cd "$td" && unzip -o lab.zip lab.apk && mv lab.apk test.apk && echo "93ce4ebcbb03850bb5afbca234d1fd1e2c072adc78d7c5d0e0a7f945792820e1  test.apk"|sha256sum -c >/dev/null) && printf "%s%s" UNZIP OK',45)
+                      print("YM_ARTIFACT_VERIFIED")
+                      for offset in range(0,len(enc),560):
+                          now=run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                          assert "CHUNKOK" in now
+                      current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                      assert "STAGEOK" in current
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected,"93ce4ebcbb03850bb5afbca234d1fd1e2c072adc78d7c5d0e0a7f945792820e1"))
+                      output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",360)
+                      for line in output.splitlines():
+                          ln=line.strip()
+                          if re.fullmatch(r"(?:COLD_[A-Za-z0-9_=:,; .-]{1,450}|MODULE_STAGE [A-Za-z0-9_= .-]{1,250}|REC_NATIVE_[A-Za-z0-9가-힣一-龥_= :;,()/|.<>+\[\]-]{1,450}|(?:KO|YM)_[A-Za-z0-9_=]+|SCRIPTEXIT)(?: [0-9]+)?",ln):
+                              print(ln,flush=True)
+                      scriptok="SCRIPTEXIT 0" in output
+                  finally:
+                      try:run("rm -rf \"$td\"")
+                      except Exception:pass
+                  
+                  
+                  time.sleep(8)
+                  t=manager_status()
+                  assert t.get("version")=="2.7.60" and all(t.get(k)==before.get(k) for k in KEYS)
+                  print("RESTORED_STATUS",t.get("micPath"),int(t.get("micFrames",0)),bool(t.get("micPairDifferent")),bool(t.get("voice")),bool(t.get("motion")),bool(t.get("frame")))
+                  assert t.get("voice") and t.get("motion") and t.get("frame") and not t.get("paused")
+                  print("ORIGINAL_SETTINGS_MATCH",flush=True)
+                  assert scriptok and t["micPath"]=="beamform" and t["micPairDifferent"]
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
+
