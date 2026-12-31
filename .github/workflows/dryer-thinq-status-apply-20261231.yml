@@ -1,0 +1,117 @@
+name: Add LG ThinQ dryer read-only status between laundry appliances
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dryer-thinq-status-apply-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import copy,datetime
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"];assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+          area="setagsil"; fn="zz-dwain-laundry-running.yaml"
+          S="sensor.geonjogi_current_status"; N="binary_sensor.setagsil_dryer_running"; W="binary_sensor.setagsil_washer_running"; F="binary_sensor.setagsil_food_disposer_running"
+          def registry():return {r["entity_id"]:r for r in ws("config/entity_registry/list")}
+          def state(e):return api("/api/states/"+e)
+          r=registry();assert r[S]["platform"]=="lg_thinq" and N not in r
+          ss=state(S); allowed=ss["attributes"]["options"]
+          active=["running","detecting","cooling","wrinkle_care"]
+          assert all(x in allowed for x in active) and ss["state"] in allowed
+          oldconf=ws("dwains_more/configuration/get")
+          before=copy.deepcopy(oldconf["area_cards"][area][fn]); assert [e["entity"] for e in before["entities"]]==[W,F]
+          card=copy.deepcopy(before);card["state_color"]=True
+          card["entities"].insert(1,{"entity":N,"name":"건조기","icon":"mdi:tumble-dryer","tap_action":{"action":"none"},"hold_action":{"action":"none"}})
+          def save(c):
+              z=ws("dwains_more/add_card",page="areas",area_id=area,filename=fn.removesuffix(".yaml"),card_data=json.dumps(c,ensure_ascii=False),position=c["position"],colSpan=c["col_span"],rowSpan=c["row_span"],colSpanLg=c["col_span_lg"],rowSpanLg=c["row_span_lg"],colSpanXl=c["col_span_xl"],rowSpanXl=c["row_span_xl"])
+              assert z["card"]==c
+          def patch(p):
+              snap=api("/api/dwain_addon/layout"); assert snap["target"]=="dwains_more" and not snap.get("pending")
+              req={"revision":snap["revision"],"patch":{"entities":p}}
+              assert "error" not in api("/api/dwain_addon/layout",{"action":"preview",**req})
+              assert "error" not in api("/api/dwain_addon/layout",{"action":"apply",**req})
+          expr="states('"+S+"')"
+          t="{{ "+expr+" in "+json.dumps(active)+" }}"
+          avail="{{ "+expr+" in "+json.dumps(allowed)+" }}"
+          for value in allowed:
+              assert raw("/api/template",{"template":t.replace(expr,json.dumps(value))}).decode().strip().lower()==str(value in active).lower()
+          eid=None; made_card=False
+          try:
+              flow=api("/api/config/config_entries/flow",{"handler":"template","show_advanced_options":True})
+              fp="/api/config/config_entries/flow/"+flow["flow_id"];form=api(fp,{"next_step_id":"binary_sensor"})
+              fields={x.get("name") for x in form["data_schema"] if isinstance(x,dict)}
+              valkey="state" if "state" in fields else "value_template"
+              assert valkey in fields and "additional_options" in fields
+              data={"name":"건조기 동작상태",valkey:t,"additional_options":{"availability":avail}}
+              if "device_class" in fields:data["device_class"]="running"
+              res=api(fp,data);assert res["type"]=="create_entry",(res.get("type"),res.get("errors"))
+              eid=res["result"]["entry_id"]
+              for _ in range(20):
+                  matches=[x for x in registry().values() if x.get("config_entry_id")==eid and x["entity_id"].startswith("binary_sensor.")]
+                  if len(matches)==1:break
+                  time.sleep(1)
+              else:raise RuntimeError("dryer entity not registered")
+              args={"entity_id":matches[0]["entity_id"],"name":"건조기","area_id":area,"icon":"mdi:tumble-dryer"}
+              if args["entity_id"]!=N:args["new_entity_id"]=N
+              ws("config/entity_registry/update",**args)
+              for _ in range(15):
+                  try:st=state(N);break
+                  except urllib.error.HTTPError:time.sleep(1)
+              else:raise RuntimeError("dryer entity not ready")
+              assert st["state"]==("on" if state(S)["state"] in active else "off")
+              patch({N:{"hidden_in_area":True,"hidden":False,"excluded":True}})
+              save(card);made_card=True
+              after=ws("dwains_more/configuration/get")
+              assert after["area_cards"][area][fn]==card and after["areas"][area]==oldconf["areas"][area]
+              assert after["entities"][W]==oldconf["entities"][W] and after["entities"][F]==oldconf["entities"][F]
+              assert after["entities"][N]["excluded"] is True
+              assert state(N)["attributes"]["device_class"]=="running"
+              print("DRYER_STATUS_GROUP_VERIFIED",state(S)["state"],state(N)["state"],"washer and food plug count unchanged")
+          except Exception:
+              if made_card:
+                  try:save(before)
+                  except Exception:pass
+              if eid:
+                  try:
+                      req=urllib.request.Request(base+"/api/config/config_entries/entry/"+eid,headers={"Authorization":"Bearer "+token},method="DELETE")
+                      opener.open(req,timeout=20).close()
+                  except Exception:pass
+              raise
+          finally:w.close()
+          PY
