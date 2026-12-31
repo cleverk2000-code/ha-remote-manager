@@ -32,17 +32,17 @@ jobs:
               stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
               assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
               version="2.7.52"
-              commit="6aaca8947115e18e6f24c4d8fe130a19c5ff7f82"
+              commit="e170cf36046452d0f2c5f42e286182895a2efe01"
               repo="cleverk2000-code/y700-voice-ha-apk"
               relurl="https://api.github.com/repos/"+repo+"/releases/tags/google-v"+version
               # Wait for the already authorized, separately running signed release build.
-              for attempt in range(24):
+              for attempt in range(36):
                   try:
                       with urllib.request.urlopen(urllib.request.Request(relurl,headers={"User-Agent":"Y700-release-check","Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"}),timeout=30) as response:
                           rel=json.load(response)
                       break
                   except urllib.error.HTTPError as exc:
-                      if exc.code!=404 or attempt==23: raise
+                      if exc.code!=404 or attempt==35: raise
                       time.sleep(15)
               assert rel["target_commitish"]==commit and not rel["draft"] and not rel["prerelease"],"Unexpected release"
               print("EXACT_RELEASE_METADATA_VERIFIED")
