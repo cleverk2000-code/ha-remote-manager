@@ -1,0 +1,119 @@
+name: Y700 standalone package experiment
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-standalone-voice-lab.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverk2000-code/y700-voice-ha-apk
+          ref: 0873833f482eef89f901501e7c1907c695da7ceb
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Verify source excludes bundled credentials and private addresses
+        run: |
+          set -euo pipefail
+          grep -Fqx 'const val DEFAULT_HA_IP = ""' app/src/main/java/local/y700/sensevoice/MainActivity.kt
+          grep -Fqx 'const val DEFAULT_HA_URL = ""' app/src/main/java/local/y700/sensevoice/MainActivity.kt
+          if git ls-files | grep -Ei '\.(p12|jks|keystore|apk|idsig)$|secrets\.properties$'; then exit 1; fi
+      - name: Prepare pinned, on-device motion models
+        run: |
+          scripts/prepare-motion-person-assets.sh
+          cp scripts/motion-model-notices.txt app/src/main/assets/motion/NOTICE.txt
+      - name: Prepare pinned Korean keyword spotting model and Android runtime
+        run: bash scripts/prepare-sherpa-wake-assets.sh
+      - name: Prepare pinned official HA microWakeWord engine and Okay Nabu model
+        run: |
+          set -euo pipefail
+          REF=f60b430f27b243628a360614f8450eaea525936f
+          BASE="https://raw.githubusercontent.com/home-assistant/android/$REF"
+          mkdir -p app/src/main/cpp app/src/main/assets/third_party app/src/main/java/io/homeassistant/companion/android/microwakeword
+          get() { curl -fL --retry 3 --connect-timeout 15 "$BASE/$1" -o "$2"; test "$(git hash-object "$2")" = "$3"; }
+          get microwakeword/src/main/cpp/CMakeLists.txt app/src/main/cpp/CMakeLists.txt cf0034f6f3f160aa3c0db55795055503b6afb34b
+          get microwakeword/src/main/cpp/Logging.h app/src/main/cpp/Logging.h f4434be3977c726570c32d092c28af6cffde1f04
+          get microwakeword/src/main/cpp/MicroFrontendWrapper.cpp app/src/main/cpp/MicroFrontendWrapper.cpp 538eeaf9e584a66434a11d3b2b9f10e5bc1ca2e0
+          get microwakeword/src/main/cpp/MicroFrontendWrapper.h app/src/main/cpp/MicroFrontendWrapper.h cfab543a1ed6b5516b0e2f2907f84f183b58b975
+          get microwakeword/src/main/cpp/MicroWakeWordEngine.cpp app/src/main/cpp/MicroWakeWordEngine.cpp 4809c34169aa5d41e89820c92f0ba4f40ca7c2d5
+          get microwakeword/src/main/cpp/MicroWakeWordEngine.h app/src/main/cpp/MicroWakeWordEngine.h 13adad4f0bd67892bf8e0e866be7a7583c717eeb
+          get microwakeword/src/main/cpp/MicroWakeWord_jni.cpp app/src/main/cpp/MicroWakeWord_jni.cpp 92f4b6dd827fc2d9ae6e7e674513810416b1a4c8
+          curl -fL --retry 3 "$BASE/microwakeword/src/main/kotlin/io/homeassistant/companion/android/microwakeword/MicroWakeWord.kt" -o app/src/main/java/io/homeassistant/companion/android/microwakeword/MicroWakeWord.kt
+          get app/src/main/assets/wakeword/okay_nabu.tflite app/src/main/assets/okay_nabu.tflite 7485d8d81991c0c0aa914a47adaea2b7afbff89b
+          get app/src/main/assets/wakeword/okay_nabu.json app/src/main/assets/third_party/okay_nabu.json 6fd7b803773f8f263e6d1e2eb0c834d2cd60f48d
+          get LICENSE.md app/src/main/assets/third_party/HA-android-LICENSE.md 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64
+          printf '%s\n' "Unmodified microWakeWord engine from Home Assistant Android, commit $REF, Apache-2.0. Okay Nabu model: Kevin Ahrendt; original metadata included." > app/src/main/assets/third_party/NOTICE.txt
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "cmake;3.22.1"
+      - name: Prepare pinned Xiph SpeexDSP frontend
+        run: bash scripts/prepare-y700-afe.sh
+      - name: Test portable AFE signal handling
+        run: bash scripts/test-y700-afe.sh
+      - name: Fetch pinned English pronunciation dictionary and license
+        run: |
+          set -euo pipefail
+          BASE=https://raw.githubusercontent.com/cmusphinx/cmudict/74790861f652b15e4ac49015a90074ad62a27690
+          mkdir -p app/src/main/assets/third_party app/src/test/resources
+          curl -fsSL --retry 3 "$BASE/cmudict.dict" -o app/src/main/assets/cmudict.dict
+          test "$(git hash-object app/src/main/assets/cmudict.dict)" = 2c0411740cce3e2026a80b90b650d5f6a7258164
+          curl -fsSL --retry 3 "$BASE/LICENSE" -o app/src/main/assets/third_party/CMUdict-LICENSE
+          test "$(git hash-object app/src/main/assets/third_party/CMUdict-LICENSE)" = 81a0ae8ec00962d2ccce9f93c1dcb17d3cb57abb
+          cp app/src/main/assets/cmudict.dict app/src/test/resources/cmudict.dict
+      - name: Verify Melon playback is search-only
+        run: |
+          FILE=app/src/main/java/local/y700/sensevoice/MelonBackground.kt
+          grep -Fq 'val methods=listOf("structured","plain","title_first")' "$FILE"
+          if grep -Eq 'playFromMediaId|preferId' "$FILE" app/src/main/java/local/y700/sensevoice/MelonController.kt; then exit 1; fi
+      - name: Prevent automatic lyric lookups from launching the player
+        run: |
+          src=app/src/main/java/local/y700/sensevoice
+          if grep -nE 'MELON_LYRIC_START_ACTION|MusicBrowserActivity' "$src"/*.kt ||
+             grep -nE 'startActivity|playerIntent|sessionActivity' "$src"/*Lyric*.kt; then
+            echo "Lyrics must stay on the photo frame"
+            exit 1
+          fi
+      - name: Prepare pinned compact Melon lookup dictionaries
+        run: bash scripts/prepare-melon-assets.sh
+      - name: Build offline country asset
+        if: hashFiles('scripts/build-fotoo-country.py') != ''
+        run: |
+          set -euo pipefail
+          REF=f1890d9f152c896d250a77557a5751a93d494776
+          curl -fsSL --retry 4 --connect-timeout 20 "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/$REF/geojson/ne_50m_admin_0_countries.geojson" -o "$RUNNER_TEMP/ne-countries.geojson"
+          test "$(git hash-object "$RUNNER_TEMP/ne-countries.geojson")" = 9d99f26dc470fcdbd08b062c813005acbdf73ccb
+          python3 scripts/build-fotoo-country.py "$RUNNER_TEMP/ne-countries.geojson" app/src/main/assets/fotoo-country.tsv.bin
+          printf '%s\n' "Natural Earth 1:50m Admin 0 Countries, v5.1.2. Public domain. https://www.naturalearthdata.com/about/terms-of-use/" > app/src/main/assets/third_party/Natural-Earth-NOTICE
+      - name: Build full standalone variant without companion binding
+        run: |
+          set -eu
+          sed -i 's/applicationId = "local.y700.googlevoice"/applicationId = "local.y700.stereolab"/' app/build.gradle.kts
+          sed -i 's/local.y700.googlevoice.MANAGE/local.y700.stereolab.MANAGE/g;s/local.y700.googlevoice.manager/local.y700.stereolab.manager/g;s/android:label="Slideshow"/android:label="Y700 Stereo Lab"/g;s/<package android:name="local.y700.capture"\/>//g' app/src/main/AndroidManifest.xml
+          sed -i 's/stereo=StereoInput.open(this)/stereo=null/' app/src/main/java/local/y700/sensevoice/WakeService.kt
+          ! grep -F 'StereoInput.open(' app/src/main/java/local/y700/sensevoice/WakeService.kt
+          D=app/src/main/java/local/y700/sensevoice
+          sed -i '/private fun dispatchConfirmedWake(detector:LocalWakeDetector){/a\        if(packageName=="local.y700.stereolab"){detector.reset();return}' "$D/WakeService.kt"
+          sed -i '/private const val LEASE=/a\    @JvmStatic fun lab(c:Activity){\n        check(c.packageName=="local.y700.stereolab")\n        check(prefs(c).edit().remove(KEY).remove(STAGE).putBoolean("wake_enabled",true).putBoolean("wake_test_only",true).putString("wake_frontend_profile","beamform").commit())\n        c.startForegroundService(Intent(c,WakeService::class.java).setAction("wake"))\n    }' "$D/MicIsolationGate.kt"
+          sed -i '/String op=getIntent()/a\        if("lab".equals(op)){MicIsolationGate.lab(this);getWindow().addFlags(128);return;}' "$D/MicIsolationActivity.java"
+          gradle --no-daemon -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" --max-workers=3 :app:assembleRelease
+          B=$(ls -d "$ANDROID_HOME"/build-tools/*|sort -V|tail -1)
+          keytool -genkeypair -alias lab -keystore "$RUNNER_TEMP/lab.p12" -storepass localtest -keyalg RSA -dname CN=StereoLab -validity 2
+          "$B/apksigner" sign --ks "$RUNNER_TEMP/lab.p12" --ks-pass pass:localtest --out lab.apk app/build/outputs/apk/release/app-release-unsigned.apk
+          "$B/apksigner" verify --print-certs lab.apk
+          "$B/aapt" dump badging lab.apk|grep -F "package: name='local.y700.stereolab' versionCode='104' versionName='2.7.60'"
+          sha256sum lab.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: single-voice
+          path: lab.apk
+          compression-level: 0
+          retention-days: 1
