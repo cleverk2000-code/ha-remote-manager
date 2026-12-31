@@ -1,0 +1,67 @@
+name: Verify kitchen light names in mobile dashboard UI
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ha-kitchen-dashboard-qa-20261231.yml']
+permissions: {}
+jobs:
+  verify:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify.cjs <<'JS'
+          const {chromium}=require('playwright');const assert=require('node:assert/strict');
+          const pairs=[['light.bestin_light_1_0','싱크대'],['light.bestin_light_1_1','인덕션'],['light.bestin_light_1_2','식탁']];
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const now=Date.now();assert(now>=Date.parse('2026-12-31T00:04:00Z')&&now<Date.parse('2026-12-31T01:00:00Z'));
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:360,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();
+            const findRows=async()=>page.locator('hui-entities-card').evaluateAll((cards,ids)=>cards.map(c=>(c._config?.entities||[]).filter(e=>ids.includes(e?.entity)).map(e=>[e.entity,e.name])).filter(a=>a.length===3),pairs.map(x=>x[0]));
+            async function groupCheck(url,label){
+              await page.goto(base.origin+url,{waitUntil:'domcontentloaded',timeout:60000});
+              for(let i=0;i<40;i++){
+                const rows=await findRows();
+                if(rows.length){assert.deepEqual(rows[0],pairs);console.log(label,JSON.stringify(rows[0]));return}
+                await page.waitForTimeout(750)
+              }
+              throw new Error(label+' missing target group')
+            }
+            await groupCheck('/dwains-more/home#jubang','ROOM_UI_VERIFIED');
+            await page.goto(base.origin+'/dwains-more/devices#light',{waitUntil:'domcontentloaded',timeout:60000});
+            const dev=page.locator('ddmore-devices-card').first();await dev.waitFor({state:'attached',timeout:45000});
+            const g=dev.locator('[data-light-group="주방"]');await g.waitFor({state:'visible',timeout:45000});await g.scrollIntoViewIfNeeded();
+            const card=g.locator('hui-entities-card');await card.waitFor({state:'visible',timeout:40000});
+            const rows=await card.evaluate(e=>e._config.entities.map(x=>[x.entity,x.name]));
+            console.log('DEVICE_UI_ROWS',JSON.stringify(rows));assert.deepEqual(rows,pairs);
+            const dyn=await dev.evaluate((el,ids)=>ids.map(id=>[id,el._entityDisplayName(id)]),pairs.map(x=>x[0]));
+            assert.deepEqual(dyn,pairs.map(([id,n])=>[id,'주방 '+n]));console.log('GLOBAL_DYNAMIC_LABELS_VERIFIED',JSON.stringify(dyn));
+            const mp=await dev.evaluate(async el=>el._hass.callWS({type:'dwains_more/more_pages/get'}));
+            for(const [folder,meta] of Object.entries(mp?.more_pages||{})){
+              const item=await dev.evaluate(async (el,f)=>el._hass.callWS({type:'dwains_more/more_page/get',foldername:f}),folder);
+              const serialized=JSON.stringify(item.card||{});
+              const targets=pairs.map(x=>serialized.includes(x[0]));
+              const stale=[1,2,3].filter(n=>serialized.includes('주방조명'+n)||serialized.includes('주방 조명'+n));
+              console.log('MORE_PAGE_AUDIT',meta.name,targets,stale);
+              assert(stale.length===0);
+            }
+            await page.goto(base.origin+'/dashboard-unknown/home',{waitUntil:'domcontentloaded',timeout:60000});
+            const frame=page.locator('at-a-glance-frame').filter({has:page.getByText('주방 조명',{exact:true})}).first();
+            await frame.waitFor({state:'attached',timeout:45000});await frame.scrollIntoViewIfNeeded();
+            const glance=frame.locator('hui-entities-card');await glance.waitFor({state:'visible',timeout:40000});
+            const gr=await glance.evaluate(e=>e._config.entities.map(x=>[x.entity,x.name]));assert.deepEqual(gr,pairs);
+            console.log('GLANCE_UI_VERIFIED',JSON.stringify(gr));
+            console.log('ALL_KITCHEN_UI_VERIFIED_NO_CONTROL_ACTIONS');
+           }finally{await browser.close()}
+          })().catch(e=>{console.error(e.message);process.exitCode=1})
+          JS
+          node verify.cjs
