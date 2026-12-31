@@ -1,0 +1,57 @@
+name: Check paired Y700 for Manager
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-manager-preflight.yml']
+permissions:
+  contents: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Read paired model and installed Voice version only
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+        run: |
+          python3 -u - <<'PY'
+          import hashlib,io,json,os,re,sys,time,urllib.request,urllib.error,zipfile
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              origin=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and origin.scheme=="https" and origin.hostname and not (origin.username or origin.password or origin.query or origin.fragment) and origin.path in ("","/")
+              root="https://"+origin.netloc
+              expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+              op=urllib.request.build_opener(NoRedirect())
+              def ha(service,payload,timeout=35):
+                  req=urllib.request.Request(root+"/api/services/y700adb/"+service+"?return_response",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=timeout) as res:
+                      return json.load(res)["service_response"]
+              def status():
+                  st=ha("status",{})
+                  assert st.get("hardware_serial")==expected and st.get("model")=="TB320FC","Unexpected device"
+                  return st["slideshow"]
+              try:before=status()
+              except Exception as e:
+                  print("ADB_CHECK",type(e).__name__,getattr(e,"code",None))
+                  raise
+              assert re.fullmatch(r"versionName=2\.\d+\.\d+",before)
+              print("VERIFIED_BEFORE",before)
+          try: main()
+          except Exception as error:
+              print("PREFLIGHT_FAILED",type(error).__name__)
+              sys.exit(1)
+          PY
