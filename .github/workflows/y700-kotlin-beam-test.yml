@@ -1,0 +1,433 @@
+name: Y700 y700-kotlin-beam-test
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-kotlin-beam-test.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - name: Build temporary local microphone route test
+        run: |
+          set -eu
+          B=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          J="$ANDROID_HOME/platforms/android-35/android.jar"
+          mkdir classes dex
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.y700.beamtrial">
+          <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
+          <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+          <application android:allowBackup="false" android:label="Y700 microphone check" android:theme="@android:style/Theme.Material.NoActionBar">
+          <activity android:name=".Check" android:permission="android.permission.DUMP" android:exported="true" android:excludeFromRecents="true" android:keepScreenOn="true"/>
+          </application></manifest>
+          EOF
+          sed -i 's/ android:keepScreenOn="true"//' AndroidManifest.xml
+          cat > Check.java <<'EOF'
+          package local.y700.beamtrial;
+          import android.app.Activity;
+          import android.os.*;
+          import android.media.*;
+          import java.util.*;
+          public class Check extends Activity {
+           volatile boolean active=true;
+           AudioManager am;
+           StringBuilder stats=new StringBuilder();
+           void log(String x){stats.append("REC_").append(x).append("\n");if(x.equals("DONE")){for(String line:stats.toString().split("\n")){android.util.Log.i("Y700Route",line);SystemClock.sleep(35);}}}
+           public void onCreate(Bundle b){
+             super.onCreate(b);
+             getWindow().addFlags(128);
+             android.widget.TextView v=new android.widget.TextView(this);v.setText("Y700 microphone channel test");setContentView(v);
+             am=getSystemService(AudioManager.class);
+             new Thread(this::test).start();
+           }
+           public void onPause(){active=false;super.onPause();}
+           void test(){
+             try{
+               SystemClock.sleep(900);
+               log("raw="+am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED));
+               for(MicrophoneInfo m:am.getMicrophones())if(m.getType()==15)log("mic group="+m.getGroup()+" idx="+m.getIndexInTheGroup()+" position="+m.getPosition().x+" "+m.getPosition().y);
+               ArrayList<AudioDeviceInfo> devices=new ArrayList<>();
+               for(AudioDeviceInfo d:am.getDevices(AudioManager.GET_DEVICES_INPUTS))if(d.getType()==15){
+                  devices.add(d);
+                  log("device="+d.getId()+" counts="+Arrays.toString(d.getChannelCounts()).replace('[','(').replace(']',')'));
+               }
+               probe(6,16000,3,null);
+               probe(9,48000,0,null);
+               probe(9,48000,1,null);
+               for(AudioDeviceInfo d:devices)probe(9,48000,2,d);
+               probe(6,16000,0,null);
+               for(AudioDeviceInfo d:devices)probe(6,48000,2,d);
+               probe(9,48000,0,null);
+             }catch(Throwable t){log("error="+t.getClass().getSimpleName());}
+             finally{log("DONE");runOnUiThread(this::finish);}
+           }
+           int played=0;
+           AudioTrack signal(int rate){
+             if(!active||played>=8||System.currentTimeMillis()>=java.time.Instant.parse("2026-12-31T06:27:00Z").toEpochMilli())return null;
+             short[] x=new short[rate/2];
+             for(int i=0;i<x.length;i++){
+               double t=i/(double)rate;
+               x[i]=(short)(4800*Math.min(1,Math.min(i,x.length-i)/300.0)*Math.sin(6.283185*(650*t+4700*t*t)));
+             }
+             AudioTrack a=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(1).setContentType(4).build())
+               .setAudioFormat(new AudioFormat.Builder().setEncoding(2).setChannelMask(4).setSampleRate(rate).build())
+               .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(x.length*2).build();
+             a.write(x,0,x.length);a.play();played++;return a;
+           }
+           void probe(int src,int rate,int mode,AudioDeviceInfo device){
+             if(!active)return;
+             String tag="s="+src+" hz="+rate+" mode="+mode+" pref="+(device==null?0:device.getId());
+             AudioRecord r=null;AudioTrack out=null;
+             try{
+                AudioFormat.Builder f=new AudioFormat.Builder().setSampleRate(rate).setEncoding(2);
+                if(mode==1)f.setChannelIndexMask(3);else f.setChannelMask(mode==3?16:12);
+                r=new AudioRecord.Builder().setAudioSource(src).setAudioFormat(f.build()).setBufferSizeInBytes(rate).build();
+                if(device!=null&&!r.setPreferredDevice(device)){log(tag+" rejected");return;}
+                r.startRecording();
+                short[] buf=new short[rate/25];
+                for(int i=0;i<8;i++)if(r.read(buf,0,buf.length)<=0)throw new IllegalStateException();
+                AudioRecordingConfiguration c=r.getActiveRecordingConfiguration();
+                if(c==null){log(tag+" noConfig");return;}
+                AudioDeviceInfo d=r.getRoutedDevice();
+                int ch=c.getFormat().getChannelCount();
+                tag+=" dev="+(d==null?0:d.getId())+" app="+r.getChannelCount()+" hal="+ch+" actual="+c.getFormat().getSampleRate()+" mute="+c.isClientSilenced();
+                if(c.isClientSilenced()||d==null||d.getType()!=15){log(tag);return;}
+                if(rate==48000)out=signal(rate);
+                local.y700.sensevoice.WakeBeamformer beamformer=new local.y700.sensevoice.WakeBeamformer();
+                short[] mono=new short[320];int frames=0,maximum=0;double minGain=1;
+                long[] cross=new long[15];int peak=0,pk=0,base=0,blocks=0;
+                String maps="";
+                try{for(MicrophoneInfo m:r.getActiveMicrophones()){maps+=m.getIndexInTheGroup()+":";for(android.util.Pair<Integer,Integer> pair:m.getChannelMapping())if(pair.second!=0)maps+=pair.first+"."+pair.second+",";}}catch(Exception ignored){}
+                int endCh=ch;
+                long l=0,h=0,z=0,sum=0;int neq=0,n=0;
+                for(int i=0;i<(out!=null?75:14);i++){
+                  int size=r.read(buf,0,buf.length);
+                  if(size==1920&&rate==48000&&mode!=3){
+                     beamformer.process(buf,mono);frames++;
+                     for(short v:mono)maximum=Math.max(maximum,Math.abs((int)v));
+                     minGain=Math.min(minGain,beamformer.getAttenuation());
+                  }
+                  if(i==12||i==60){AudioRecordingConfiguration ac=r.getActiveRecordingConfiguration();if(ac!=null)endCh=ac.getFormat().getChannelCount();}
+                  long power=0;
+                  for(int j=16;j+17<size;j+=2){
+                     power+=(long)buf[j]*buf[j];
+                     for(int k=-7;k<=7;k++)cross[k+7]+=(long)buf[j]*buf[j+2*k+1];
+                     int a=buf[j],b=mode==3?a:buf[j+1];
+                     if(a!=b)neq++;
+                     l+=a*a;h+=b*b;z+=a*b;double y=(a+b)*0.5;sum+=(long)(y*y);n++;
+                  }
+                  int rms=(int)Math.sqrt(power/Math.max(1,size/2)); if(rms>peak){peak=rms;pk=i;}if(i>58){base+=rms;blocks++;}
+                }
+                int best=7;for(int k=0;k<15;k++)if(cross[k]>cross[best])best=k;
+                log(tag+" end="+endCh+" peak="+peak+" at="+pk+" tail="+(base/Math.max(1,blocks))+" lag="+(best-7)+" map="+maps+" test="+(out!=null)+" rms="+(int)Math.sqrt(l/n)+","+(int)Math.sqrt(h/n)+" diff="+neq+" corr1k="+Math.round(1000*z/Math.sqrt(Math.max(1.0,(double)l*h)))+" beam="+(int)Math.sqrt(sum/n));
+                if(frames>0)log("KOTLIN src="+src+" mode="+mode+" dev="+d.getId()+" samples="+(frames*320)+" peak="+maximum+" minGain="+minGain+" degraded="+beamformer.getDegraded());
+                beamformer.close();
+                Arrays.fill(buf,(short)0);
+             }catch(Throwable t){log(tag+" error="+t.getClass().getSimpleName());}
+             finally{if(out!=null)out.release();if(r!=null)r.release();}
+           }
+          }
+          EOF
+          cat > WakeBeamformer.kt <<'EOF'
+          package local.y700.sensevoice
+          
+          import kotlin.math.PI
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.roundToInt
+          import kotlin.math.sin
+          import kotlin.math.sqrt
+          
+          /**
+           * Broadside beam for the Y700 TB320FC's two microphones approximately 5 cm apart.
+           * Screen-front sound is approximately equidistant from the ports: add the two
+           * synchronous inputs, not a blindly estimated delay that would steer to noise.
+           * A conservative lag/coherence estimate adds gentle broadband attenuation
+           * only for clearly off-axis, correlated input. Front/back is not separable.
+           * 61-tap anti-alias filter (0.625 ms group delay), then 48 kHz -> 16 kHz.
+           * No recorded audio, FFT, per-frame allocation, or extra detector confirmation.
+           */
+          internal class WakeBeamformer {
+              companion object {
+                  const val CAPTURE_RATE=48_000
+                  const val CAPTURE_FRAMES=960
+                  const val OUTPUT_FRAMES=320
+                  private const val MAX_LAG=7 // 0.05 m / 343 m/s * 48000 ~= 7 samples.
+                  private const val TAPS=61
+                  private const val HISTORY=TAPS-1
+                  private val filter=DoubleArray(TAPS){ i->
+                      val x=i-HISTORY/2
+                      val w=0.54-0.46*cos(2*PI*i/HISTORY)
+                      val fc=6750.0/CAPTURE_RATE
+                      w*(if(x==0)2*fc else sin(2*PI*fc*x)/(PI*x))
+                  }.also{ a->val dc=a.sum();for(i in a.indices)a[i]/=dc }
+              }
+              private val mixed=DoubleArray(CAPTURE_FRAMES+HISTORY)
+              private val diffL=IntArray(CAPTURE_FRAMES)
+              private val diffR=IntArray(CAPTURE_FRAMES)
+              private var spatialGain=1.0
+              private var degenerateFrames=0
+              var lag=0
+                  private set
+              var attenuation=1.0
+                  private set
+              val degraded get()=degenerateFrames>=125 // 2.5 s of active, flat/duplicated input.
+          
+              fun process(input:ShortArray,output:ShortArray){
+                  require(input.size==CAPTURE_FRAMES*2&&output.size==OUTPUT_FRAMES)
+                  var peakL=0
+                  var peakR=0
+                  var identical=0
+                  var previousL=input[0].toInt()
+                  var previousR=input[1].toInt()
+                  for(i in 0 until CAPTURE_FRAMES){
+                      val l=input[2*i].toInt()
+                      val r=input[2*i+1].toInt()
+                      diffL[i]=l-previousL
+                      diffR[i]=r-previousR
+                      previousL=l;previousR=r
+                      peakL=maxOf(peakL,abs(l));peakR=maxOf(peakR,abs(r))
+                      if(l==r)identical++
+                      mixed[HISTORY+i]=(l+r)*0.5
+                  }
+                  val active=maxOf(peakL,peakR)>=64
+                  val invalid=active&&(identical==CAPTURE_FRAMES||minOf(peakL,peakR)==0)
+                  degenerateFrames=if(invalid)(degenerateFrames+1).coerceAtMost(125) else 0
+          
+                  var desired=1.0
+                  lag=0
+                  if(active&&!invalid){
+                      val centered=correlation(0)
+                      var best=centered
+                      for(k in -MAX_LAG..MAX_LAG){
+                          if(k==0)continue
+                          val c=correlation(k)
+                          if(c>best+1e-6){best=c;lag=k}
+                      }
+                      // About +/-25 degrees from the broadside is deliberately retained.
+                      // A close-to-zero or ambiguous peak must NOT attenuate frontal speech.
+                      if(abs(lag)>=4&&best>=0.72&&best-centered>=0.055){
+                          val displacement=((abs(lag)-3)/4.0).coerceIn(0.0,1.0)
+                          val confidence=((best-centered-0.045)/0.14).coerceIn(0.0,1.0)
+                          desired=1.0-0.42*displacement*confidence
+                      }
+                  }
+                  val prior=spatialGain
+                  spatialGain+=(desired-spatialGain)*(if(desired<spatialGain)0.23 else 0.48)
+                  attenuation=spatialGain
+                  for(i in output.indices){
+                      val cursor=HISTORY+i*3
+                      var y=0.0
+                      for(k in filter.indices)y+=mixed[cursor-k]*filter[k]
+                      val gain=prior+(spatialGain-prior)*(i+1)/OUTPUT_FRAMES
+                      output[i]=(y*gain).roundToInt().coerceIn(-32768,32767).toShort()
+                  }
+                  // Retain only the FIR's 1.25 ms of history, never whole recordings.
+                  mixed.copyInto(mixed,0,CAPTURE_FRAMES,CAPTURE_FRAMES+HISTORY)
+                  mixed.fill(0.0,HISTORY)
+                  diffL.fill(0);diffR.fill(0)
+              }
+          
+              private fun correlation(delay:Int):Double{
+                  var xy=0.0
+                  var xx=0.0
+                  var yy=0.0
+                  var i=MAX_LAG+1
+                  while(i<CAPTURE_FRAMES-MAX_LAG){
+                      val x=diffL[i].toDouble()
+                      val y=diffR[i+delay].toDouble()
+                      xy+=x*y;xx+=x*x;yy+=y*y
+                      i+=2
+                  }
+                  return if(xx>1.0&&yy>1.0)(xy/sqrt(xx*yy)).coerceIn(-1.0,1.0) else 0.0
+              }
+              fun close(){
+                  mixed.fill(0.0);diffL.fill(0);diffR.fill(0)
+                  spatialGain=1.0;attenuation=1.0;lag=0;degenerateFrames=0
+              }
+          }
+          
+          EOF
+          if ! command -v kotlinc >/dev/null; then
+            echo 'fun main(){}' > dummy.kt
+            cat > build.gradle <<'EOG'
+          plugins { id 'org.jetbrains.kotlin.jvm' version '2.1.21' }
+          repositories { mavenCentral() }
+          tasks.register("beamJar",Jar) {
+            dependsOn classes
+            from sourceSets.main.output
+            from { configurations.runtimeClasspath.collect { zipTree(it) } }
+            duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+            archiveFileName = 'beam.jar'
+            destinationDirectory = projectDir
+          }
+          EOG
+            mkdir -p src/main/kotlin
+            cp WakeBeamformer.kt src/main/kotlin/
+            gradle -q beamJar
+          else
+            kotlinc WakeBeamformer.kt -include-runtime -d beam.jar
+          fi
+          javac -source 8 -target 8 -cp "$J:beam.jar" -d classes Check.java
+          printf '%s\n' '-keep class local.y700.beamtrial.Check { *; }' '-dontwarn **' > r8.pro
+          java -cp "$B/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 28 --pg-conf r8.pro --lib "$J" --output dex classes/local/y700/beamtrial/*.class beam.jar
+          "$B/aapt2" link -I "$J" --manifest AndroidManifest.xml -o base.apk
+          zip -qj base.apk dex/classes.dex
+          "$B/zipalign" 4 base.apk aligned.apk
+          keytool -genkeypair -alias trial -keystore trial.p12 -storepass tempcheck -keyalg RSA -dname CN=LocalFixture -validity 1
+          "$B/apksigner" sign --ks trial.p12 --ks-pass pass:tempcheck --out test.apk aligned.apk
+          "$B/apksigner" verify test.apk
+          "$B/aapt2" dump permissions test.apk | grep -q 'android.permission.RECORD_AUDIO'
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.49\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  
+                  src="#!/bin/sh\nset -eu\nserial=\"$1\"; host=\"$2\"; expect=\"$3\"\npkg=local.y700.manager\napp=local.y700.googlevoice\nact=\"$app/local.y700.sensevoice.DirectVoiceActivity\"\n\nui=/sdcard/.y700-tts-check.xml\nsh_y(){\n bash -c '\n   set -e\n   exec 3<>\"/dev/tcp/$1/5037\"\n   send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n   send \"host:transport:$2\"; send \"shell:$3\"; timeout 145 cat <&3\n ' _ \"$host\" \"$serial\" \"$*\"\n}\ntest \"$(sh_y getprop ro.serialno|tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model|tr -d '\\r\\n')\" = TB320FC\n\nd=$(mktemp -d /tmp/y700-tts-verify.XXXXXX)\nui=/sdcard/.ym-afe-check.xml\nsh_y dumpsys package \"$app\" | grep -q 'versionName=2.7.49'\nsh_y dumpsys package \"$pkg\" |grep -q \"versionName=1.0.0\"\necho KO_BOTH_PACKAGES_VERIFIED\nawake=0\nsh_y dumpsys power | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON' && awake=1 || true\nif [ \"$awake\" = 1 ] && ! sh_y dumpsys window|grep mCurrentFocus|grep -qi fotoo;then echo YM_BUSY;rm -rf \"$d\";exit 0;fi\nrestore(){\n if [ -n \"${owned:-}\" ];then sh_y pm uninstall local.y700.beamtrial |grep -q Success && echo YM_CLEANED || echo YM_CLEANUP_CHECK;fi\n sh_y rm -f \"$ui\" >/dev/null 2>&1 || true\n sh_y am start -W -n \"$app/local.y700.sensevoice.MainActivity\" >/dev/null 2>&1 || true\n sleep 6\n svc=$(sh_y dumpsys activity services \"$app\" 2>/dev/null || true)\n for service in FrameService WakeService MotionService; do\n   if printf '%s' \"$svc\" | grep -q \"ServiceRecord.*$service\"; then echo \"KO_SERVICE_$service\"; fi\n done\n if sh_y dumpsys window | grep mCurrentFocus | grep -qi fotoo; then echo KO_FOTOO_RESTORED; fi\n if [ \"$awake\" = 0 ]; then sh_y input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true;echo KO_SCREEN_SLEEP_RESTORED;fi\n rm -rf \"$d\"\n}\ntrap restore EXIT\nfixture=local.y700.beamtrial\nif sh_y pm path \"$fixture\"|grep -q '^package:';then echo YM_DUPLICATE;exit 2;fi\ntest \"$(date +%s)\" -lt 1798698360\nbash -c '\n set -e\n exec 3<>\"/dev/tcp/$1/5037\"\n send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n send \"host:transport:$2\"\n send \"exec:cmd package install -S $(wc -c < \"$3\" | tr -d \" \")\"\n cat \"$3\" >&3\n timeout 45 cat <&3\n' _ \"$host\" \"$serial\" \"$(dirname \"$0\")/test.apk\" | grep -q Success\necho YM_LOCAL_TEST_READY\n\nowned=yes\nsh_y input keyevent KEYCODE_WAKEUP >/dev/null\nsleep 4\nsh_y pm grant \"$fixture\" android.permission.RECORD_AUDIO >/dev/null\nsh_y am force-stop \"$app\"\nsleep 2\nsh_y am start -W -n \"$fixture/.Check\"|grep -q 'Status: ok'\npid=$(sh_y pidof \"$fixture\" |tr -d '\\r\\n'|cut -d' ' -f1)\ncase \"$pid\" in ''|*[!0-9]*) exit 3;;esac\nfor i in $(seq 1 38);do\n if sh_y \"logcat -d --pid=$pid -s Y700Route:I\" |grep -q 'REC_DONE';then break;fi\n sleep 2\ndone\nsh_y \"logcat -d --pid=$pid -s Y700Route:I\" |tr -d '\\r'|sed -n 's/.*\\(REC_.*\\)/\\1/p'\ntrue".encode()
+                  enc=base64.b64encode(src).decode()
+                  ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                  assert "FILEREADY" in ret
+                  try:
+                      for offset in range(0,len(enc),560):
+                          now=run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                          assert "CHUNKOK" in now
+                      current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                      assert "STAGEOK" in current
+                      blob=open("test.apk","rb").read()
+                      data=base64.b64encode(blob).decode()
+                      for off in range(0,len(data),700):
+                          assert "PARTOK" in run("printf '%s' '"+data[off:off+700]+"' >> \"$td/apk.b64\" && printf '\\n%s%s\\n' PART OK")
+                      assert "APKOK" in run("base64 -d \"$td/apk.b64\" > \"$td/test.apk\" && (printf '%s  %s\\n' '"+hashlib.sha256(blob).hexdigest()+"' \"$td/test.apk\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' APK OK")
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected))
+                      output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",350)
+                      for line in output.splitlines():
+                          ln=line.strip()
+                          if re.fullmatch(r"(?:AFE_[A-Za-z0-9_= .-]{1,180}|REC_[A-Za-z0-9_= .,:/()-]{1,300}|(?:KO|YM)_[A-Za-z0-9_]+|SCRIPTEXIT)(?: [0-9]+)?|engine=[A-Za-z]+ voice=[^ ]+ language=[a-z]{2} synthesis_ms=[0-9]+",ln):
+                              print(ln,flush=True)
+                      assert "SCRIPTEXIT 0" in output
+                  finally:
+                      try:run("rm -rf \"$td\"")
+                      except Exception:pass
+                  
+                  
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
+
