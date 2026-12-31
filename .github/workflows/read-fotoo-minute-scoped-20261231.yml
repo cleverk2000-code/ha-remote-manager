@@ -3,47 +3,73 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/read-fotoo-minute-scoped-20261231.yml']
-permissions:
-  contents: read
+permissions: {}
 jobs:
-  check:
+  read:
     if: ${{ github.run_attempt == 1 }}
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 3
     steps:
-      - uses: actions/checkout@v4
-      - run: pip install -q websocket-client==1.8.0
-      - name: Read encrypted match result only
+      - name: Query snapshot in volatile memory; return encrypted matching rows only
         env:
           HA_URL: ${{ secrets.HA_URL }}
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
         run: |
           python3 -u - <<'PY'
-          import base64,importlib.util,json,re,urllib.request,websocket,datetime as dt,time
+          import datetime as dt
           assert dt.datetime.now(dt.timezone.utc)<dt.datetime(2026,12,31,12,0,tzinfo=dt.timezone.utc)
-          spec=importlib.util.spec_from_file_location("d","scripts/deploy-dwain-liquid.py")
-          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
-          h=m.HA();tty=None
-          try:
-              info=h.call("supervisor/ingress/info",slug="core_ssh")
-              sess=h.call("supervisor/ingress/session",slug="core_ssh")["session"]
-              root=info["ingress_url"].rstrip("/")
-              assert info["state"]=="started" and re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_.=-]+",root)
-              cookie="ingress_session="+sess
-              auth=urllib.request.Request(h.origin+root+"/token",headers={"Cookie":cookie})
-              with m.HTTP.open(auth,timeout=12) as r: token=json.load(r).get("token","")
-              tty=websocket.create_connection(h.origin.replace("https://","wss://",1)+root+"/ws",origin=h.origin,cookie=cookie,subprotocols=["tty"],timeout=25,redirect_limit=0)
-              tty.send_binary(json.dumps({"AuthToken":token,"columns":1024,"rows":40}).encode())
-              tty.send_binary(b'0command -v sqlite3 >/dev/null && printf "FOTOO_%s\\n" SQL; command -v openssl >/dev/null && printf "FOTOO_%s\\n" SSL; command -v jq >/dev/null && printf "FOTOO_%s\\n" JQ; command -v docker >/dev/null && printf "FOTOO_%s\\n" DOCKER; command -v python3 >/dev/null && printf "FOTOO_%s\\n" PY; printf "FOTOOSINGLE_%s\\n" DONE\r')
-              buf=""
-              for _ in range(200):
-                  v=tty.recv()
-                  if isinstance(v,bytes) and v[:1]==b"0":
-                      buf+=v[1:].decode(errors="replace")
-                      if "FOTOOSINGLE_DONE" in buf: break
-              buf=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]","",buf).replace("\r","")
-              print("CAPS",sorted(set(re.findall(r"FOTOO_(?:SQL|SSL|JQ|DOCKER|PY)",buf))),"len",len(buf),flush=True)
-          finally:
-              if tty: tty.close()
-              h.close()
-          PY
+          import sqlite3,hashlib,json,os,base64,tempfile,datetime
+          from pathlib import Path
+          Q={"n":"4770186083202878531695409958218817573145032338574272708251127028422329167882144185092812232686590006864165073438032714932155311973226394269834986354567387115896758422281987151192786936659813879043648094408136827882920532385811676908887395751677262847965391237564671697136766315640767349247781484543775759820730516208891497041726594963178146641460362269841318514187060879521880483254739197860690346978818446628022176764288989902400883501891789561927666610764522081322432368444376977210600987518929249585197975681725470738677229879188035306332581801411945833042415800825797687287774138326938231414138700827577360918961217467697387999945593524525090745712859928781300200404599727826028905751808869563009775569674014967728708425810507342829965983125163564524058959496961403268694460137169913978372229624771176506178891491935380644498973142256547836213583668874337688637130626722710927662349646750089354656053143379122574537967833","salt":"10de48b74893166c23eacaccd2d1be35","h":{"b8451c63e999dc12e641ac47f4f46281dc02960cd443c75ed7e0c0430c0fcfbf":-30,"d43b1d58bc0ca6f639644b659507f920f2d6ff3229d8a7d147791e67ccc8956f":-29,"094d2df54d01e1d9c2c95ce0297d3ac747fbd619d3f87b2c82bd6c8dd7b3297c":-28,"4002620294d7362f9ac07507ff0338aa4990a51ef8eb87b4c6f13b527e77bf49":-27,"fce4bb300a62c8421bd0fad8d0150034f68d18b7079452686cffb32d9b917753":-26,"1df076b6d14656b5bb9e841f76d662b9135905466a8b9eea3f5123c1bc695d81":-25,"00df3f58ea3ce294ad71483094f6b5fd3ad2b248e2e4774e2bb8a7a70f2ae5b3":-24,"2642828277a8235acd056ce8c94372c3d179b4b9a35c045c6bec74c05e66e20a":-23,"dfa14e4c40e491c367de867eec5331bd5749a7423e4871c6cddcfa3f0af5dfeb":-22,"af685d48b5f025193f5ac96d2b2b48ffd4c33246f884c59e9fb7aab085ebb065":-21,"22e5c4dbfa5dc04b8f845c9eca03e14ff61b5aed9c16610f782b60ec71576e6d":-20,"2d4e8e73d87d0a03cca005cebe3580af2c88b75def9fea291969abbbe8bcff4d":-19,"97acdf13d685a44913170085a8e0945f43b29e17080b56e78f97656c51dc6f57":-18,"ce051a4a51bc5b6e35d9342a4f4cfb545e074463f44ac2e3faa14e29a50bd3a0":-17,"78504971486d194f8ae9e6c0dfd09c1439b742733b297b1782f82e0d5947a685":-16,"4deba23ab20e5c5a305e81233e10bc37cd2a6d6b0be105668183f12b762da83d":-15,"3623dcc42ade5ac2a13d01a9232227e1f0359f5885defc44e1b14138cdd02ed1":-14,"f35938c0d884eff99e14c9750a828bb698369ee16adcec977bb9c7356d0a04ba":-13,"2ffbce18bf6d9997a946697f70329bec7c311d70cf15de2d9f5b37ff38834d85":-12,"2f686877c167fecffff1122f227953f0d1e20ef7bcc2dd77679b04ed4c5b908b":-11,"5972aadcfbef757f3fd88883b07f782212919a361f30ed573b9499d394fb40cb":-10,"3c83d1339a09efc0806f3b3f90053dd7496407ebff7673f4c1a49c0878c564ee":-9,"4d638cc9c22725e3f5618e0b301aa658b0e654133772d1a9a05e20a8a66155c0":-8,"565c3018f00949a3c3edf30f97f559c6e38c091cb63053792d664ab446ed60c8":-7,"e2f92bf016f9741d42852373bb40fde68e3aa855893318f636740fb507624548":-6,"1cde0b2dadc4b5a789d65ac6df7599bbb07d7a86c05a61195b73b63ce738212c":-5,"6b20813449690184243881aa54d9aa2e18352b4909a23981dfb28fa6188709d4":-4,"8164833b8129dbd20199faf267feea8b629e80b5b0d40735638321bac0068746":-3,"5b5106418fe4c1c67b442baf56dfe02ae8a659c5cb46c0c6fd5a0375f6722490":-2,"55ce64f92062db6d5b66ed35be8c5d8340e15fa867c748bbe9b37be9d6a60ee7":-1,"7aef1d8bf2bae1252c4a875dfde7f97c9584ae87bdd900efa108e541613ea006":0,"2adae129593ef423f3ca97c1c1949de517a1008aef5ebf9646fbb7e623d7c46c":1,"4d0d98a203b5fbfed45b433fdd13e8179c04f5930b9af7a88226b69d038cf473":2,"f893f424efbf6642b9e86f69b34956e405b81c42f354105e057af2be1f600aa2":3,"e020a6250c80baf89d4c9a73ce71afd642a8d62c4ea2eab35ec70477a46ad99d":4,"5a28b020c7f94fcfa88b2c5aa224634a9e8ba75f7e4763b37b38c5e923731188":5,"ac6467d28ae3c8335e4515629209b24bb128979d47861014d8fbe852e17c14fc":6,"0aa1e1d3938de5a82b1c51661245c813ac492b12f074f3c85198e66d1b1ae456":7,"e363df0e04f4dbcc5094bee8553f0a85999fcfc98b06e4ae5f70c1e46c642a02":8,"d3f21fe21919e963e180b2506b79fec94f4e86bd82aafe4c1372d798f6797ca7":9,"5acf6b5269f7a2bfebf2e90e8f20d04ef971e911249d7fae46b12de23bb18ee0":10,"adecbc9b482a496a650929860c7ba44ebaa63f75e09e81dcd33b9f12bcd1a482":11,"b909f5f7f88e79f2fe742ac997144739102b72844ccfd11e8170abc20d79cc54":12,"cb0828a2a1d6448c49b57f59c7aeb49e62e301aab8d4898020d055fbb8f53485":13,"9bb6ddbcc0b3fd612f0eb24ed5c3aecdf633c68b6ecfd52358751bfd03ed34a4":14,"d82bbaad839a7b272cc8c9ce3c5d9d1e5d4435eadf45d062cfe390464f2e55cf":15,"9a4649da43d86aaf7cbcce60ca6519464f4619b57e7aa1b1a0b177ddc614cf6e":16,"27701441db0a2f0e33465762a1687966ea0774c51d7f9ee24ff155e8ba3ab5c0":17,"60440f5c2e8a2e625cccf400b3b01e5d4573c5c72ca7a4658863a938fdd83081":18,"31c8e20c85d7a80654017af24dc375c78219233855818c4f02d3a2a0c93a90d3":19,"81b1978c392af52d3bf587da3a81eba668fc8964b48efdb2c7af9f0261b3d8b1":20,"4ff0a4b8894b9cad0071fdeaf8defb9b6ab2f81bbf2bddbebc35911a7a3327fb":21,"bffe5f6e8f13c78a9ce8f0243e83c95240a5e2c7b95e7a2d59843cafaa398d28":22,"b648c75255de7f2278e336178f1e19fc55d6bac7eb843cd8c20749882eccb457":23,"79ef5bffe22364050ddf8bf6ac50fc976bf613cfff1f5ca74f6ce6a527cdeef9":24,"0bea3a1c4f292f3e1e01b18e24042a805bf4af2f960d495e059c74a6cdc5d4cd":25,"57f3762789879609fca985c6fe75df38ef2db6a6e44a9a6df802bb6f4d784057":26,"4b3db1b096f543ac68b0ef0da6efca31013d68d07ecc18d3bfc2775adaf39564":27,"39ca8fbe16b9c89193ead39c8335d0cf470f7697c3a03631d3082ec177baa651":28,"c12525f236160f72d3fdb1c0595a466112070d059d02a28a9f74ef7818c46228":29,"9fb7dcb03e0ff858a219ff7ff3eb613ae75af3ee657c057e52ccf47c83d2735f":30}}
+          def mgf(seed,n):
+           return b''.join(hashlib.sha256(seed+i.to_bytes(4,'big')).digest() for i in range((n+31)//32))[:n]
+          def enc(msg):
+           n=int(Q['n']);k=(n.bit_length()+7)//8;hl=32
+           z=hashlib.sha256(b'').digest()+b'\0'*(k-len(msg)-2*hl-2)+b'\1'+msg
+           seed=os.urandom(hl);db=bytes(a^b for a,b in zip(z,mgf(seed,k-hl-1)));es=bytes(a^b for a,b in zip(seed,mgf(db,hl)))
+           return base64.b64encode(pow(int.from_bytes(b'\0'+es+db,'big'),65537,n).to_bytes(k,'big')).decode()
+          def send(x):
+           b=json.dumps(x,ensure_ascii=False,separators=(',',':')).encode()
+           for i in range(0,len(b),280): print("FOTOOSINGLE "+enc(b[i:i+280]),flush=True)
+          import urllib.request
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ['HA_URL'].strip());tok=os.environ['HA_TOKEN'].strip()
+          assert u.scheme=='https' and u.hostname and not(u.username or u.password or u.query or u.fragment) and u.path in ('','/') and tok
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+           def redirect_request(self,*a,**k):return None
+          op=urllib.request.build_opener(NoRedirect())
+          def read(path,limit):
+           req=urllib.request.Request('https://'+u.netloc+path,headers={'Authorization':'Bearer '+tok})
+           with op.open(req,timeout=20) as res: result=res.read(limit+1)
+           assert len(result)<=limit
+           return result
+          meta=json.loads(read('/api/fotoo_phone/v1/admin/snapshots',65536))['backups']
+          if not meta:
+           send({'status':'empty_vault'});raise SystemExit(0)
+          payload=read('/api/fotoo_phone/v1/admin/snapshots/latest',8*1024*1024)
+          assert payload[:15]==b'SQLite format 3' and payload[15]==0
+          rec=(meta[0]['received_utc'],None)
+          with sqlite3.connect(':memory:') as c:
+           c.deserialize(payload);del payload
+           if True:
+            c.execute('PRAGMA query_only=ON')
+            matched={}
+            def row(m): 
+             key=hashlib.sha256((Q['salt']+':'+str(m//60)).encode()).hexdigest()
+             if key not in Q['h']:return None
+             return matched.setdefault(Q['h'][key],{'gps':0,'named':0,'photo_label':0,'distinct':0,'name':None})
+            for m,num in c.execute('SELECT taken_utc/60*60,count(*) FROM points GROUP BY taken_utc/60'):
+             x=row(m)
+             if x is not None:x['gps']=num
+            for m,num in c.execute('SELECT taken_utc/60*60,count(*) FROM named_times GROUP BY taken_utc/60'):
+             x=row(m)
+             if x is not None:x['named']=num
+            for m,num in c.execute('SELECT taken_utc/60*60,count(*) FROM photo_labels GROUP BY taken_utc/60'):
+             x=row(m)
+             if x is not None:x['photo_label']=num
+            for m,name,distinct in c.execute('SELECT minute_utc,name,distinct_names FROM minute_labels'):
+             x=row(m)
+             if x is not None:x.update(distinct=distinct,name=name)
+            near=sorted(matched,key=lambda x:(abs(x),x))
+            send({'status':'ok','snapshot':rec[0],'exact':matched.get(0,{'gps':0,'named':0,'photo_label':0,'distinct':0,'name':None}),'nearest':[{ 'offset_min':i,**matched[i]} for i in near if i!=0][:4],'within_10':sum(abs(i)<=10 for i in near),'within_30':len(near)})
+                    PY
