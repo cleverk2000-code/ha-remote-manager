@@ -1,0 +1,260 @@
+name: Apply selected Y700 TTS pitch settings
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-tts-selected-fresh-term-20261231.yml']
+permissions:
+  actions: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" 
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=2000 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-160000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+
+                  def open_term():
+                      nonlocal term,sock
+                      if term:
+                          try:term.close()
+                          except Exception:pass
+                      # Fresh authenticated sessions avoid terminal ingress idle expiry.
+                      try:sock.close()
+                      except Exception:pass
+                      sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+                      assert json.loads(sock.recv()).get("type")=="auth_required"
+                      sock.send(json.dumps({"type":"auth","access_token":token}))
+                      assert json.loads(sock.recv()).get("type")=="auth_ok"
+                      info=supervisor("/addons/core_ssh/info")
+                      assert info.get("state")=="started" and info.get("ingress")
+                      path,cookie=connect_ingress("core_ssh",info)
+                      assert b"ttyd" in admin(path,cookie,"").lower()
+                      auth=json.loads(admin(path,cookie,"token")).get("token","")
+                      assert isinstance(auth,str) and len(auth)<1024
+                      term=websocket.create_connection(wsorigin+path+"ws",timeout=25,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                      term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  def close_term():
+                      nonlocal term
+                      if term:
+                          term.close()
+                          term=None
+                  mgrslug="53652749_y700_manager"
+                  m_info=supervisor("/addons/"+mgrslug+"/info")
+                  assert m_info.get("state")=="started"
+                  m_path,m_cookie=connect_ingress(mgrslug,m_info)
+                  def manager_cmd(q):
+                      request=urllib.request.Request(origin+m_path+"command",data=json.dumps(q).encode(),headers={"Cookie":m_cookie,"Content-Type":"application/json","X-Y700":"1"})
+                      with op.open(request,timeout=20) as res: return json.load(res)
+                  def manager_status():
+                      return manager_cmd({"op":"status"})
+                  before=manager_status()
+                  assert before.get("result")=="ok" and before.get("version")=="2.7.62" and not before.get("paused"), "Unexpected production baseline"
+                  saved_keys=("voice","frame","motion","paused","microphone","overlay","boxConfigured","sensitivity","gain","fade","micSaved")
+                  saved={k:before.get(k) for k in saved_keys}
+                  assert all(saved[k] is not None for k in saved_keys)
+                  print("TTS_BEFORE", before["version"],before["engine"],before["speaker"],before["rate"],"voice",saved["voice"],"mic",saved["micSaved"],"frame",saved["frame"],"motion",saved["motion"],flush=True)
+                  # Only wait for the exact requested signed release; never select latest.
+                  release_url="https://api.github.com/repos/cleverk2000-code/y700-voice-ha-apk/releases/tags/google-v2.7.63"
+                  end=time.monotonic()+30
+                  while True:
+                      try:
+                          req=urllib.request.Request(release_url,headers={"Accept":"application/vnd.github+json","User-Agent":"Y700-release-verification"})
+                          with op.open(req,timeout=20) as resp: release=json.load(resp)
+                          break
+                      except urllib.error.HTTPError as e:
+                          if e.code!=404 or time.monotonic()>end: raise
+                          time.sleep(20)
+                  assert release["target_commitish"]=="af56c278ce00c3a58c883bc9be85f88f31c28a25" and not release["draft"] and not release["prerelease"]
+                  assets={a["name"]:a for a in release["assets"]}
+                  apk=assets["Y700-GoogleVoice-2.7.63.apk"]
+                  assert apk["size"]>1000000 and apk["size"]<128*1024*1024
+                  def release_text(name):
+                      url=assets[name]["browser_download_url"]
+                      assert url=="https://github.com/cleverk2000-code/y700-voice-ha-apk/releases/download/google-v2.7.63/"+name
+                      with urllib.request.urlopen(url,timeout=20) as f: return f.read(20000).decode()
+                  lines=release_text("SHA256SUMS").splitlines()
+                  sha=next(l.split()[0] for l in lines if l.split()[-1].endswith("Y700-GoogleVoice-2.7.63.apk"))
+                  assert re.fullmatch(r"[a-f0-9]{64}",sha)
+                  assert release_text("SIGNING-CERT-SHA256").strip()=="5a65d5e44d55932b3ac6b7827c9546dd71abe47ca090b10a8a3a468ec5a1bcda"
+                  print("SIGNED_TTS_RELEASE_VERIFIED",sha,flush=True)
+                  assert m_info.get("version")=="1.0.1","Manager 1.0.1 precondition"
+                  print("MANAGER_PITCH_ADDON_READY",flush=True)
+
+                  # Snapshot the verified device in a fresh short terminal session; persist only
+                  # guard flags needed to restore previously enabled Fotoo, not personal content.
+                  guard="#!/bin/sh\n# Source into an authorized, short-lived Y700 deployment/diagnostic shell.\n# Caller must supply sh_y() (ADB shell bound to the verified device) and\n# Y700_EXPECTED_SERIAL. Never use after a user's intentional permission change.\n# Capture before force-stop/reinstall; restore in the existing EXIT cleanup AND\n# explicitly before reporting success. No other service or role is modified.\n\nFOTOO_COMPONENT=local.y700.googlevoice/local.y700.sensevoice.FotooDateService\n_fotoo_identity() {\n    [ -n \"${Y700_EXPECTED_SERIAL:-}\" ] &&\n    [ \"$(sh_y getprop ro.serialno | tr -d '\\r\\n')\" = \"$Y700_EXPECTED_SERIAL\" ] &&\n    [ \"$(sh_y getprop ro.product.model | tr -d '\\r\\n')\" = TB320FC ] &&\n    [ \"$(sh_y am get-current-user | tr -d '\\r\\n')\" = 0 ]\n}\n_fotoo_services() {\n    sh_y \"settings --user 0 get secure enabled_accessibility_services\" | tr -d '\\r\\n'\n}\n_fotoo_global() {\n    sh_y \"settings --user 0 get secure accessibility_enabled\" | tr -d '\\r\\n'\n}\n_fotoo_valid() {\n    case \"$1\" in *[!A-Za-z0-9_.:/]*) return 1;; *) return 0;; esac\n}\n_fotoo_declared() {\n    sh_y \"dumpsys package local.y700.googlevoice\" | grep -q 'local.y700.sensevoice.FotooDateService'\n}\nfotoo_guard_begin() {\n    _fotoo_identity || return 1\n    _fotoo_before=$(_fotoo_services)\n    _fotoo_was_enabled=0\n    case \":$_fotoo_before:\" in *\":$FOTOO_COMPONENT:\"*) _fotoo_was_enabled=1;; esac\n    _fotoo_before_global=$(_fotoo_global)\n    [ \"$_fotoo_was_enabled\" = 0 ] || _fotoo_declared || return 1\n    _fotoo_guard_armed=1\n}\nfotoo_guard_restore() {\n    [ \"${_fotoo_guard_armed:-0}\" = 1 ] || return 1\n    _fotoo_identity || return 1\n    # A service disabled before our operation must remain disabled; never\n    # grant a new permission automatically.\n    [ \"$_fotoo_was_enabled\" = 1 ] || return 0\n    _fotoo_declared || return 1\n    _fotoo_current=$(_fotoo_services)\n    case \"$_fotoo_current\" in null|'') _fotoo_list=\"\";; *) _fotoo_list=$_fotoo_current;; esac\n    _fotoo_valid \"$_fotoo_list\" || return 1\n    case \":$_fotoo_list:\" in\n        *\":$FOTOO_COMPONENT:\"*) ;;\n        *) _fotoo_new=\"${_fotoo_list:+$_fotoo_list:}$FOTOO_COMPONENT\"\n           [ \"$(_fotoo_services)\" = \"$_fotoo_current\" ] || return 1\n           sh_y \"settings --user 0 put secure enabled_accessibility_services '$_fotoo_new'\" >/dev/null || return 1 ;;\n    esac\n    if [ \"$_fotoo_before_global\" = 1 ] && [ \"$(_fotoo_global)\" != 1 ]; then\n        sh_y \"settings --user 0 put secure accessibility_enabled 1\" >/dev/null || return 1\n    fi\n    case \":$(_fotoo_services):\" in *\":$FOTOO_COMPONENT:\"*) ;; *) return 1;; esac\n    # Confirm the system is using the actual service, not only the settings bit.\n    if [ \"$_fotoo_before_global\" = 1 ]; then\n        [ \"$(_fotoo_global)\" = 1 ] || return 1\n        _fotoo_count=0\n        while [ \"$_fotoo_count\" -lt 10 ]; do\n            if sh_y \"dumpsys accessibility\" | grep -q 'FotooDateService' &&\n               sh_y \"dumpsys activity services local.y700.googlevoice\" | grep -q 'FotooDateService'; then\n                printf '%s\\n' FOTOO_ACCESSIBILITY_RESTORED_AND_ACTIVE\n                return 0\n            fi\n            _fotoo_count=$((_fotoo_count + 1))\n            sleep 1\n        done\n        return 1\n    fi\n}\n"
+                  td="/tmp/y700-tts-"+os.environ["GITHUB_RUN_ID"]
+                  assert re.fullmatch(r"/tmp/y700-tts-[0-9]+",td)
+                  guard_url="https://raw.githubusercontent.com/cleverk2000-code/ha-remote-manager/dcb16e335c709cc151837874e9f7f1cc177dd27b/scripts/y700-fotoo-accessibility-guard.sh"
+                  helper="sh_y(){ bash -c 'set -e; exec 3<>/dev/tcp/$1/5037; send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }; send \"host:transport:$2\"; send \"shell:$3\"; timeout 35 cat <&3' _ "+shlex.quote(host)+" "+shlex.quote(adb_serial)+" \"$*\"; }"
+                  init=helper+"; td="+shlex.quote(td)+"; Y700_EXPECTED_SERIAL="+shlex.quote(expected)
+                  open_term()
+                  x=run(init+"; umask 077; mkdir \"$td\" && curl -fsSL --connect-timeout 5 --max-time 15 "+guard_url+" -o \"$td/guard.sh\" && printf '%s  %s\\n' '"+hashlib.sha256(guard.encode()).hexdigest()+"' \"$td/guard.sh\" | sha256sum -c >/dev/null && . \"$td/guard.sh\" && fotoo_guard_begin && printf '%s %s\\n' \"$_fotoo_was_enabled\" \"$_fotoo_before_global\" > \"$td/state\" && printf '\\n%s%s\\n' SNAP OK; if sh_y dumpsys power | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON';then printf '\\n%s%s\\n' SCREEN AWAKE;else printf '\\n%s%s\\n' SCREEN SLEEP;fi",timeout=60)
+                  assert "SNAPOK" in x,"Fotoo snapshot failed"
+                  was_awake="SCREENAWAKE" in x
+                  print("FOTOO_PRE_SNAPSHOT_OK",flush=True)
+                  close_term()
+                  def guard_restore(clean=False):
+                      open_term()
+                      command=init+"; . \"$td/guard.sh\"; read -r _fotoo_was_enabled _fotoo_before_global < \"$td/state\"; _fotoo_guard_armed=1; fotoo_guard_restore && printf '\\n%s%s\\n' GUARD RESTORED"
+                      if clean:command+=" && rm -f \"$td/guard.sh\" \"$td/state\" && rmdir \"$td\""
+                      x=run(command,timeout=60)
+                      assert "GUARDRESTORED" in x,"Fotoo guard restore failed"
+                      print("FOTOO_GUARD_OK",flush=True)
+                      close_term()
+                  def rest_service(action,payload,timeout=150):
+                      rq=urllib.request.Request(origin+"/api/services/y700adb/"+action+"?return_response",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                      with op.open(rq,timeout=timeout) as response:return json.load(response)
+                  woke=False
+                  try:
+                      result=rest_service("install_apk",{"version":"2.7.63","confirm":True})
+                      response=result.get("service_response",result)
+                      if response.get("sha256") is not None:assert response["sha256"]==sha
+                      d=rest_service("status",{},30)["service_response"]
+                      assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.63\s*",d.get("slideshow",""))
+                      print("Y700_APK_VERSION_VERIFIED",flush=True)
+                      guard_restore()
+                      m_path,m_cookie=connect_ingress(mgrslug,supervisor("/addons/"+mgrslug+"/info"))
+                      for _ in range(6):
+                          time.sleep(2)
+                          try:
+                              after=manager_status()
+                              if after.get("version")=="2.7.63":break
+                          except Exception:pass
+                      else:raise RuntimeError("Y700 app status unavailable")
+                      if any(saved[k] and not after.get(k) for k in ("voice","frame","motion")):
+                          open_term()
+                          cmd=init+"; "
+                          if not was_awake:
+                              cmd+="sh_y input keyevent KEYCODE_WAKEUP >/dev/null; "
+                              woke=True
+                          x=run(cmd+"sh_y am start -W -n local.y700.googlevoice/local.y700.sensevoice.MainActivity >/dev/null; printf '\\n%s%s\\n' APP STARTED",timeout=45)
+                          assert "APPSTARTED" in x
+                          close_term()
+                          time.sleep(6)
+                      for setting,value in (("engine","supertonic"),("speaker","F1"),("rate","80"),("pitch","110")):
+                          current=manager_status()
+                          if str(current.get(setting))!=value:
+                              applied=manager_cmd({"op":"set","key":setting,"value":value})
+                              assert applied.get("result")=="ok" and str(applied.get(setting))==value
+                      after=manager_status()
+                      assert after.get("version")=="2.7.63" and after.get("engine")=="supertonic" and after.get("speaker")=="F1" and after.get("rate")==80 and after.get("pitch")==110
+                      assert all(after.get(k)==v for k,v in saved.items()),"Unrelated settings/service state changed"
+                      print("Y700_TTS_APPLIED_VERIFIED",after["version"],after["engine"],after["speaker"],after["rate"],after["pitch"],"voice",after["voice"],"mic",after["micSaved"],"frame",after["frame"],"motion",after["motion"],flush=True)
+                  finally:
+                      guard_restore(True)
+                      if woke:
+                          open_term()
+                          run(init+"; sh_y input keyevent KEYCODE_SLEEP >/dev/null")
+                          close_term()
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
+
