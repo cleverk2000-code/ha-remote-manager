@@ -1,0 +1,65 @@
+name: Verify Y700 production recorder geometry (read-only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-read-session-route-2750.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  route:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Report only recorder geometry, not audio or raw logs
+        env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt, json, os, re, urllib.parse as u, urllib.request as h
+          class NoRedirect(h.HTTPRedirectHandler):
+              def redirect_request(self, *args): return None
+          def run():
+              now=dt.datetime.now(dt.timezone.utc)
+              event=json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+              if abs((now-dt.datetime.fromisoformat(event["head_commit"]["timestamp"])).total_seconds())>600: raise ValueError("stale")
+              base=u.urlsplit(os.environ["HA_URL"].strip())
+              if base.scheme!="https" or not base.hostname or base.username or base.password or base.query or base.fragment or base.path not in ('','/'): raise ValueError("origin")
+              op=h.build_opener(NoRedirect())
+              def service(name, args=None):
+                  req=h.Request("https://"+base.netloc+"/api/services/y700adb/"+name+"?return_response", data=json.dumps(args or {}).encode(),headers={"Authorization":"Bearer "+os.environ["HA_TOKEN"].strip(),"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as res: return json.load(res)["service_response"]
+              s=service("status")
+              if s.get("model")!="TB320FC" or s.get("slideshow","").strip()!="versionName=2.7.50": raise ValueError("device/version changed")
+              audio=service("audio_status").get("audio","")
+              logs=service("logcat",{"lines":1000}).get("log","")
+              print("CURRENT_PACKAGE_AND_VERSION_VERIFIED")
+              def geometry(line): 
+                  # Never echo raw dump, UID, package names, media data, device addresses, or speech.
+                  rate=re.findall(r'(?<!\d)(?:8000|16000|32000|44100|48000|96000)(?!\d)',line)
+                  mask=re.findall(r'(?:channels?|chan(?:nel)?[ _]?mask|ch[ _]?mask)[ =:/]+(0x[0-9a-fA-F]{1,8}|\d{1,4})\b',line,re.I)
+                  src=re.findall(r'\b(?:UNPROCESSED|MIC|VOICE_RECOGNITION|VOICE_COMMUNICATION|CAMCORDER|DEFAULT|HOTWORD)\b',line)
+                  return tuple(rate[:4]),tuple(mask[:4]),tuple(src[:3])
+              matched=0
+              for i,line in enumerate(audio.splitlines()):
+                  if "local.y700.googlevoice" in line and re.search(r'record|source|sample.?rate|riid|session|silenced|format',line,re.I):
+                      rate,mask,src=geometry(line)
+                      if rate or mask or src:
+                          matched+=1
+                          if matched<=15: print("VOICE_GEOMETRY",rate,mask,src)
+              print("STATUS_CAPTURE_ENTRIES_FOUND",bool(matched))
+              keys=set()
+              for l in logs.splitlines():
+                  if "Y700AFE" not in l: continue
+                  m=re.search(r'AFE_(?:ROUTE_READY|START_RETRY|FALLBACK|ACTIVE|STREAM_STABLE)[\w =:.-]*',l)
+                  if m: keys.add(m.group(0)[:175])
+              for v in sorted(keys)[:20]: print("OWN_ROUTE",v)
+              print("OWN_GEOMETRY_TRACE_AVAILABLE",bool(keys))
+          try:run()
+          except Exception as exc:
+              print("CHECK_FAILED",type(exc).__name__,getattr(exc,"code",None));raise SystemExit(1)
+          PY
