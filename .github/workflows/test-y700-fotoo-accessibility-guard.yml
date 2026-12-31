@@ -1,0 +1,18 @@
+name: Test Y700 Fotoo accessibility recovery guard
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/y700-fotoo-accessibility-guard.sh'
+      - 'tests/test-y700-fotoo-accessibility-guard.sh'
+      - '.github/workflows/test-y700-fotoo-accessibility-guard.yml'
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh -n scripts/y700-fotoo-accessibility-guard.sh
+      - run: sh tests/test-y700-fotoo-accessibility-guard.sh
