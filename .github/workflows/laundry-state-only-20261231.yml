@@ -1,0 +1,282 @@
+name: Install two read-only laundry appliance status sensors and grouped card
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/laundry-state-only-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: |
+          git clone --depth 1 https://github.com/cleverk2000-code/dwains-lovelace-the-more.git source
+          test "$(git -C source rev-parse HEAD)" = "c7c9d58eb1f2f2d65f210db4b122414c7f67bd41"
+          node source/scripts/test-washer-power.cjs
+          node --check source/custom_components/dwains_more/js/dwains-dashboard.js
+          node source/scripts/test-room-aqi-title.cjs
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import copy,datetime,math
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"];now=datetime.datetime.now(datetime.timezone.utc)
+          assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+          area="setagsil"; card_file="zz-dwain-laundry-running.yaml"
+          W={"relay":"switch.setaggi_switch","power":"sensor.setaggi_power","old":"switch.setagsil_washer_power_active","new":"binary_sensor.setagsil_washer_running","name":"세탁기","icon":"mdi:washing-machine","helper":"input_boolean.setagsil_washer_running_latch","auto":"1798718400011","on":3,"hold":90,"low":"== 0"}
+          D={"relay":"switch.zigbee_switch_switch_2","power":"sensor.zigbee_switch_power_2","old":"switch.setagsil_plug_power_active","new":"binary_sensor.setagsil_food_disposer_running","name":"음식물처리기","icon":"mdi:trash-can-outline","helper":"input_boolean.setagsil_food_disposer_running_latch","auto":"1798718400012","on":10,"hold":120,"low":"< 10"}
+          specs=[W,D]
+          def state(e):return api("/api/states/"+e)
+          def waitstate(e):
+              for _ in range(20):
+                  try:return state(e)
+                  except urllib.error.HTTPError as exc:
+                      if exc.code!=404:raise
+                      time.sleep(1)
+              raise RuntimeError("Entity missing")
+          def registry():return {x["entity_id"]:x for x in ws("config/entity_registry/list")}
+          reg=registry()
+          original=ws("dwains_more/configuration/get")
+          orig_cards=copy.deepcopy(original["area_cards"].get(area,{}))
+          orig_order=copy.deepcopy(original.get("areas",{}).get(area,{}).get("room_card_order") or [])
+          assert card_file not in orig_cards and all(s["new"] not in reg and s["helper"] not in reg for s in specs)
+          physical={s["relay"]:state(s["relay"])["state"] for s in specs}
+          for s in specs:
+              assert reg[s["relay"]]["device_id"]==reg[s["power"]]["device_id"] and state(s["power"])["attributes"]["unit_of_measurement"]=="W"
+              assert reg[s["old"]]["area_id"]==area and original["entity_cards"][s["old"]]["type"]=="custom:ddmore-dual-plug-card"
+              print("BEFORE",s["name"],state(s["power"])["state"],state(s["old"])["state"],physical[s["relay"]])
+          assert original.get("installed_version") in ("3.12.8","3.12.9")
+          target="c7c9d58eb1f2f2d65f210db4b122414c7f67bd41"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          source=open("source/custom_components/dwains_more/js/dwains-dashboard.js","rb").read()
+          assert served==source
+          assert b"dwains-more-74680c57.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-74680c57.js")==served
+          api("/api/services/dwains_more/reload",{})
+          print("SOURCE_AND_SERVED_BUNDLE_IDENTICAL",hashlib.sha256(served).hexdigest(),flush=True)
+          def tpl(x):return "{{ "+x+" }}"
+          def co(x):return {"condition":"template","value_template":tpl(x)}
+          def act(h,enabled):return {"action":"input_boolean.turn_"+("on" if enabled else "off"),"target":{"entity_id":h}}
+          def render(t):return raw("/api/template",{"template":t}).decode().strip().lower()
+          def savecard(c):
+              z=ws("dwains_more/add_card",page="areas",area_id=area,filename=card_file.removesuffix(".yaml"),card_data=json.dumps(c,ensure_ascii=False),position=c["position"],colSpan=c["col_span"],rowSpan=c["row_span"],colSpanLg=c["col_span_lg"],rowSpanLg=c["row_span_lg"],colSpanXl=c["col_span_xl"],rowSpanXl=c["row_span_xl"])
+              assert z["card"]==c
+          def patch_layout(patch):
+              snap=api("/api/dwain_addon/layout")
+              assert snap["target"]=="dwains_more" and not snap.get("pending")
+              req={"revision":snap["revision"],"patch":{"entities":patch}}
+              z=api("/api/dwain_addon/layout",{"action":"preview",**req});assert "error" not in z
+              z=api("/api/dwain_addon/layout",{"action":"apply",**req});assert "error" not in z
+          def ex(ids,value):return ws("homeassistant/expose_entity",assistants=["conversation"],entity_ids=ids,should_expose=value)
+          def exposure():return ws("homeassistant/expose_entity/list")["exposed_entities"]
+          def delete(path):
+              req=urllib.request.Request(base+path,headers={"Authorization":"Bearer "+token},method="DELETE")
+              with opener.open(req,timeout=25) as r:return r.read()
+          created_helpers=[];created_entries=[];created_autos=[];card_made=False;layout_done=False;order_changed=False;voice_changed=False
+          exp_before=exposure()
+          patches={}
+          try:
+              for s in specs:
+                  R=s["relay"];P=s["power"];H=s["helper"];N=s["new"]
+                  wexpr="states('"+P+"')|float(-1)"
+                  valid="is_number(states('"+P+"')) and "+wexpr+" >= 0"
+                  relay_on="is_state('"+R+"','on')"; relay_off="is_state('"+R+"','off')"
+                  high=relay_on+" and ("+valid+") and "+wexpr+" >= "+str(s["on"])
+                  low=relay_on+" and ("+valid+") and "+wexpr+" "+s["low"]
+                  # Only internal input_boolean state is changed. No relay actions.
+                  for x in [0,1,3,4,5,9,10,150]:
+                      hw=high.replace("states('"+P+"')",str(x)).replace(relay_on,"true")
+                      lw=low.replace("states('"+P+"')",str(x)).replace(relay_on,"true")
+                      assert render(tpl(hw))==str(x>=s["on"]).lower()
+                      assert render(tpl(lw))==str((x==0) if s is W else (x<10)).lower()
+                  h=ws("input_boolean/create",name=H.split(".")[1])
+                  hid=h["id"];created_helpers.append(hid)
+                  assert hid==H.split(".")[1]
+                  waitstate(H)
+                  ws("config/entity_registry/update",entity_id=H,hidden_by="user")
+                  initial=False
+                  if state(R)["state"]=="on":
+                      try:
+                          power=float(state(P)["state"])
+                          initial=power>=s["on"] or (s is W and power>0 and state(s["old"])["state"]=="on")
+                      except ValueError:pass
+                  if initial:api("/api/services/input_boolean/turn_on",{"entity_id":H})
+                  auto={"id":s["auto"],"alias":s["name"]+" 전력 동작상태 감지","description":"상태 표시 전용. 실측 임계치와 연속 저전력 타이머. 플러그 제어 없음.","mode":"restart","max_exceeded":"silent","triggers":[
+                      {"trigger":"template","value_template":tpl(high),"id":"start"},
+                      {"trigger":"template","value_template":tpl(low),"id":"low"},
+                      {"trigger":"state","entity_id":R,"to":["on","off","unknown","unavailable"],"id":"relay"},
+                      {"trigger":"homeassistant","event":"start","id":"boot"},
+                      {"trigger":"event","event_type":"automation_reloaded","id":"reload"}
+                  ],"conditions":[],"actions":[{"choose":[
+                      {"conditions":[co(relay_off)],"sequence":[act(H,False)]},
+                      {"conditions":[co(high)],"sequence":[act(H,True)]},
+                      {"conditions":[co("("+low+") and is_state('"+H+"','on')")],"sequence":[
+                          {"wait_template":tpl("not ("+low+")"),"timeout":{"seconds":s["hold"]},"continue_on_timeout":True},
+                          co("not wait.completed and ("+low+")"),act(H,False)
+                      ]}
+                  ]}]}
+                  ap="/api/config/automation/config/"+s["auto"]
+                  api(ap,auto);created_autos.append(ap)
+                  assert api(ap)==auto
+                  assert not any(x in json.dumps(auto) for x in ('"action": "switch.turn_on"','"action": "switch.turn_off"','"action": "switch.toggle"'))
+                  # True binary sensor, not a switch. Explicit relay off is immediate;
+                  # invalid/missing power is unavailable rather than a false running state.
+                  value=tpl(relay_on+" and is_state('"+H+"','on')")
+                  avail=tpl(relay_off+" or ("+relay_on+" and ("+valid+") and states('"+H+"') in ['on','off'])")
+                  flow=api("/api/config/config_entries/flow",{"handler":"template","show_advanced_options":True})
+                  assert flow["type"]=="menu" and "binary_sensor" in flow["menu_options"]
+                  fp="/api/config/config_entries/flow/"+flow["flow_id"]
+                  form=api(fp,{"next_step_id":"binary_sensor"})
+                  fields={x.get("name") for x in form["data_schema"] if isinstance(x,dict)}
+                  valkey="state" if "state" in fields else "value_template"
+                  assert valkey in fields and "name" in fields and "additional_options" in fields,fields
+                  data={"name":s["name"]+" 동작상태",valkey:value,"additional_options":{"availability":avail}}
+                  if "device_class" in fields:data["device_class"]="running"
+                  result=api(fp,data)
+                  assert result["type"]=="create_entry",(result.get("type"),result.get("errors"),result.get("step_id"))
+                  eid=result["result"]["entry_id"];created_entries.append(eid)
+                  for i in range(20):
+                      match=[r for r in registry().values() if r.get("config_entry_id")==eid and r["entity_id"].startswith("binary_sensor.")]
+                      if len(match)==1:break
+                      time.sleep(1)
+                  else:raise RuntimeError("Binary sensor registry missing")
+                  arg={"entity_id":match[0]["entity_id"],"area_id":area,"icon":s["icon"],"name":s["name"]}
+                  if match[0]["entity_id"]!=N:arg["new_entity_id"]=N
+                  ws("config/entity_registry/update",**arg)
+                  st=waitstate(N)
+                  assert st["state"] in ("on","off","unavailable") and st["attributes"]["friendly_name"]==s["name"]
+                  if st["attributes"].get("device_class")!="running":
+                      ws("config/entity_registry/update",entity_id=N,device_class="running")
+                  print("STATUS_SENSOR_CREATED",N,st["state"],"ON_W",s["on"],"LOW_HOLD_S",s["hold"])
+                  patches[s["old"]]={"hidden_in_area":True,"hidden":True,"excluded":True}
+                  patches[R]={"hidden_in_area":True,"excluded":True}
+                  patches[N]={"hidden_in_area":True,"hidden":False,"excluded":False,"disabled":False,"friendly_name":s["name"]}
+                  # Ensure newly created automation runs its initialization branch.
+                  astate=next((a for a in ws("get_states") if a["entity_id"].startswith("automation.") and str(a["attributes"].get("id"))==s["auto"]),None)
+                  assert astate and astate["state"]=="on"
+                  api("/api/services/automation/trigger",{"entity_id":astate["entity_id"],"skip_condition":True},timeout=20)
+              card={"type":"entities","show_header_toggle":False,"entities":[{"entity":s["new"],"name":s["name"],"icon":s["icon"],"tap_action":{"action":"none"},"hold_action":{"action":"none"}} for s in specs],
+                    "position":"bottom","col_span":"2","row_span":"1","col_span_lg":"3","row_span_lg":"1","col_span_xl":"4","row_span_xl":"1"}
+              patch_layout(patches);layout_done=True
+              savecard(card);card_made=True
+              # Preserve the exact surrounding room order. Replace old two cards with one.
+              if orig_order:
+                  new_order=[];placed=False
+                  oldkeys={"entity:"+s["old"] for s in specs}
+                  for key in orig_order:
+                      if key in oldkeys:
+                          if not placed:new_order.append("card:"+card_file);placed=True
+                      else:new_order.append(key)
+                  if not placed:new_order.append("card:"+card_file)
+                  ws("dwains_more/sort_room_cards",area_id=area,order=new_order);order_changed=True
+              # Only the two old proxy switches are unexposed; actual physical relay remains for existing HA automations.
+              voice_ids=[s["old"] for s in specs]+[s["relay"] for s in specs]+[s["helper"] for s in specs]
+              ex(voice_ids,False);voice_changed=True
+              exp=exposure()
+              assert all(exp.get(e,{}).get("conversation",False) is False for e in voice_ids)
+              final=ws("dwains_more/configuration/get")
+              assert final["area_cards"][area]=={**orig_cards,card_file:card}
+              if order_changed:assert final["areas"][area]["room_card_order"]==new_order
+              for s in specs:
+                  assert final["entities"][s["old"]]["hidden_in_area"] and final["entities"][s["old"]]["excluded"]
+                  assert final["entities"][s["new"]]["hidden_in_area"] and not final["entities"][s["new"]]["excluded"]
+                  assert state(s["relay"])["state"]==physical[s["relay"]]
+                  assert state(s["new"])["attributes"].get("device_class")=="running"
+              html=raw("/").decode()
+              import re
+              revs=set(re.findall(r'/dwains_more/js/dwains-dashboard-loader\.js\?version=(\d+\.\d+\.\d+-[0-9a-f]{16})',html))
+              if len(revs)==1:api("/api/events/dwains_more_reload",{"frontend_revision":next(iter(revs))})
+              print("LAUNDRY_READ_ONLY_STATUS_VERIFIED",[(s["name"],state(s["new"])["state"]) for s in specs],"relay unchanged and old switches hidden")
+          except Exception as exc:
+              print("SCOPED_ROLLBACK",type(exc).__name__)
+              if voice_changed:
+                  try:
+                      for e in voice_ids:
+                          if exp_before.get(e,{}).get("conversation") is True:ex([e],True)
+                  except Exception:pass
+              if order_changed:
+                  try:ws("dwains_more/sort_room_cards",area_id=area,order=orig_order)
+                  except Exception:pass
+              if card_made:
+                  try:ws("dwains_more/remove_card",page="areas",area_id=area,filename=card_file.removesuffix(".yaml"))
+                  except Exception:pass
+              if layout_done:
+                  try:
+                      restore={e:{k:original.get("entities",{}).get(e,{}).get(k,False) for k in values if k in ("hidden","excluded","hidden_in_area")} for e,values in patches.items()}
+                      patch_layout(restore)
+                  except Exception:pass
+              for ap in created_autos:
+                  try:delete(ap)
+                  except Exception:pass
+              for eid in created_entries:
+                  try:delete("/api/config/config_entries/entry/"+eid)
+                  except Exception:pass
+              for h in created_helpers:
+                  try:ws("input_boolean/delete",input_boolean_id=h)
+                  except Exception:pass
+              raise
+          finally:w.close()
+          PY
