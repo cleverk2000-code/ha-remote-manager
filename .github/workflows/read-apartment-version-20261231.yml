@@ -1,0 +1,40 @@
+name: Read installed Apartment version only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-apartment-version-20261231.yml']
+permissions: {}
+jobs:
+  read:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,json,re,websocket
+          from urllib.parse import urlsplit
+          from datetime import datetime,timezone,timedelta
+          assert datetime.now(timezone.utc)<datetime(2026,12,31,8,10,tzinfo=timezone.utc)
+          uri=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/")
+          w=websocket.create_connection("wss://"+uri.netloc+"/api/websocket",timeout=20,redirect_limit=0)
+          try:
+           assert json.loads(w.recv()).get("type")=="auth_required"
+           w.send(json.dumps({"type":"auth","access_token":token}))
+           assert json.loads(w.recv()).get("type")=="auth_ok"
+           w.send(json.dumps({"id":1,"type":"supervisor/api","endpoint":"/addons/local_apartment/info","method":"get","timeout":20}))
+           r=json.loads(w.recv())
+           assert r.get("id")==1 and r.get("success")
+           v=r["result"]; v=v.get("data",v)
+           installed=str(v.get("version",""))
+           assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",installed)
+           print("APARTMENT_VERSION",installed)
+           print("APARTMENT_STATE",v.get("state"))
+          finally:w.close()
+          PY
