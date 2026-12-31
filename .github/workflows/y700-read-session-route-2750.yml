@@ -44,6 +44,19 @@ jobs:
                   mask=re.findall(r'(?:channels?|chan(?:nel)?[ _]?mask|ch[ _]?mask)[ =:/]+(0x[0-9a-fA-F]{1,8}|\d{1,4})\b',line,re.I)
                   src=re.findall(r'\b(?:UNPROCESSED|MIC|VOICE_RECOGNITION|VOICE_COMMUNICATION|CAMCORDER|DEFAULT|HOTWORD)\b',line)
                   return tuple(rate[:4]),tuple(mask[:4]),tuple(src[:3])
+              lines=audio.splitlines()
+              # Current RecordActivityMonitor snapshots precede its event history.
+              for i,l in enumerate(lines):
+                  if "pack:" not in l.lower() or not ("riid:" in l.lower() or "session:" in l.lower()): continue
+                  if re.search(r'\b(rec\s+(?:start|stop|release|update)|recording event|recorder riid)\b',l,re.I): continue
+                  own="local.y700.googlevoice" in l
+                  # Log format shape only, not identities, IDs/paths, or raw dump.
+                  block=" ".join(lines[i:i+4])
+                  ctx=re.search(r'client format.*?(?:(?:device|dev) format.*)?',block,re.I)
+                  tok=re.findall(r'\b(?:client|device|dev|format|enc|encoding|chan(?:nel)?(?:nel)?s?|mask|rate|sample.?rate|PCM_[A-Z0-9_]+|VOICE_[A-Z0-9_]+|UNPROCESSED|true|false|HZ)\b|\b0x[0-9a-fA-F]{1,8}\b|\b(?:8000|16000|32000|44100|48000|96000)\b',l,re.I)
+                  print("RECORD_CONFIG",("SELF" if own else "OTHER")," ".join(tok[:65]))
+              for k in ("RecordActivityMonitor","RecordActivityMonitor dump","Recording configurations","recording configuration","AudioRecordingConfiguration","Audio mode:","mMode="):
+                  print("DUMP_KEY",k, k.lower() in audio.lower())
               matched=0
               for i,line in enumerate(audio.splitlines()):
                   if "local.y700.googlevoice" in line and re.search(r'record|source|sample.?rate|riid|session|silenced|format',line,re.I):
