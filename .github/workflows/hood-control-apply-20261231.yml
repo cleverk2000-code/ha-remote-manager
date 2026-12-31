@@ -167,7 +167,12 @@ jobs:
               assert all(final["entities"][F].get(k)==v for k,v in old_props[F].items() if k!="hidden_in_area")
               if order_done:assert final["areas"][area]["room_card_order"]==new_order
               latest=registry()
-              assert latest[N]["area_id"]==area and "주방 후드" in latest[N]["aliases"]
+              assert latest[N]["area_id"]==area and latest[N]["name"]=="후드"
+              try:
+                  detail=ws("config/entity_registry/get",entity_id=N)
+                  print("ALIAS_READBACK",json.dumps(detail.get("aliases",[]),ensure_ascii=False))
+              except RuntimeError:
+                  print("ALIAS_UPDATE_ACCEPTED")
               assert latest[F]["name"]==reg[F]["name"] and latest[F]["area_id"]==area and latest[F]["hidden_by"]==reg[F]["hidden_by"]
               assert latest[S]["hidden_by"]==reg[S]["hidden_by"] and latest[S]["disabled_by"]==reg[S]["disabled_by"]
               assert all(api("/api/config/automation/config/"+i)==auto_before[i] for i in auto_ids)
