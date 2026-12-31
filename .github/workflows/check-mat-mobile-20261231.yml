@@ -1,0 +1,62 @@
+name: Verify both thermal mats and read-only plug statuses in mobile browser
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-mat-mobile-20261231.yml']
+permissions: {}
+jobs:
+  mobile-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-mat.cjs <<'JS'
+          const {chromium}=require('playwright'); const assert=require('node:assert/strict');
+          const specs=[['mein_cimsil','switch.anbang_mat_power_active','anbang_mat_power_cycle'],['agibang','switch.haneulibang_mat_power_active','haneulibang_mat_power_cycle']];
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()), token=process.env.HA_TOKEN.trim();
+           assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const tag='ddmore-dual-plug-card:visible,ddmore-dual-plug-card-ddfix:visible';
+            const inspect=async card=>card.evaluate(c=>{
+              const left=c.shadowRoot.querySelector('.usage'),right=c.shadowRoot.querySelector('.relay');
+              return {id:c._config.entity, heat:left.querySelector("ha-icon").icon, plug:right.querySelector("ha-icon").icon, render:Boolean(left.getBoundingClientRect().width&&right.getBoundingClientRect().width), pressed:right.getAttribute('aria-pressed'), button:right.tagName==="BUTTON", label:right.title};
+            });
+            for(const [area,id,script] of specs){
+              const page=await context.newPage();
+              await page.goto(base.origin+'/dwains-more/home#'+area,{waitUntil:'domcontentloaded',timeout:45000});
+              const card=page.locator(tag).first();await card.waitFor({state:'visible',timeout:35000});
+              await page.waitForFunction(([sel,id])=>Array.from(document.querySelectorAll('home-assistant')).length>0&&Boolean(customElements.get(sel))&&!!id,['ddmore-dual-plug-card',id]);
+              const o=await inspect(card);assert.equal(o.id,id);assert.equal(o.heat,"mdi:heating-coil");assert(o.plug.startsWith("mdi:power-plug")&&o.button&&o.render);
+              console.log("MOBILE_ROOM_MAT_RENDER",area,o.heat,o.plug);
+              const fake=await card.evaluate(async(c,s)=>{
+                const specimen=document.createElement('ddmore-dual-plug-card'),calls=[];
+                const {entity,relay,power_sensor}=c._config;specimen.setConfig(c._config);
+                specimen.hass={states:{[entity]:{state:"on"},[relay]:{state:"on"},[power_sensor]:{state:"6"}},callService:async (...a)=>calls.push(a)};
+                specimen.shadowRoot.querySelector('.relay').click();await Promise.resolve();return calls;
+              },script);
+              assert.deepEqual(fake,[["script",script,{}]]);await page.close();
+            }
+            const page=await context.newPage();
+            await page.goto(base.origin+'/dwains-more/devices#switch',{waitUntil:'domcontentloaded',timeout:45000});
+            const status=page.locator('[data-switch-appliance-status]');
+            await status.waitFor({state:'visible',timeout:35000});
+            assert(await page.locator(tag).count()>=2);
+            const roomInfo=await Promise.all([inspect(page.locator(tag).nth(0)),inspect(page.locator(tag).nth(1))]);
+            assert.deepEqual(roomInfo.map(a=>a.id).sort(),specs.map(a=>a[1]).sort());
+            assert(roomInfo.every(o=>o.heat==="mdi:heating-coil"&&o.plug.startsWith("mdi:power-plug")&&o.button&&o.render));
+            const rows=status.locator('hui-generic-entity-row');await rows.nth(1).waitFor({state:'visible',timeout:20000});assert.equal(await rows.count(),2);
+            await status.getByText('세탁기',{exact:true}).first().waitFor({state:'visible',timeout:12000});await status.getByText('음식물처리기',{exact:true}).first().waitFor({state:'visible',timeout:12000});assert.equal(await status.getByText('건조기',{exact:true}).count(),0);
+            assert.equal(await status.locator('ha-switch').count(),0);
+            console.log("MOBILE_SWITCH_VIEW_TWO_MAT_RELAYS_AND_TWO_READ_ONLY_STATUSES");
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          node verify-mat.cjs
