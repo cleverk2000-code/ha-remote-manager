@@ -1,0 +1,58 @@
+name: Read Y700 final callback outcome from app-only REST logs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-final-result-rest-counts-20270101.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error
+          from urllib.parse import urlsplit
+          u=urlsplit(os.environ["HA_URL"].strip())
+          assert u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect())
+          origin="https://"+u.netloc
+          token=os.environ["HA_TOKEN"].strip()
+          expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+          step="status"
+          def call(action,payload):
+              req=urllib.request.Request(origin+"/api/services/y700adb/"+action+"?return_response",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+              with op.open(req,timeout=35) as resp:return json.load(resp)["service_response"]
+          try:
+              status=call("status",{})
+              assert status.get("hardware_serial")==expected and status.get("model")=="TB320FC"
+              assert status.get("slideshow","").strip()=="versionName=2.7.66"
+              print("DEVICE_VERIFIED 2.7.66",flush=True)
+              step="app_only_logcat"
+              logs=call("logcat",{"lines":1000}).get("log","")
+              print("APP_LOG_LINES",len(logs.splitlines()),flush=True)
+              tags=("Y700VoiceFinal","Y700PCM","Y700VoiceCue","Y700VoiceRetry","Y700AFE")
+              for tag in tags:
+                  print("TAG_COUNT",tag,sum(tag in line for line in logs.splitlines()),flush=True)
+              for line in logs.splitlines():
+                  for tag in tags:
+                      pos=line.find(tag)
+                      if pos<0:continue
+                      v=line[pos+len(tag):].lstrip(" :")
+                      if re.fullmatch(r"(?:route=(?:continuous|ready_pcm|ready_platform|follow) callback=(?:error code=\d+|results raw=\d+ nonblank=\d+ usable=\d+) heard=(?:true|false) usablePartial=(?:true|false)|COMMAND_BEAM_16K consumed=\d+|PCM_DIRECT_FALLBACK|recognizer_ready|retry silence timeout ms=\d+)",v.strip()):
+                          stamp=re.search(r"\d\d-\d\d \d\d:\d\d:\d\d\.\d+",line[:pos])
+                          print("DIAG",stamp[0] if stamp else "no_timestamp",tag,v.strip(),flush=True)
+                      elif tag=="Y700VoiceFinal":
+                          print("FINAL_TAG_UNPARSED",flush=True)
+          except Exception as e:
+              print("FAILED",step,type(e).__name__,"http_status",getattr(e,"code",None),"reason_type",type(getattr(e,"reason",None)).__name__,flush=True)
+              raise SystemExit(1)
+          PY
