@@ -38,7 +38,7 @@ jobs:
           wait
           while read -r url path hash; do printf '%s  %s\n' "$hash" "model/$path" | sha256sum -c; done < model-files
           curl -fLsS --max-time 120 https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime/1.23.2/onnxruntime-1.23.2.jar -o ort.jar
-          javac -cp ort.jar -d classes ko/app/src/main/java/org/robbiemed/kotts/engine/{Supertonic,MiniJson}.java ko/tools/DesktopTest.java
+          javac -cp ort.jar -d classes ko/app/src/main/java/org/robbiemed/kotts/engine/{Supertonic,MiniJson,TextChunker}.java ko/tools/DesktopTest.java
           for v in F1 F2 F3 F4 F5; do
             mkdir -p "out/$v"
             java -cp ort.jar:classes DesktopTest model "$v" 6 "out/$v" "안녕하세요. 무엇을 도와드릴까요?" "네, 거실 조명을 켰어요. 오늘도 좋은 하루 보내세요."
