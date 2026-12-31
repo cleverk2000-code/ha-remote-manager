@@ -1,0 +1,162 @@
+name: Read only washer power history and evaluate state thresholds
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/washer-pattern-audit-20261231.yml']
+permissions: {}
+concurrency:
+  group: washer-history-read
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime as dt,math,statistics,collections
+          from urllib.parse import urlencode,quote
+          utc=dt.timezone.utc
+          now=dt.datetime.now(utc)
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((now-dt.datetime.fromisoformat(stamp)).total_seconds())<3600
+          P="sensor.setaggi_power"; R="switch.setaggi_switch"; A="switch.setagsil_washer_power_active"
+          ids=[P,R,A]
+          for e in ids:
+              s=api("/api/states/"+e)
+              print("CURRENT",e,s["state"],s["attributes"].get("unit_of_measurement"))
+          def ts(x):
+              return dt.datetime.fromisoformat(x.replace("Z","+00:00")).timestamp()
+          end=now.timestamp()
+          start=(now-dt.timedelta(days=7)).isoformat()
+          path="/api/history/period/"+quote(start,safe="")+"?"+urlencode({"filter_entity_id":",".join(ids),"end_time":now.isoformat(),"no_attributes":"","minimal_response":""})
+          rawdata=api(path,timeout=100)
+          def timeline(rows):
+              out=[]
+              for row in rows:
+                  t=ts(row.get("last_changed") or row.get("last_updated"))
+                  if not out or row["state"]!=out[-1][1]:
+                      out.append((t,row["state"]))
+              return sorted(out)
+          data={}
+          for rows in rawdata:
+              if rows and rows[0].get("entity_id") in ids:data[rows[0]["entity_id"]]=timeline(rows)
+          assert P in data and len(data[P])>1,"no washer power history"
+          def number(v):
+              try: x=float(v);return x if math.isfinite(x) and x>=0 else None
+              except (ValueError,TypeError):return None
+          p=[(t,number(v)) for t,v in data[P]]
+          p=[(t,v) for t,v in p if t<=end]
+          intervals=[(t,p[i+1][0] if i+1<len(p) else end,v) for i,(t,v) in enumerate(p)]
+          intervals=[(a,b,v) for a,b,v in intervals if b>a]
+          print("HISTORY",len(p),"events","coverage_hours",round((end-p[0][0])/3600,2),"unknown_minutes",round(sum(b-a for a,b,v in intervals if v is None)/60,2))
+          def segments(pred):
+              out=[]
+              for a,b,v in intervals:
+                  if pred(v):
+                      if out and abs(out[-1][1]-a)<.001:out[-1]=(out[-1][0],b)
+                      else:out.append((a,b))
+              return out
+          def describe(xs):
+              a=[b-x for x,b in xs]
+              return {"count":len(a),"total_s":round(sum(a),1),"max_s":round(max(a),1) if a else 0,"top_s":[round(y,1) for y in sorted(a,reverse=True)[:10]]}
+          active=segments(lambda v:v is not None and v>=3)
+          positive=segments(lambda v:v is not None and v>0)
+          zeros=segments(lambda v:v==0)
+          low=segments(lambda v:v is not None and 0<v<3)
+          print("ALL_ZERO",json.dumps(describe(zeros)))
+          print("ALL_LOW_POSITIVE",json.dumps(describe(low)))
+          print("ALL_ACTIVE",json.dumps(describe(active)))
+          # Group high-power bursts into likely cycles separated by >=20 min without >=3 W.
+          # Do not label mode without program ground truth.
+          episodes=[]
+          for a,b in active:
+              if episodes and a-episodes[-1][1]<1200:episodes[-1]=(episodes[-1][0],b)
+              else:episodes.append((a,b))
+          print("EPISODE_COUNT",len(episodes))
+          def clipped(xs,a,b):
+              return [(max(x,a),min(y,b)) for x,y in xs if min(y,b)>max(x,a)]
+          for idx,(a,b) in enumerate(episodes,1):
+              before=next((p[1] for p in reversed(positive) if p[1]<=a),None)
+              after=next((x for x,y in zeros if x>=b),None)
+              vals=[v for x,y,v in intervals if min(y,b)>max(x,a) and v is not None]
+              z=clipped(zeros,a,b); l=clipped(low,a,b); below=clipped(segments(lambda v:v is not None and v<3),a,b)
+              bouts=clipped(active,a,b)
+              quant=sorted(vals)
+              detail={"episode":idx,"length_s":round(b-a,1),"peak_W":max(vals),"min_nonzero_W":min([v for v in vals if v>0],default=0),
+                      "active_bursts":len(bouts),"active_time_s":round(sum(y-x for x,y in bouts),1),
+                      "zero_inside":describe(z),"positive_below_3_inside":describe(l),"all_below_3_inside":describe(below),
+                      "next_zero_after_last_3W_s":round(after-b,1) if after is not None else None,
+                      "internal_zero_gaps":[[round(x-a,1),round(y-x,1)] for x,y in z[:30]],
+                      "internal_low_gaps":[[round(x-a,1),round(y-x,1)] for x,y in below if y-x>=5][:30]}
+              print("EPISODE",json.dumps(detail,separators=(",",":")))
+              # 5-minute bins, relative to episode start only. Record max & integrated zero/active time.
+              bins=[]
+              for k in range(int((b-a)//300)+1):
+                  x=a+k*300;y=min(b,x+300)
+                  if y<=x:continue
+                  m=[(max(t,x),min(u,y),v) for t,u,v in intervals if min(u,y)>max(t,x) and v is not None]
+                  if not m:continue
+                  bins.append([k,round(max(v for _,_,v in m),1),round(sum(q-p for p,q,v in m if v==0),1),round(sum(q-p for p,q,v in m if v>=3),1)])
+              print("EPISODE_5MIN_BINS",idx,json.dumps(bins,separators=(",",":")))
+          # Evaluate candidate thresholds & stable on-time using observed time-weighted intervals.
+          for th in [0.5,1,2,3,5,8,10]:
+              seg=segments(lambda v,th=th:v is not None and v>=th)
+              hit=[]
+              for a,b in episodes:
+                  in_ep=clipped(seg,a,b)
+                  if not in_ep:hit.append(None)
+                  else:hit.append(round(in_ep[0][0]-a,1))
+              print("ON_THRESHOLD",th,"bursts",len(seg),"ep_start_delay_s",json.dumps(hit),"min_burst_s",round(min([b-a for a,b in seg],default=0),1),"max_s",round(max([b-a for a,b in seg],default=0),1))
+          # Replay actual state machine: latch >=3 W; any positive maintains; zero starts an off timer.
+          for seconds in [30,60,90,120,180,240,300,600]:
+              transitions=[];state=False
+              for a,b,v in intervals:
+                  if v is None:
+                      if state:transitions.append((a,False,"unknown"));state=False
+                      continue
+                  if v>=3 and not state:
+                      state=True;transitions.append((a,True,"start"))
+                  if v==0 and state and b-a>=seconds:
+                      state=False;transitions.append((a+seconds,False,"zero"))
+              false_off=sum(1 for t,on,k in transitions if not on and any(a<t<b for a,b in episodes))
+              ons=sum(1 for t,on,k in transitions if on)
+              print("OFF_TIMEOUT",seconds,"starts",ons,"inside_episode_false_off",false_off,"final_state",state)
+          # Count actual derived state transitions and relay changes without publishing wall-clock timestamps.
+          for e in (A,R):
+              if e in data:
+                  counts=collections.Counter(v for _,v in data[e])
+                  span=round((end-data[e][0][0])/3600,2)
+                  print("STATE_HISTORY",e,"transitions",len(data[e]),"values",dict(counts),"hours",span)
+          w.close()
+          PY
