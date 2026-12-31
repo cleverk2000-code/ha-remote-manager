@@ -1,0 +1,204 @@
+name: Apply mat heating icons, 2-second recovery and Switches status cards
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mat-heat-cycle-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 13
+    steps:
+      - run: |
+          set -eu
+          git clone --depth 1 https://github.com/cleverk2000-code/dwains-lovelace-the-more.git source
+          test "$(git -C source rev-parse HEAD)" = "ca1041e67e60e0844d13a8c3e5e6b775df3d8eb9"
+          node --check source/custom_components/dwains_more/js/dwains-dashboard.js
+          node source/scripts/test-mat-power-cycle.cjs
+          node source/scripts/test-washer-power.cjs
+          node source/scripts/test-room-aqi-title.cjs
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,re
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+          target="ca1041e67e60e0844d13a8c3e5e6b775df3d8eb9"
+          expected_old="35f20a4246e453a6d689a5617d95159feb102615"
+          before=ws("dwains_more/configuration/get")
+          ops=json.load(open("source/deployment/ha/mat-power-cycle.json"))
+          ids={
+              "switch.anbang_mat_power_active":("switch.mein_cimsil_anbang_peulreogeu_socket","sensor.mein_cimsil_anbang_peulreogeu_power","anbang_mat_power_cycle"),
+              "switch.haneulibang_mat_power_active":("switch.haneulibang_haneulibang_peulreogeu_socket","sensor.haneulibang_haneulibang_peulreogeu_power","haneulibang_mat_power_cycle"),
+          }
+          expected_laundry=["binary_sensor.setagsil_washer_running","binary_sensor.setagsil_dryer_running","binary_sensor.setagsil_food_disposer_running"]
+          assert [x["entity"] for x in before["area_cards"]["setagsil"]["zz-dwain-laundry-running.yaml"]["entities"]]==expected_laundry
+          assert set(ops)=={s for _,_,s in ids.values()}
+          attr=api("/api/states/update.dwains_more")["attributes"]
+          assert attr["installed_version"]==expected_old and attr.get("in_progress") in (0,None,False)
+          assert hashlib.sha256(raw("/dwains_more/js/dwains-dashboard.js?version=old-mat")).hexdigest()=="4049ee9ab521fb38559381a0701703798c41f00405c610a0cb6d1f99b85e16c3"
+          for e,(relay,power,sid) in ids.items():
+              card=before["entity_cards"][e]
+              assert card["type"]=="custom:ddmore-dual-plug-card" and (card["entity"],card["relay"],card["power_sensor"])==(e,relay,power)
+              assert api("/api/states/"+power)["attributes"].get("unit_of_measurement") in ("W","kW")
+              assert api("/api/states/"+relay)["state"] in ("on","off")
+              assert before["entities"][relay]["excluded"]
+          def get_script(sid):
+              try:return api("/api/config/script/config/"+sid)
+              except urllib.error.HTTPError as e:
+                  if e.code!=404:raise
+                  return None
+          for sid,conf in ops.items():
+              current=get_script(sid)
+              assert current in (None,conf), "Unexpected existing script; undisclosed changes prevented"
+          for sid,conf in ops.items():
+              if get_script(sid) is None:
+                  response=api("/api/config/script/config/"+sid,conf,timeout=40)
+                  assert response.get("result")=="ok"
+              assert get_script(sid)==conf
+              for _ in range(20):
+                  try:
+                      assert api("/api/states/script."+sid)["state"]=="off"
+                      break
+                  except urllib.error.HTTPError as e:
+                      if e.code!=404:raise
+                  time.sleep(.5)
+              else:raise RuntimeError("Saved script did not load")
+          services=api("/api/services")
+          script_services=next(x["services"] for x in services if x["domain"]=="script")
+          assert set(ops)<=set(script_services)
+          print("TWO_VALIDATED_2S_MAT_SCRIPTS_LOADED_NOT_EXECUTED",flush=True)
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          source=open("source/custom_components/dwains_more/js/dwains-dashboard.js","rb").read()
+          assert served==source
+          assert b"dwains-more-9c2c5fd9.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-9c2c5fd9.js")==served
+          api("/api/services/dwains_more/reload",{})
+          after=ws("dwains_more/configuration/get")
+          assert after["entity_cards"]==before["entity_cards"] and after["area_cards"]==before["area_cards"] and after["entities"]==before["entities"]
+          html=raw("/").decode()
+          revs=set(re.findall(r'/dwains_more/js/dwains-dashboard-loader\.js\?version=(\d+\.\d+\.\d+-[0-9a-f]{16})',html))
+          if len(revs)==1:api("/api/events/dwains_more_reload",{"frontend_revision":next(iter(revs))})
+          print("SOURCE_AND_SERVED_BUNDLE_IDENTICAL",target,hashlib.sha256(served).hexdigest(),flush=True)
+          print("ROOM_CONFIGS_AND_READ_ONLY_LAUNDRY_UNCHANGED",flush=True)
+          w.close()
+          PY
+  mobile-check:
+    needs: update
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-mat.cjs <<'JS'
+          const {chromium}=require('playwright'); const assert=require('node:assert/strict');
+          const specs=[['mein_cimsil','switch.anbang_mat_power_active','anbang_mat_power_cycle'],['agibang','switch.haneulibang_mat_power_active','haneulibang_mat_power_cycle']];
+          (async()=>{
+           const base=new URL(process.env.HA_URL.trim()), token=process.env.HA_TOKEN.trim();
+           assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+           try{
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+            const page=await context.newPage();
+            const tag='ddmore-dual-plug-card,ddmore-dual-plug-card-ddfix';
+            const inspect=async card=>card.evaluate(c=>{
+              const left=c.shadowRoot.querySelector('.usage'),right=c.shadowRoot.querySelector('.relay');
+              return {id:c._config.entity, heat:left.querySelector("ha-icon").icon, plug:right.querySelector("ha-icon").icon, render:Boolean(left.getBoundingClientRect().width&&right.getBoundingClientRect().width), pressed:right.getAttribute('aria-pressed'), button:right.tagName==="BUTTON", label:right.title};
+            });
+            for(const [area,id,script] of specs){
+              await page.goto(base.origin+'/dwains-more/home#'+area,{waitUntil:'domcontentloaded',timeout:45000});
+              const card=page.locator(tag).first();await card.waitFor({state:'visible',timeout:35000});
+              await page.waitForFunction(([sel,id])=>Array.from(document.querySelectorAll('home-assistant')).length>0&&Boolean(customElements.get(sel))&&!!id,['ddmore-dual-plug-card',id]);
+              const o=await inspect(card);assert.equal(o.id,id);assert.equal(o.heat,"mdi:heating-coil");assert(o.plug.startsWith("mdi:power-plug")&&o.button&&o.render);
+              console.log("MOBILE_ROOM_MAT_RENDER",area,o.heat,o.plug);
+              const fake=await card.evaluate(async(c,s)=>{
+                const specimen=document.createElement('ddmore-dual-plug-card'),calls=[];
+                const {entity,relay,power_sensor}=c._config;specimen.setConfig(c._config);
+                specimen.hass={states:{[entity]:{state:"on"},[relay]:{state:"on"},[power_sensor]:{state:"6"}},callService:async (...a)=>calls.push(a)};
+                specimen.shadowRoot.querySelector('.relay').click();await Promise.resolve();return calls;
+              },script);
+              assert.deepEqual(fake,[["script",script,{}]]);
+            }
+            await page.goto(base.origin+'/dwains-more/devices#switch',{waitUntil:'domcontentloaded',timeout:45000});
+            const status=page.locator('[data-switch-appliance-status]');
+            await status.waitFor({state:'visible',timeout:35000});
+            assert(await page.locator(tag).count()>=2);
+            const roomInfo=await Promise.all([inspect(page.locator(tag).nth(0)),inspect(page.locator(tag).nth(1))]);
+            assert.deepEqual(roomInfo.map(a=>a.id).sort(),specs.map(a=>a[1]).sort());
+            assert(roomInfo.every(o=>o.heat==="mdi:heating-coil"&&o.plug.startsWith("mdi:power-plug")&&o.button&&o.render));
+            const rows=status.locator('hui-generic-entity-row');await rows.nth(1).waitFor({state:'visible',timeout:20000});assert.equal(await rows.count(),2);
+            const statusText=await status.innerText();assert(statusText.includes("세탁기")&&statusText.includes("음식물처리기")&&!statusText.includes("건조기"));
+            assert.equal(await status.locator('ha-switch').count(),0);
+            console.log("MOBILE_SWITCH_VIEW_TWO_MAT_RELAYS_AND_TWO_READ_ONLY_STATUSES");
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          node verify-mat.cjs
