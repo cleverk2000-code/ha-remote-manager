@@ -127,8 +127,8 @@ jobs:
               form=api(fp,{"next_step_id":"switch"})
               assert form["type"]=="form" and form["step_id"]=="switch"
               fields={x.get("name") for x in form["data_schema"] if isinstance(x,dict)}
-              assert {"name","state","turn_on","turn_off","additional_options"}<=fields,fields
-              data={"name":"후드","state":state_tpl,"turn_on":[{"stop":"후드는 본체에서 직접 켜세요."}],"turn_off":[{"action":D}],"additional_options":{"availability":avail_tpl}}
+              assert {"name","value_template","turn_on","turn_off","additional_options"}<=fields,fields
+              data={"name":"후드","value_template":state_tpl,"turn_on":[{"stop":"후드는 본체에서 직접 켜세요."}],"turn_off":[{"action":D}],"additional_options":{"availability":avail_tpl}}
               done=api(fp,data)
               assert done["type"]=="create_entry",(done.get("type"),done.get("errors"),done.get("step_id"))
               entry=done["result"]["entry_id"]
