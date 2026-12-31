@@ -1,0 +1,113 @@
+name: Include dryer running status in plug count
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dryer-plug-summary-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: |
+          git clone --depth 1 https://github.com/cleverk2000-code/dwains-lovelace-the-more.git source
+          test "$(git -C source rev-parse HEAD)" = "35f20a4246e453a6d689a5617d95159feb102615"
+          node source/scripts/test-washer-power.cjs
+          node --check source/custom_components/dwains_more/js/dwains-dashboard.js
+          node source/scripts/test-room-aqi-title.cjs
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,re
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+          N="binary_sensor.setagsil_dryer_running"; W="binary_sensor.setagsil_washer_running"; F="binary_sensor.setagsil_food_disposer_running"
+          before=ws("dwains_more/configuration/get"); c=before["area_cards"]["setagsil"]["zz-dwain-laundry-running.yaml"]
+          assert [e["entity"] for e in c["entities"]]==[W,N,F]
+          assert before["entities"][N]["excluded"] is True and before["entities"][N]["hidden_in_area"] is True
+          target="35f20a4246e453a6d689a5617d95159feb102615"
+          name="cleverk2000-code/dwains-lovelace-the-more"
+          installed=False
+          try:
+              repos=ws("hacs/repositories/list",categories=["integration"])
+          except RuntimeError as exc:
+              print("HACS_API",str(exc),flush=True); repos=[]
+          if repos:
+              repo=next((x for x in repos if x.get("full_name","").lower()==name),None)
+              if repo:
+                  assert repo.get("installed") and repo.get("domain")=="dwains_more" and str(repo.get("local_path","")).rstrip("/").endswith("/dwains_more")
+                  if not str(repo.get("installed_version","")).startswith(target[:7]):
+                      ws("hacs/repository/download",repository=str(repo["id"]),version=target)
+                  updated=next(x for x in ws("hacs/repositories/list",categories=["integration"]) if x.get("full_name","").lower()==name)
+                  assert str(updated.get("installed_version","")).startswith(target[:7])
+                  installed=True; print("HACS_UPDATED_MORE",updated.get("installed_version"),flush=True)
+          if not installed:
+              states=api("/api/states")
+              choices=[x for x in states if x["entity_id"].startswith("update.") and x["entity_id"]!="update.dwains_dashboard_update" and name in str(x["attributes"].get("release_url","")).lower() and int(x["attributes"].get("supported_features",0))&1]
+              print("ISOLATED_INSTALL_ENTITIES",[x["entity_id"] for x in choices],flush=True)
+              if len(choices)!=1: raise RuntimeError("No unique supported More installation service; use HACS UI")
+              e=choices[0]["entity_id"]
+              a=choices[0]["attributes"]
+              assert a.get("in_progress") in (None,False,0)
+              if not str(a.get("installed_version","")).startswith(target[:7]):
+                  api("/api/services/update/install",{"entity_id":e,"version":target},timeout=110)
+              for _ in range(25):
+                  a=api("/api/states/"+e)["attributes"]
+                  if str(a.get("installed_version","")).startswith(target[:7]) and a.get("in_progress") in (None,False,0): break
+                  time.sleep(2)
+              else: raise RuntimeError("More install version not confirmed")
+              print("MORE_INSTALL_VERIFIED",e,a.get("installed_version"),flush=True)
+
+          served=raw("/dwains_more/js/dwains-dashboard.js?version="+target[:8])
+          source=open("source/custom_components/dwains_more/js/dwains-dashboard.js","rb").read()
+          assert served==source
+          assert b"dwains-more-b5540de3.js" in raw("/dwains_more/js/dwains-dashboard-loader.js?version="+target[:8])
+          assert raw("/dwains_more/js/dwains-more-b5540de3.js")==served
+          api("/api/services/dwains_more/reload",{})
+          print("SOURCE_AND_SERVED_BUNDLE_IDENTICAL",hashlib.sha256(served).hexdigest(),flush=True)
+          snap=api("/api/dwain_addon/layout");assert snap["target"]=="dwains_more" and not snap.get("pending")
+          req={"revision":snap["revision"],"patch":{"entities":{N:{"excluded":False,"hidden_in_area":True,"hidden":False,"disabled":False}}}}
+          assert "error" not in api("/api/dwain_addon/layout",{"action":"preview",**req})
+          assert "error" not in api("/api/dwain_addon/layout",{"action":"apply",**req})
+          after=ws("dwains_more/configuration/get")
+          assert after["area_cards"]==before["area_cards"]
+          assert all(not after["entities"][e].get("excluded") and after["entities"][e]["hidden_in_area"] for e in (W,N,F))
+          states=[api("/api/states/"+e)["state"] for e in (W,N,F)]
+          html=raw("/").decode()
+          revs=set(re.findall(r'/dwains_more/js/dwains-dashboard-loader\.js\?version=(\d+\.\d+\.\d+-[0-9a-f]{16})',html))
+          if len(revs)==1:api("/api/events/dwains_more_reload",{"frontend_revision":next(iter(revs))})
+          print("THREE_READ_ONLY_PLUG_STATES",states,"expected_count",states.count("on"),"dashboard card order unchanged")
+          w.close()
+          PY
