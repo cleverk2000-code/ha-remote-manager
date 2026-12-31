@@ -1,0 +1,104 @@
+name: Distinguish food disposer standby pulses and sustained operation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/food-disposer-thresholds-20261231.yml']
+permissions: {}
+concurrency:
+  group: washer-history-read
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime as dt,math,statistics,collections
+          from urllib.parse import urlencode,quote
+          now=dt.datetime.now(dt.timezone.utc); end=now.timestamp()
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"];assert abs((now-dt.datetime.fromisoformat(stamp)).total_seconds())<3600
+          e="sensor.zigbee_switch_power_2"
+          path="/api/history/period/"+quote((now-dt.timedelta(days=7)).isoformat(),safe="")+"?"+urlencode({"filter_entity_id":e,"end_time":now.isoformat(),"no_attributes":"","minimal_response":""})
+          rows=api(path,timeout=100)[0]
+          p=[]
+          for r in rows:
+              t=dt.datetime.fromisoformat((r.get("last_changed") or r.get("last_updated")).replace("Z","+00:00")).timestamp()
+              try:v=float(r["state"]);v=v if math.isfinite(v) and v>=0 else None
+              except ValueError:v=None
+              if not p or p[-1][1]!=v:p.append((t,v))
+          p.sort()
+          ints=[(t,p[i+1][0] if i+1<len(p) else end,v) for i,(t,v) in enumerate(p)]
+          def seg(pred):
+              xs=[]
+              for a,b,v in ints:
+                  if b>a and pred(v):
+                      if xs and abs(xs[-1][1]-a)<.01:xs[-1]=(xs[-1][0],b)
+                      else:xs.append((a,b))
+              return xs
+          def group(xs,gap):
+              out=[]
+              for a,b in xs:
+                  if out and a-out[-1][1]<gap:out[-1]=(out[-1][0],b)
+                  else:out.append((a,b))
+              return out
+          def clip(xs,a,b):return [(max(x,a),min(y,b)) for x,y in xs if min(y,b)>max(x,a)]
+          def hist(a,b):
+              vals=collections.defaultdict(float)
+              for x,y,v in ints:
+                  if min(y,b)>max(x,a):
+                      bucket="unknown" if v is None else "0" if v==0 else "1-4" if v<5 else "5-9" if v<10 else "10-19" if v<20 else "20-99" if v<100 else "100+"
+                      vals[bucket]+=min(y,b)-max(x,a)
+              return {k:round(v) for k,v in vals.items()}
+          print("POWER_SPECTRUM_SECONDS",hist(p[0][0],end))
+          for th in [5,6,8,10,20,50,100]:
+              active=seg(lambda v:v is not None and v>=th)
+              eps=group(active,1800)
+              print("THRESHOLD",th,"episodes",len(eps),"durations_s",[round(b-a) for a,b in eps],"active_bouts",len(active))
+              for n,(a,b) in enumerate(eps):
+                  below=clip(seg(lambda v:v is not None and v<th),a,b)
+                  if b-a>=60:
+                      print("SESSION",th,n+1,"length_s",round(b-a),"spectrum",hist(a,b),"longest_below_s",round(max([q-x for x,q in below],default=0)),"largest_gaps",[round(q-x) for x,q in sorted(below,key=lambda z:z[1]-z[0],reverse=True)[:10]])
+          for threshold in [5,10,20,50]:
+              for hold in [30,60,90,120,180,300,600]:
+                  state=False;start_count=0;stop_count=0;on_seconds=0
+                  for a,b,v in ints:
+                      if v is None:
+                          if state:stop_count+=1
+                          state=False;continue
+                      if v>=threshold and not state:state=True;start_count+=1
+                      if state and v<=4 and b-a>=hold:state=False;stop_count+=1;on_seconds+=hold
+                      elif state:on_seconds+=b-a
+                  print("REPLAY",threshold,hold,"starts",start_count,"stops",stop_count,"hours",round(on_seconds/3600,2),"currently",state)
+          w.close()
+          PY
