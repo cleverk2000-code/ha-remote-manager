@@ -72,4 +72,4 @@ jobs:
              if x is not None:x.update(distinct=distinct,name=name)
             near=sorted(matched,key=lambda x:(abs(x),x))
             send({'status':'ok','snapshot':rec[0],'exact':matched.get(0,{'gps':0,'named':0,'photo_label':0,'distinct':0,'name':None}),'nearest':[{ 'offset_min':i,**matched[i]} for i in near if i!=0][:4],'within_10':sum(abs(i)<=10 for i in near),'within_30':len(near)})
-                    PY
+          PY
