@@ -1,0 +1,344 @@
+name: Y700 y700-beam-window
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-beam-window.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - name: Build disposable zero-permission local speech fixture
+        run: |
+          set -eu
+          B=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          J="$ANDROID_HOME/platforms/android-35/android.jar"
+          mkdir classes dex
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.y700.beamtrial">
+          <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
+          <queries><package android:name="org.robbiemed.kotts"/></queries>
+          <application android:allowBackup="false" android:label="Y700 microphone check" android:theme="@android:style/Theme.Material.NoActionBar">
+          </application><instrumentation android:name=".Check" android:targetPackage="local.y700.beamtrial"/></manifest>
+          EOF
+          sed -i 's/ android:keepScreenOn="true"//' AndroidManifest.xml
+          cat > Check.java <<'EOF'
+          package local.y700.beamtrial;
+          import android.app.*;
+          import android.os.*;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.speech.tts.*;
+          import java.util.concurrent.*;
+          import java.util.regex.*;
+          public class Check extends Instrumentation {
+           final String app="local.y700.googlevoice";
+           StringBuilder progress=new StringBuilder();
+           String stage="START";
+           UiAutomation ui;
+           TextToSpeech t;
+           void mark(String s){progress.append("YM_").append(s).append("\n");}
+           void waitMs(int ms){SystemClock.sleep(ms);}
+           public void onCreate(Bundle b){super.onCreate(b);start();}
+           AccessibilityNodeInfo find(AccessibilityNodeInfo root,String q){
+             if(root==null||!app.contentEquals(String.valueOf(root.getPackageName())))return null;
+             String txt=String.valueOf(root.getText()),desc=String.valueOf(root.getContentDescription());
+             if(q.startsWith("#")?q.substring(1).equals(String.valueOf(root.getClassName())):
+                q.startsWith("~")?txt.contains(q.substring(1)):txt.equals(q)||desc.equals(q))return root;
+             for(int i=0;i<root.getChildCount();i++){
+                AccessibilityNodeInfo a=find(root.getChild(i),q);if(a!=null)return a;
+             }
+             return null;
+           }
+           AccessibilityNodeInfo get(String q){
+              for(android.view.accessibility.AccessibilityWindowInfo w:ui.getWindows()){
+                 AccessibilityNodeInfo n=find(w.getRoot(),q);
+                 if(n!=null)return n;
+              }
+              return null;
+           }
+           void click(AccessibilityNodeInfo n){
+              if(n==null)throw new IllegalStateException();
+              for(;n!=null;n=n.getParent()){
+                 if(n.isClickable()&&n.performAction(AccessibilityNodeInfo.ACTION_CLICK)){waitMs(750);return;}
+              }
+              throw new IllegalStateException();
+           }
+           void click(String q){click(get(q));}
+           boolean scroll(boolean down){
+              AccessibilityNodeInfo n=get("#android.widget.ScrollView");
+              boolean ok=n!=null&&n.performAction(down?4096:8192);
+              waitMs(530);return ok;
+           }
+           void top(){for(int i=0;i<7&&scroll(false);i++);}
+           AccessibilityNodeInfo seek(String q){
+              for(int i=0;i<6;i++){
+                AccessibilityNodeInfo n=get(q);if(n!=null)return n;
+                if(!scroll(true))break;
+              }
+              return get(q);
+           }
+           void section(String name){
+              top();
+              for(int i=0;i<6;i++){
+                if(get(name+" 접기")!=null)return;
+                if(get(name+" 펼치기")!=null){click(name+" 펼치기");return;}
+                if(!scroll(true))break;
+              }
+              throw new IllegalStateException();
+           }
+           void profile(){
+              stage="MIC";
+              section("호출어와 마이크");
+              stage="PROFILE";
+              String[] labels={"모노 잡음 억제 · 빔포밍 끔","기존 입력","스테레오 채널 검증 + 잡음 억제 · 선택","정면 빔포밍 켜기 · 48kHz 내장 마이크"};
+              for(int i=0;i<5;i++){
+                 for(int j=0;j<labels.length;j++)if(get(labels[j])!=null){mark("PROFILE_"+j);return;}
+                 if(!scroll(true))break;
+              }
+              mark("PROFILE_NOT_VISIBLE");
+           }
+           String live(){
+             AccessibilityNodeInfo n=get("~초 남음");return n==null?"":String.valueOf(n.getText());
+           }
+           boolean active(String label){
+              return live().startsWith(label+" · ‘아리야’")&&System.currentTimeMillis()<java.time.Instant.parse("2026-12-31T06:27:00Z").toEpochMilli();
+           }
+           void trial(String label,boolean fast){
+             stage="TEST";
+             section("음성 인식 시험");
+             String def="기본 음성인식 모노";
+             String beam="정면 빔포밍 · 시험";
+             String mono="모노 잡음 억제 · 시험";
+             stage="ROUTE";
+             if(get(label)==null){
+                AccessibilityNodeInfo selected=get(def);
+                if(selected==null)selected=get(beam);
+                if(selected==null)selected=get(mono);
+                if(selected==null)selected=get("#android.widget.Spinner");
+                click(selected);
+                stage="OPTION";click(label);
+             }
+             stage="CONFIRM";
+             if(get(label)==null)throw new IllegalStateException();
+             mark((label.equals(beam)?"BEAM":"MONO")+(fast?"_SHORT":"_LONG"));
+             stage="BEGIN";
+             click(seek("호출어 시험 · 20초"));
+             for(int i=0;i<18&&!active(label);i++){
+                if(get("~시험 중단")!=null)break;
+                waitMs(320);
+             }
+             if(!active(label)){mark("NO_ACTIVE_TRIAL");return;}
+             stage="PLAY";
+             t.setSpeechRate(fast?1.2f:0.95f);
+             int sent=0;
+             for(int i=0;i<4;i++){
+                if(!active(label))break;
+                if(t.speak(fast?"아리야":"아리야아",TextToSpeech.QUEUE_FLUSH,null,"test"+i)==0)sent++;
+                waitMs(2950);
+             }
+             mark("SENT_"+sent);
+             for(int i=0;i<25&&active(label);i++)waitMs(500);
+             waitMs(500);
+             AccessibilityNodeInfo result=get("~시험 종료");
+             if(result==null){mark("NO_RESULT");return;}
+             Matcher m=Pattern.compile("([0-9]+)회 감지 · 최고 (-?[0-9]+) dBFS").matcher(result.getText());
+             if(m.find())mark("HITS_"+m.group(1)+"_PEAK_"+m.group(2).replace("-","N"));
+           }
+           public void onStart(){
+             try{
+               ui=getUiAutomation();
+               android.accessibilityservice.AccessibilityServiceInfo info=ui.getServiceInfo();
+               info.flags|=android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS|android.accessibilityservice.AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+               ui.setServiceInfo(info);
+               waitMs(500);
+               stage="ROOT";
+               for(android.view.accessibility.AccessibilityWindowInfo w:ui.getWindows()){
+                 AccessibilityNodeInfo r=w.getRoot();
+                 if(r!=null&&app.equals(String.valueOf(r.getPackageName())))mark("APP_WINDOW");
+               }
+               if(get("음성")!=null)mark("HAS_VOICE");
+               if(get("호출어와 마이크 펼치기")!=null)mark("HAS_MIC");
+               if(get("‹  설정")!=null)click("‹  설정");
+               stage="VOICE";
+               if(get("호출어와 마이크 펼치기")==null&&get("호출어와 마이크 접기")==null)click("음성");
+               profile();
+               stage="TTS";
+               CountDownLatch ready=new CountDownLatch(1);
+               t=new TextToSpeech(getTargetContext(),s->{if(s==0)ready.countDown();},"org.robbiemed.kotts");
+               if(!ready.await(6,TimeUnit.SECONDS))throw new IllegalStateException();
+               boolean voice=false;
+               for(Voice v:t.getVoices())if(v.getName().equals("ko-supertonic-F1")&&!v.isNetworkConnectionRequired()){voice=t.setVoice(v)==0;break;}
+               if(!voice)throw new IllegalStateException();
+               String beam="정면 빔포밍 · 시험";
+               trial(beam,true);
+               if(progress.indexOf("NO_ACTIVE_TRIAL")==-1)trial(beam,false);
+               mark("END");
+             }catch(Throwable e){mark("ERROR_"+stage+"_"+e.getClass().getSimpleName());}
+             finally{
+               if(t!=null){t.stop();t.shutdown();}
+               Bundle result=new Bundle();result.putString("stream","\n"+progress);finish(-1,result);
+             }
+           }
+          }
+          EOF
+          javac -source 8 -target 8 -cp "$J" -d classes Check.java
+          "$B/d8" --min-api 28 --lib "$J" --output dex classes/local/y700/beamtrial/*.class
+          "$B/aapt2" link -I "$J" --manifest AndroidManifest.xml -o base.apk
+          zip -qj base.apk dex/classes.dex
+          "$B/zipalign" 4 base.apk aligned.apk
+          keytool -genkeypair -alias trial -keystore trial.p12 -storepass tempcheck -keyalg RSA -dname CN=LocalFixture -validity 1
+          "$B/apksigner" sign --ks trial.p12 --ks-pass pass:tempcheck --out test.apk aligned.apk
+          "$B/apksigner" verify test.apk
+          "$B/aapt2" dump permissions test.apk | grep -q uses-permission && exit 1 || true
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.49\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  
+                  src="#!/bin/sh\nset -eu\nserial=\"$1\"; host=\"$2\"; expect=\"$3\"\npkg=local.y700.manager\napp=local.y700.googlevoice\nact=\"$app/local.y700.sensevoice.DirectVoiceActivity\"\n\nui=/sdcard/.y700-tts-check.xml\nsh_y(){\n bash -c '\n   set -e\n   exec 3<>\"/dev/tcp/$1/5037\"\n   send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n   send \"host:transport:$2\"; send \"shell:$3\"; timeout 145 cat <&3\n ' _ \"$host\" \"$serial\" \"$*\"\n}\ntest \"$(sh_y getprop ro.serialno|tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model|tr -d '\\r\\n')\" = TB320FC\n\nd=$(mktemp -d /tmp/y700-tts-verify.XXXXXX)\nui=/sdcard/.ym-afe-check.xml\nsh_y dumpsys package \"$app\" | grep -q 'versionName=2.7.49'\nsh_y dumpsys package \"$pkg\" |grep -q \"versionName=1.0.0\"\necho KO_BOTH_PACKAGES_VERIFIED\nawake=0\nsh_y dumpsys power | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON' && awake=1 || true\nif [ \"$awake\" = 1 ] && ! sh_y dumpsys window|grep mCurrentFocus|grep -qi fotoo;then echo YM_BUSY;rm -rf \"$d\";exit 0;fi\nrestore(){\n if [ -n \"${owned:-}\" ];then sh_y pm uninstall local.y700.beamtrial |grep -q Success && echo YM_CLEANED || echo YM_CLEANUP_CHECK;fi\n sh_y rm -f \"$ui\" >/dev/null 2>&1 || true\n sh_y am start -W -n \"$app/local.y700.sensevoice.MainActivity\" >/dev/null 2>&1 || true\n sleep 6\n svc=$(sh_y dumpsys activity services \"$app\" 2>/dev/null || true)\n for service in FrameService WakeService MotionService; do\n   if printf '%s' \"$svc\" | grep -q \"ServiceRecord.*$service\"; then echo \"KO_SERVICE_$service\"; fi\n done\n if sh_y dumpsys window | grep mCurrentFocus | grep -qi fotoo; then echo KO_FOTOO_RESTORED; fi\n if [ \"$awake\" = 0 ]; then sh_y input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true;echo KO_SCREEN_SLEEP_RESTORED;fi\n rm -rf \"$d\"\n}\ntrap restore EXIT\nfixture=local.y700.beamtrial\nif sh_y pm path \"$fixture\"|grep -q '^package:';then echo YM_DUPLICATE;exit 2;fi\ntest \"$(date +%s)\" -lt 1798698360\nbash -c '\n set -e\n exec 3<>\"/dev/tcp/$1/5037\"\n send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n send \"host:transport:$2\"\n send \"exec:cmd package install -S $(wc -c < \"$3\" | tr -d \" \")\"\n cat \"$3\" >&3\n timeout 45 cat <&3\n' _ \"$host\" \"$serial\" \"$(dirname \"$0\")/test.apk\" | grep -q Success\necho YM_LOCAL_TEST_READY\n\nowned=yes\nsh_y input keyevent KEYCODE_WAKEUP >/dev/null\nsleep 5\nfor i in 1;do\n sh_y am start -W -n \"$act\" |grep -q 'Status: ok' && echo YM_STARTED || echo YM_OPEN_FAILED\n sleep 1\n focus=$(sh_y dumpsys window|grep mCurrentFocus || true)\n if echo \"$focus\"|grep -qi 'Application Not Responding\\|isn.t responding\\|ANR';then echo YM_ANR;exit 2;fi\n if echo \"$focus\"|grep -qi 'null';then echo YM_NULL_FOCUS;fi\n if echo \"$focus\"|grep -qi 'Application Error';then echo YM_APP_DIALOG;exit 2;fi\n if echo \"$focus\"|grep -q \"$app\";then echo YM_IN_APP;break;fi\n if echo \"$focus\"|grep -qi fotoo;then echo YM_IN_FOTOO;fi\n if echo \"$focus\"|grep -qi keyguard;then echo YM_LOCKED;exit 3;fi\n if echo \"$focus\"|grep -qi systemui;then echo YM_SYSTEM;fi\n sh_y input keyevent KEYCODE_WAKEUP >/dev/null\ndone\nsh_y \"logcat -b crash -d -s AndroidRuntime:E\"|sed -n 's/^\\([0-9:-]* [0-9:.]*\\).*Caused by: \\([A-Za-z0-9_.]*\\).*/REC_cause=\\1 \\2/p'|tail -3\nsh_y am instrument -w local.y700.beamtrial/.Check | tr -d '\\r'|grep '^YM_' || true\nsh_y \"logcat -d -s Y700AFE:I Y700MicTrial:I\" |sed -n -e 's/.*\\(AFE_[A-Z_]* .*\\)/\\1/p' -e 's/.*finished route=/AFE_FINISHED route=/p'|tr -d '\\r'|tail -12\ntrue\n\n".encode()
+                  enc=base64.b64encode(src).decode()
+                  ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                  assert "FILEREADY" in ret
+                  try:
+                      for offset in range(0,len(enc),560):
+                          now=run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                          assert "CHUNKOK" in now
+                      current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                      assert "STAGEOK" in current
+                      blob=open("test.apk","rb").read()
+                      data=base64.b64encode(blob).decode()
+                      for off in range(0,len(data),700):
+                          assert "PARTOK" in run("printf '%s' '"+data[off:off+700]+"' >> \"$td/apk.b64\" && printf '\\n%s%s\\n' PART OK")
+                      assert "APKOK" in run("base64 -d \"$td/apk.b64\" > \"$td/test.apk\" && (printf '%s  %s\\n' '"+hashlib.sha256(blob).hexdigest()+"' \"$td/test.apk\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' APK OK")
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected))
+                      output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",350)
+                      for line in output.splitlines():
+                          ln=line.strip()
+                          if re.fullmatch(r"(?:AFE_[A-Za-z0-9_= .-]{1,180}|REC_[A-Za-z0-9_= .,:/()-]{1,300}|(?:KO|YM)_[A-Za-z0-9_]+|SCRIPTEXIT)(?: [0-9]+)?|engine=[A-Za-z]+ voice=[^ ]+ language=[a-z]{2} synthesis_ms=[0-9]+",ln):
+                              print(ln,flush=True)
+                      assert "SCRIPTEXIT 0" in output
+                  finally:
+                      try:run("rm -rf \"$td\"")
+                      except Exception:pass
+                  
+                  
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
+
