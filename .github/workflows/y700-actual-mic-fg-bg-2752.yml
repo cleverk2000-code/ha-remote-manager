@@ -6,13 +6,13 @@ on:
 permissions:
   actions: read
 concurrency:
-  group: y700-verified-2752-postinstall
+  group: y700-2752-signed-source-postinstall
   cancel-in-progress: false
 jobs:
   configure:
     if: github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: Wait for this exact previously authorized installer; never touch an older version
         env:
@@ -23,11 +23,11 @@ jobs:
           import json,os,time,urllib.request
           repo=os.environ["SOURCE_REPO"]
           assert repo=="cleverk2000-code/ha-remote-manager"
-          url="https://api.github.com/repos/"+repo+"/actions/runs/52923198611"
-          for i in range(30):
+          url="https://api.github.com/repos/"+repo+"/actions/runs/52923816103"
+          for i in range(55):
               req=urllib.request.Request(url,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"User-Agent":"Y700-Reproducible-Check"})
               with urllib.request.urlopen(req,timeout=20) as res: j=json.load(res)
-              assert j["head_sha"]=="346b7784b5907a78583f4a09dec3ad8d9a5e3ee1" and j["name"]=="Install verified Y700 2.7.52"
+              assert j["head_sha"]=="50ea8821e6bb645a3f9d6e1b3a1694342eca6432" and j["name"]=="Install verified Y700 2.7.52"
               if j["status"]=="completed":
                   assert j["conclusion"]=="success","Earlier installer did not complete"
                   print("AUTHORIZED_INSTALLER_COMPLETED")
