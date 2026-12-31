@@ -32,7 +32,7 @@ jobs:
               stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
               assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
               version="2.7.52"
-              commit="20f6107e205ff7f7d546aba14b14ff5ea0f26e03"
+              commit="6aaca8947115e18e6f24c4d8fe130a19c5ff7f82"
               repo="cleverk2000-code/y700-voice-ha-apk"
               relurl="https://api.github.com/repos/"+repo+"/releases/tags/google-v"+version
               # Wait for the already authorized, separately running signed release build.
