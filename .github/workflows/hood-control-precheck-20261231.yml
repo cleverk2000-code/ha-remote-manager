@@ -1,0 +1,79 @@
+name: Read kitchen hood device and dashboard routes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/hood-control-precheck-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          P="sensor.jubang_jubanghudeu_power"; F="fan.kitchen_hood_ventilation_status"; V="fan.bestin_ventilation"
+          states={s["entity_id"]:s for s in ws("get_states")}
+          reg={x["entity_id"]:x for x in ws("config/entity_registry/list")}
+          dev=reg[P]["device_id"]
+          S=[e for e,v in reg.items() if v.get("device_id")==dev and e.startswith("switch.") and not v.get("disabled_by")]
+          assert len(S)==1 and states[P]["attributes"].get("unit_of_measurement")=="W"
+          S=S[0]; areas=ws("config/area_registry/list")
+          area=next(a["area_id"] for a in areas if a["name"]=="주방")
+          print("TARGETS",S,P,F,V,area)
+          print("CURRENT",states[S]["state"],states[P]["state"],states[F]["state"],states[V]["state"])
+          for e in (S,P,F,V):
+              print("REG",e,json.dumps({k:reg[e].get(k) for k in ("name","aliases","area_id","hidden_by","disabled_by","platform","entity_category")},ensure_ascii=False))
+          conf=ws("dwains_more/configuration/get")
+          print("DWAIN_FLAGS",json.dumps({e:conf.get("entities",{}).get(e) for e in (S,P,F,V)},ensure_ascii=False))
+          cards=conf.get("area_cards",{}).get(area,{})
+          for fn,c in cards.items():
+              print("AREA_CARD",fn,c.get("type"),c.get("title"),c.get("position"),c.get("col_span"),"HOOD_REF",F in json.dumps(c))
+              if F in json.dumps(c): print("HOOD_CARD",json.dumps(c,ensure_ascii=False))
+          snap=api("/api/dwain_addon/layout")
+          print("LAYOUT_TARGET",snap.get("target"),"PENDING",bool(snap.get("pending")))
+          for e in (S,F):print("LAYOUT_ENTITY",e,json.dumps(snap.get("registry",{}).get("entities",{}).get(e,{}),ensure_ascii=False)[:900])
+          auto_ids=["1797314496001","1794020223508"]
+          for i in auto_ids:
+              c=api("/api/config/automation/config/"+i)
+              print("AUTO",i,c.get("alias"),hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest())
+          exp=ws("homeassistant/expose_entity/list")
+          print("EXPOSURE_KEYS",list(exp.keys())[:8])
+          ent=exp.get("exposed_entities",exp.get("entities",exp))
+          for e in (S,F,V):
+              print("EXPOSURE",e,ent.get(e))
+          print("VOICE_HOOD_MATCHES",json.dumps([e for e,x in reg.items() if e.startswith(("switch.","fan.","script.")) and any("후드" in str(y) for y in [x.get("name"),x.get("original_name"),*(x.get("aliases") or [])])],ensure_ascii=False))
+          w.close()
+          PY
