@@ -1,0 +1,201 @@
+name: Install off-only hood control and preserve fan indicators
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/hood-control-apply-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import copy,datetime
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+          S="switch.jubang_jubanghudeu_switch"; P="sensor.jubang_jubanghudeu_power"
+          F="fan.kitchen_hood_ventilation_status"; V="fan.bestin_ventilation"; N="switch.kitchen_hood_control"
+          D="script.kitchen_hood_power_cycle_off"; script_id=D.split(".")[1]; script_path="/api/config/script/config/"+script_id
+          area="jubang"; card_file="zz-dwain-hood-control.yaml"
+          def getstate(e):return api("/api/states/"+e)
+          def registry():return {x["entity_id"]:x for x in ws("config/entity_registry/list")}
+          def render(t):return raw("/api/template",{"template":t}).decode().strip().lower()
+          def tpl(s):return "{{ "+s+" }}"
+          def cond(s):return {"condition":"template","value_template":tpl(s)}
+          def wait(s,seconds):return {"wait_template":tpl(s),"timeout":{"seconds":seconds},"continue_on_timeout":True}
+          def action(a):return {"action":a,"target":{"entity_id":S},"continue_on_error":True}
+          def ex(ids,value):return ws("homeassistant/expose_entity",assistants=["conversation"],entity_ids=ids,should_expose=value)
+          def exposure():return ws("homeassistant/expose_entity/list")["exposed_entities"]
+          def savecard(filename,card):
+              z=ws("dwains_more/add_card",page="areas",area_id=area,filename=filename.removesuffix(".yaml"),card_data=json.dumps(card,ensure_ascii=False),position=card["position"],colSpan=card["col_span"],rowSpan=card["row_span"],colSpanLg=card["col_span_lg"],rowSpanLg=card["row_span_lg"],colSpanXl=card["col_span_xl"],rowSpanXl=card["row_span_xl"])
+              assert z["card"]==card
+          def layout_patch(patch):
+              snap=api("/api/dwain_addon/layout")
+              assert snap["target"]=="dwains_more" and not snap.get("pending")
+              req={"revision":snap["revision"],"patch":{"entities":patch}}
+              z=api("/api/dwain_addon/layout",{"action":"preview",**req}); assert "error" not in z
+              z=api("/api/dwain_addon/layout",{"action":"apply",**req}); assert "error" not in z
+          def waitstate(e):
+              for _ in range(20):
+                  try:return getstate(e)
+                  except urllib.error.HTTPError as exc:
+                      if exc.code!=404:raise
+                      time.sleep(1)
+              raise RuntimeError("entity not available")
+          def delete(path):
+              req=urllib.request.Request(base+path,headers={"Authorization":"Bearer "+token},method="DELETE")
+              with opener.open(req,timeout=25) as r:return r.read()
+          reg=registry()
+          assert reg[P]["device_id"]==reg[S]["device_id"] and reg[S]["platform"]=="mqtt" and reg[S]["hidden_by"]=="user"
+          assert reg[F]["area_id"]==area and reg[F]["platform"]=="template"
+          assert getstate(P)["attributes"]["unit_of_measurement"]=="W" and getstate(S)["state"]=="on"
+          assert N not in reg and D not in reg
+          orig=ws("dwains_more/configuration/get")
+          old_cards=copy.deepcopy(orig["area_cards"][area]); assert card_file not in old_cards
+          old_props={e:copy.deepcopy(orig.get("entities",{}).get(e,{})) for e in (S,F)}
+          assert old_props[F].get("excluded") is not True and old_props[F].get("hidden_in_area") is not True
+          order=copy.deepcopy(orig.get("areas",{}).get(area,{}).get("room_card_order") or [])
+          assert isinstance(order,list)
+          old_exp=exposure()
+          assert all(old_exp.get(e,{}).get("conversation") is True for e in (S,F,V))
+          auto_ids=("1797314496001","1794020223508")
+          auto_before={i:api("/api/config/automation/config/"+i) for i in auto_ids}
+          assert all(P in json.dumps(c) for c in auto_before.values())
+          valid="is_number(states('"+P+"')) and states('"+P+"')|float(-1)>=0"
+          active="("+valid+") and states('"+P+"')|float(-1)>3"
+          inactive="("+valid+") and states('"+P+"')|float(-1)<=3"
+          guard="("+active+") and is_state('"+S+"','on')"
+          state_tpl=tpl("is_state('"+D+"','on') or ("+guard+")")
+          avail_tpl=tpl("("+valid+") and states('"+S+"') in ['on','off']")
+          for watts,should in [(0,False),(3,False),(3.1,True),(30,True),(-1,False)]:
+              expected=str(should).lower()
+              test=active.replace("states('"+P+"')",str(watts))
+              assert render(tpl(test))==expected,(watts,expected)
+          assert render(avail_tpl)=="true"
+          script={"alias":"주방 후드 순간 전원 차단 후 복전","description":"후드 실측 3W 초과·플러그 켜짐일 때만 1초 동안 차단 후 복전. 기존 베스틴 환기 자동화와 가상팬은 건드리지 않습니다.","mode":"single","max_exceeded":"silent","sequence":[cond(guard),
+              action("switch.turn_off"),wait("is_state('"+S+"','off')",4),{"delay":{"seconds":1}},
+              action("switch.turn_on"),wait("is_state('"+S+"','on')",5),
+              {"if":[cond("not is_state('"+S+"','on')")],"then":[action("switch.turn_on"),wait("is_state('"+S+"','on')",5)]},
+              {"if":[cond("not is_state('"+S+"','on')")],"then":[{"stop":"후드 플러그 복전 미확인","error":True}]},
+              {"delay":{"seconds":2}},wait(inactive,15),
+              {"if":[cond("not ("+inactive+")")],"then":[{"stop":"후드 소비전력 3W 이하 미확인","error":True}]}
+          ]}
+          card={"type":"tile","entity":N,"name":"후드","icon":"mdi:range-hood","tap_action":{"action":"toggle"},"icon_tap_action":{"action":"toggle"},"position":"bottom",
+                "col_span":"2","row_span":"1","col_span_lg":"3","row_span_lg":"1","col_span_xl":"4","row_span_xl":"1"}
+          made_script=False; entry=None; layout_done=False; made_card=False; order_done=False; exp_done=False
+          try:
+              api(script_path,script); made_script=True
+              saved=api(script_path); assert all(saved.get(k)==v for k,v in script.items())
+              assert waitstate(D)["state"]=="off"
+              flow=api("/api/config/config_entries/flow",{"handler":"template","show_advanced_options":True})
+              assert flow["type"]=="menu" and "switch" in flow["menu_options"]
+              fp="/api/config/config_entries/flow/"+flow["flow_id"]
+              form=api(fp,{"next_step_id":"switch"})
+              assert form["type"]=="form" and form["step_id"]=="switch"
+              fields={x.get("name") for x in form["data_schema"] if isinstance(x,dict)}
+              assert {"name","state","turn_on","turn_off","additional_options"}<=fields,fields
+              data={"name":"후드","state":state_tpl,"turn_on":[{"stop":"후드는 본체에서 직접 켜세요."}],"turn_off":[{"action":D}],"additional_options":{"availability":avail_tpl}}
+              done=api(fp,data)
+              assert done["type"]=="create_entry",(done.get("type"),done.get("errors"),done.get("step_id"))
+              entry=done["result"]["entry_id"]
+              for _ in range(20):
+                  matches=[x for x in registry().values() if x.get("config_entry_id")==entry and x["entity_id"].startswith("switch.")]
+                  if len(matches)==1:break
+                  time.sleep(1)
+              else:raise RuntimeError("template switch registry unavailable")
+              origid=matches[0]["entity_id"]
+              update={"entity_id":origid,"area_id":area,"name":"후드","icon":"mdi:range-hood","aliases":["주방 후드","주방후드","레인지후드"]}
+              if origid!=N:update["new_entity_id"]=N
+              ws("config/entity_registry/update",**update)
+              st=waitstate(N)
+              assert st["state"]==("on" if render(state_tpl)=="true" else "off") and st["attributes"]["friendly_name"]=="후드"
+              print("SWITCH_CREATED",N,st["state"])
+              # Preserve the original fan's HA registry and fan summary membership.
+              # The actual switch is rendered with a custom full-width card, not counted as a plug.
+              patch={S:{"hidden_in_area":True,"excluded":True},F:{"hidden_in_area":True},N:{"hidden_in_area":True,"excluded":True,"friendly_name":"후드"}}
+              layout_patch(patch);layout_done=True
+              savecard(card_file,card);made_card=True
+              if order:
+                  key="entity:"+F; replacement="card:"+card_file
+                  new_order=[replacement if x==key else x for x in order]
+                  if replacement not in new_order:new_order.append(replacement)
+                  ws("dwains_more/sort_room_cards",area_id=area,order=new_order);order_done=True
+              # Avoid two alternative voice matches, especially direct relay power-off.
+              ex([N],True);exp_done=True
+              ex([S,F,D],False)
+              check_exp=exposure()
+              assert check_exp[N]["conversation"] is True and all(check_exp[e]["conversation"] is False for e in (S,F,D))
+              assert check_exp[V]==old_exp[V]
+              final=ws("dwains_more/configuration/get")
+              assert final["area_cards"][area]=={**old_cards,card_file:card}
+              assert final["entities"][S]["excluded"] and final["entities"][N]["excluded"]
+              assert final["entities"][F]["hidden_in_area"] and not final["entities"][F].get("excluded",False)
+              assert all(final["entities"][F].get(k)==v for k,v in old_props[F].items() if k!="hidden_in_area")
+              if order_done:assert final["areas"][area]["room_card_order"]==new_order
+              latest=registry()
+              assert latest[N]["area_id"]==area and "주방 후드" in latest[N]["aliases"]
+              assert latest[F]["name"]==reg[F]["name"] and latest[F]["area_id"]==area and latest[F]["hidden_by"]==reg[F]["hidden_by"]
+              assert latest[S]["hidden_by"]==reg[S]["hidden_by"] and latest[S]["disabled_by"]==reg[S]["disabled_by"]
+              assert all(api("/api/config/automation/config/"+i)==auto_before[i] for i in auto_ids)
+              assert getstate(D)["state"]=="off" and getstate(S)["state"]=="on"
+              print("HOOD_CONTROL_VERIFIED",N,getstate(N)["state"],"relay",getstate(S)["state"],"virtual_fan",getstate(F)["state"],"existing automations unchanged")
+              print("VOICE_EXPOSURE_VERIFIED",N,"physical_relay_and_readonly_fan_not_exposed")
+              print("CARD_ORDER",final.get("areas",{}).get(area,{}).get("room_card_order"),"no physical power cycle performed")
+          except Exception:
+              print("ROLLBACK_SCOPED")
+              if exp_done:
+                  try:ex([S,F],True);ex([N,D],False)
+                  except Exception:pass
+              if order_done:
+                  try:ws("dwains_more/sort_room_cards",area_id=area,order=order)
+                  except Exception:pass
+              if made_card:
+                  try:ws("dwains_more/remove_card",page="areas",area_id=area,filename=card_file.removesuffix(".yaml"))
+                  except Exception:pass
+              if layout_done:
+                  try:layout_patch({S:{"hidden_in_area":old_props[S].get("hidden_in_area",False),"excluded":old_props[S].get("excluded",False)},F:{"hidden_in_area":old_props[F].get("hidden_in_area",False)}})
+                  except Exception:pass
+              if entry:
+                  try:delete("/api/config/config_entries/entry/"+entry)
+                  except Exception:pass
+              if made_script:
+                  try:delete(script_path)
+                  except Exception:pass
+              raise
+          finally:
+              w.close()
+          PY
