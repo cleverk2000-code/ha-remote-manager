@@ -1,0 +1,74 @@
+name: Verify actual laundry status-only mobile dashboard
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/laundry-state-only-mobile-verify-20261231.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: npm install --no-save playwright && npx playwright install chromium
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          cat > verify-laundry.cjs <<'JS'
+          const {chromium}=require('playwright'),assert=require('node:assert/strict');
+          const W='binary_sensor.setagsil_washer_running',F='binary_sensor.setagsil_food_disposer_running';
+          const old=['switch.setagsil_washer_power_active','switch.setagsil_plug_power_active','switch.setaggi_switch','switch.zigbee_switch_switch_2'];
+          (async()=>{
+            const base=new URL(process.env.HA_URL.trim()),token=process.env.HA_TOKEN.trim();
+            assert(base.protocol==='https:'&&!base.username&&!base.password&&!base.search&&!base.hash&&token);
+            const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+            try{
+              const context=await browser.newContext({viewport:{width:390,height:844}});
+              await context.addInitScript(({origin,token})=>{if(location.origin===origin)localStorage.setItem('hassTokens',JSON.stringify({access_token:token,refresh_token:'',expires:Date.now()+1e11,expires_in:1e11,hassUrl:origin,clientId:origin+'/'}));},{origin:base.origin,token});
+              const page=await context.newPage();
+              await page.goto(base.origin+'/dwains-more/home#setagsil',{waitUntil:'domcontentloaded',timeout:60000});
+              const home=page.locator('ddmore-homepage-card,ddmore-homepage-card-ddfix').first();
+              await home.waitFor({state:'attached',timeout:50000});
+              const group=page.locator('[data-room-card-id="card:zz-dwain-laundry-running.yaml"]').first();
+              await group.waitFor({state:'attached',timeout:50000});
+              const check=await home.evaluate((e,ids)=>{
+                const room=e.data.find(x=>x.area.area_id==='setagsil');
+                const g=e._entitiesByDomain(room.entities);
+                return {actual:ids.map(id=>e._hass.states[id].state),grouped:g.switch.map(x=>x.entity_id),count:e._isOn(g,'switch'),
+                        cards:room.cards.map(x=>x.entity),order:e._mixedAreaCards(room).map(x=>e._roomCardKey(x))};
+              },[W,F]);
+              assert.deepEqual(check.grouped.filter(x=>[W,F].includes(x)).sort(),[W,F].sort());
+              assert.equal(check.count,check.actual.filter(x=>x==='on').length);
+              assert(old.every(x=>!check.cards.includes(x)));
+              assert(check.order.includes('card:zz-dwain-laundry-running.yaml'));
+              const layout=await group.evaluate(e=>({span:e.classList.contains('col-span-2'),width:e.getBoundingClientRect().width}));
+              assert(layout.span&&layout.width>300,JSON.stringify(layout));
+              const card=page.locator('hui-entities-card').filter({hasText:'세탁기'}).first();
+              await card.waitFor({state:'attached',timeout:50000});
+              const config=await card.evaluate(e=>e._config);
+              assert(config.show_header_toggle===false);
+              assert.deepEqual(config.entities.map(x=>x.entity),[W,F]);
+              assert(config.entities.every(x=>x.tap_action?.action==='none'));
+              console.log('ROOM_CARD_FULL_WIDTH_AND_STATUS_ONLY',layout.width,check.actual.join(','),'plug_count',check.count);
+              const header=page.locator('ddmore-dwains-house-information-card,ddmore-dwains-house-information-card-ddfix').first();
+              if(await header.count()){
+                await header.waitFor({state:'attached'});
+                const h=await header.evaluate((e,ids)=>({group:e.domains?.switch?.entities?.map(x=>x.entity_id)||[],count:e._isOn(ids.map(id=>e._hass.states[id]),'switch') }),[W,F]);
+                assert(h.group.includes(W)&&h.group.includes(F));assert.equal(h.count,check.count);
+                console.log('HEADER_COUNT_STATUS_ONLY_VERIFIED',h.count);
+              }
+              await page.goto(base.origin+'/dwains-more/devices#switch',{waitUntil:'domcontentloaded',timeout:60000});
+              const devices=page.locator('ddmore-devices-card,ddmore-devices-card-ddfix').first();
+              await devices.waitFor({state:'attached',timeout:50000});
+              await page.waitForFunction(()=>{function find(root){let a=root.querySelector?.('ddmore-devices-card,ddmore-devices-card-ddfix');if(a)return a;for(const e of root.querySelectorAll?.('*')||[]){if(e.shadowRoot){let v=find(e.shadowRoot);if(v)return v;}}}return !!find(document)?.data?.switch?.cards;},{timeout:50000});
+              const list=await devices.evaluate(e=>e.data.switch.cards.map(x=>x.entity));
+              assert([...old,W,F].every(x=>!list.includes(x)));
+              console.log('ORIGINAL_SWITCH_DEVICE_LIST_EXCLUDES_BOTH',list.length);
+            }finally{await browser.close()}
+          })().catch(e=>{console.log('VERIFY_FAILED',e.message);process.exitCode=1});
+          JS
+          node verify-laundry.cjs
