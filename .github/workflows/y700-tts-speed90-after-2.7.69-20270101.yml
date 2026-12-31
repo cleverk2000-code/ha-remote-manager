@@ -1,0 +1,109 @@
+name: Apply only Y700 TTS speech speed 90% after 2.7.69
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-tts-speed90-after-2.7.69-20270101.yml']
+permissions:
+  actions: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC"
+                  assert d.get("slideshow","").strip()=="versionName=2.7.69"
+                  mgrslug="53652749_y700_manager"
+                  m_info=supervisor("/addons/"+mgrslug+"/info")
+                  assert m_info.get("state")=="started"
+                  m_path,m_cookie=connect_ingress(mgrslug,m_info)
+                  def manager_cmd(q):
+                      request=urllib.request.Request(origin+m_path+"command",data=json.dumps(q).encode(),headers={"Cookie":m_cookie,"Content-Type":"application/json","X-Y700":"1"})
+                      with op.open(request,timeout=20) as res:return json.load(res)
+                  before=manager_cmd({"op":"status"})
+                  assert before.get("version")=="2.7.69" and before.get("result")=="ok"
+                  assert m_info.get("version")=="1.0.1"
+                  assert (before["engine"],before["speaker"],before["pitch"])==("supertonic","F1",110)
+                  assert before.get("rate") in (80,90)
+                  assert before.get("micSaved")==before.get("micPath")=="beamform"
+                  assert all(before.get(k) for k in ("voice","frame","motion","microphone","overlay")) and not before.get("paused")
+                  if before["rate"]!=90:
+                      result=manager_cmd({"op":"set","key":"rate","value":"90"})
+                      assert result.get("result")=="ok" and result.get("rate")==90,"Speed setter not confirmed"
+                  # Read back through a new status request; check unrelated settings and services unchanged.
+                  for _ in range(8):
+                      after=manager_cmd({"op":"status"})
+                      if all(after.get(k) for k in ("voice","frame","motion")):break
+                      time.sleep(1)
+                  assert after.get("version")=="2.7.69" and after.get("rate")==90
+                  keys=("engine","speaker","pitch","voice","frame","motion","paused","microphone","overlay","micSaved","micPath","sensitivity","gain","fade","boxConfigured")
+                  assert all(after.get(k)==before.get(k) for k in keys),"Unexpected unrelated setting/service change"
+                  print("Y700_SPEED90_READBACK",{k:after.get(k) for k in ("version","engine","speaker","rate","pitch","voice","frame","motion","micSaved","micPath")},flush=True)
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
+
