@@ -1,0 +1,157 @@
+name: Y700 y700-tts-bilingual
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-tts-bilingual.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.49\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  
+                  src="#!/bin/sh\nset -eu\nserial=\"$1\"; host=\"$2\"; expect=\"$3\"\npkg=org.robbiemed.kotts\napp=local.y700.googlevoice\nact=\"$app/local.y700.sensevoice.DirectVoiceActivity\"\nd=$(mktemp -d /tmp/y700-tts-verify.XXXXXX)\nui=/sdcard/.y700-tts-check.xml\nsh_y(){\n bash -c '\n   set -e\n   exec 3<>\"/dev/tcp/$1/5037\"\n   send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n   send \"host:transport:$2\"; send \"shell:$3\"; timeout 45 cat <&3\n ' _ \"$host\" \"$serial\" \"$*\"\n}\ntest \"$(sh_y getprop ro.serialno|tr -d '\\r\\n')\" = \"$expect\"\ntest \"$(sh_y getprop ro.product.model|tr -d '\\r\\n')\" = TB320FC\nsh_y dumpsys package \"$app\" | grep -q 'versionName=2.7.49'\nsh_y dumpsys package \"$pkg\" | grep -q 'versionName=0.1.1'\necho KO_BOTH_PACKAGES_VERIFIED\nawake=0\nsh_y dumpsys power | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON' && awake=1 || true\nrestore(){\n sh_y rm -f \"$ui\" >/dev/null 2>&1 || true\n sh_y am start -W -n \"$app/local.y700.sensevoice.MainActivity\" >/dev/null 2>&1 || true\n sleep 6\n svc=$(sh_y dumpsys activity services \"$app\" 2>/dev/null || true)\n for service in FrameService WakeService MotionService; do\n   if printf '%s' \"$svc\" | grep -q \"ServiceRecord.*$service\"; then echo \"KO_SERVICE_$service\"; fi\n done\n if sh_y dumpsys window | grep mCurrentFocus | grep -qi fotoo; then echo KO_FOTOO_RESTORED; fi\n if [ \"$awake\" = 0 ]; then sh_y input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true;echo KO_SCREEN_SLEEP_RESTORED;fi\n rm -rf \"$d\"\n}\ntrap restore EXIT\nsh_y input keyevent KEYCODE_WAKEUP >/dev/null\nsleep 5\n\ndump(){\n focus=\"$1\"\n if ! sh_y dumpsys window|grep mCurrentFocus|grep -q \"$focus\"; then return 1;fi\n sh_y \"uiautomator dump --compressed $ui >/dev/null 2>&1; cat $ui\" >\"$d/ui.xml\"||return 1\n grep -q \"package=\\\"$focus\\\"\" \"$d/ui.xml\"\n}\nnodes(){ sed 's/></>\\n</g' \"$d/ui.xml\"; }\nsh_y am start -W -n \"$act\" >/dev/null\nsleep 3\nbounds(){ printf '%s\\n' \"$1\"|sed -n 's/.*bounds=\"\\[\\([0-9]*\\),\\([0-9]*\\)\\]\\[\\([0-9]*\\),\\([0-9]*\\)\\]\".*/\\1 \\2 \\3 \\4/p'; }\ntap(){\n set -- $(bounds \"$1\")\n test \"$#\" = 4\n sh_y dumpsys window |grep mCurrentFocus|grep -q \"$app\"\n sh_y \"input tap $((($1+$3)/2)) $((($2+$4)/2))\" >/dev/null\n sleep 1\n}\nfor retry in 1 2 3;do\n if dump \"$app\";then break;fi\n sh_y am start -W -n \"$act\" >/dev/null\n sleep 2\ndone\ndump \"$app\" || { echo YM_FOCUS_UNAVAILABLE; exit 2; }\ntile=$(nodes|grep 'text=\"음성\"'|head -1||true)\nif [ -n \"$tile\" ] && nodes|grep -q 'text=\"Fotoo\"';then tap \"$tile\"; echo KO_VOICE_PAGE;fi\nopened=0\nfor i in $(seq 1 8); do\n if ! dump \"$app\"; then echo KO_SETTINGS_UI_UNAVAILABLE;exit 10;fi\n heading=$(nodes|grep '목소리와 읽기 속도.*펼치기'|head -1||true)\n if [ -n \"$heading\" ] && [ \"$opened\" = 0 ];then tap \"$heading\";opened=1;echo KO_TTS_SECTION;continue;fi\n if nodes|grep -q 'text=\"읽기 속도 · 96%\"';then echo KO_RATE_96_VERIFIED;fi\n button=$(nodes|grep 'text=\"TTS 무음 합성 시험\"'|grep \"package=\\\"$app\\\"\"|head -1||true)\n if [ -n \"$button\" ];then\n   set -- $(bounds \"$button\");test \"$#\" = 4\n   x=$((($1+$3)/2));y=$((($2+$4)/2))\n   scroll=$(nodes|grep 'class=\"android.widget.ScrollView\"'|head -1||true)\n   set -- $(bounds \"$scroll\")\n   if [ \"$#\" = 4 ] && [ \"$y\" -gt \"$(($4-120))\" ];then\n     sh_y \"input swipe $x $(($4-160)) $x $(($4-460)) 400\" >/dev/null\n     sleep 1\n     continue\n   fi\n   sh_y dumpsys window |grep mCurrentFocus|grep -q \"$app\"\n   since=$(sh_y \"date +%s\"|tr -d '\\r\\n')\n   sh_y \"input tap $x $y\" >/dev/null;echo KO_SILENT_TEST_STARTED\n   break\n fi\n root=$(nodes|grep 'class=\"android.widget.ScrollView\"'|head -1||true)\n [ -n \"$root\" ]||{ echo KO_SCROLL_UNAVAILABLE;exit 11; }\n set -- $(bounds \"$root\");test \"$#\" = 4\n x=$((($1+$3)/2));y1=$(($2+($4-$2)*4/5));y2=$(($2+($4-$2)/4))\n sh_y \"input swipe $x $y1 $x $y2 340\" >/dev/null\n sleep 1\ndone\n[ -n \"$button\" ]||{ echo KO_SILENT_BUTTON_NOT_FOUND;exit 12; }\nsleep 9\nif dump \"$app\";then\n if grep -qiE 'en-supertonic-F1|en-us-|en_US|Google TTS' \"$d/ui.xml\" && grep -q 'ko-supertonic-F1' \"$d/ui.xml\";then\n if grep -qi 'Google TTS' \"$d/ui.xml\";then echo YM_TTS_GOOGLE;fi\n if grep -qi 'en-us-' \"$d/ui.xml\";then echo YM_US_VOICE;fi\n echo YM_TTS_UI_OK;exit 0;fi\n if grep -q '합성 실패' \"$d/ui.xml\";then echo YM_TTS_FAILED;fi\n if grep -q '합성 시험 대기' \"$d/ui.xml\";then echo YM_TTS_NOT_TAPPED;fi\nfi\nlogs=$(sh_y \"logcat -d -v epoch -s Y700TTS:I\" | awk -v since=\"$since\" '$1+0>=since'|tail -4)\nprintf '%s\\n' \"$logs\"|sed -n 's/.*\\(engine=[A-Za-z]* voice=[^ ]* language=[a-z][a-z] synthesis_ms=[0-9]*\\).*/\\1/p'\nprintf '%s' \"$logs\"|grep -q 'language=en'\nprintf '%s' \"$logs\"|grep -q 'voice=ko-supertonic-F1'\necho YM_TTS_BOTH".encode()
+                  enc=base64.b64encode(src).decode()
+                  ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                  assert "FILEREADY" in ret
+                  try:
+                      for offset in range(0,len(enc),560):
+                          now=run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                          assert "CHUNKOK" in now
+                      current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                      assert "STAGEOK" in current
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected))
+                      output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",350)
+                      for line in output.splitlines():
+                          ln=line.strip()
+                          if re.fullmatch(r"(?:(?:KO|YM)_[A-Za-z0-9_]+|SCRIPTEXIT)(?: [0-9]+)?|engine=[A-Za-z]+ voice=[^ ]+ language=[a-z]{2} synthesis_ms=[0-9]+",ln):
+                              print(ln,flush=True)
+                      assert "SCRIPTEXIT 0" in output
+                  finally:
+                      try:run("rm -rf \"$td\"")
+                      except Exception:pass
+                  
+                  
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
+
