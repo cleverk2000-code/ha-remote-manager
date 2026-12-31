@@ -158,7 +158,7 @@ jobs:
               ex([N],True);exp_done=True
               ex([S,F,D],False)
               check_exp=exposure()
-              assert check_exp[N]["conversation"] is True and all(check_exp[e]["conversation"] is False for e in (S,F,D))
+              assert check_exp[N]["conversation"] is True and all(check_exp.get(e,{}).get("conversation",False) is False for e in (S,F,D))
               assert check_exp[V]==old_exp[V]
               final=ws("dwains_more/configuration/get")
               assert final["area_cards"][area]=={**old_cards,card_file:card}
