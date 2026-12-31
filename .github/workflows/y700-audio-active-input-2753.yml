@@ -1,0 +1,173 @@
+name: Y700 active audio input geometry metadata (read only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-audio-active-input-2753.yml']
+permissions:
+  contents: read
+concurrency:
+  group: y700-audio-active-input-2753
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          SLUG="local_photoframe"
+          ALLOWED=("0.1.29","0.1.30","0.1.31")
+          TARGET="0.1.31"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          def main():
+              import datetime
+              now=datetime.datetime.now(datetime.timezone.utc)
+              stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  import socket,shlex,base64,ipaddress,hashlib
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  with op.open(req,timeout=25) as resp:d=json.load(resp)["service_response"]
+                  assert d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"\s*versionName=2\.7\.53\s*",d.get("slideshow",""))
+                  adb_serial=d["serial"]
+                  assert re.fullmatch(r"[a-zA-Z0-9_.:-]+",adb_serial)
+                  atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                  assert atlas.get("state")=="started"
+                  host=atlas.get("ip_address")
+                  try:host=str(ipaddress.IPv4Address(host))
+                  except (ValueError,TypeError):host="e22a62a5-adb-server"
+                  print("Y700_ATLAS_CHANNEL_READY",flush=True)
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  
+
+                  src="#!/bin/sh\nset -u\nserial=\"$1\"; host=\"$2\"; expect=\"$3\"\nsh_y(){\n bash -c '\n   set -e\n   exec 3<>\"/dev/tcp/$1/5037\"\n   send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n   send \"host:transport:$2\"; send \"shell:$3\"; timeout 30 cat <&3\n ' _ \"$host\" \"$serial\" \"$*\"\n}\ntest \"$(sh_y getprop ro.serialno|tr -d '\\r\\n')\" = \"$expect\" || { echo VERIFY_SERIAL_FAILED; exit 3; }\ntest \"$(sh_y getprop ro.product.model|tr -d '\\r\\n')\" = TB320FC || { echo VERIFY_MODEL_FAILED; exit 4; }\necho VERIFIED_DEVICE\necho BEGIN_POLICY\nsh_y \"dumpsys media.audio_policy | grep -Ein 'inputs:|inputs dump|input descriptors|input thread|(^ *input [0-9]+)|io handle|record clients|active clients|recordclient|sound trigger|current input|client format|source:|silenced:|session id|profile name|input profile|primary input|fast input|mmap_no_irq_in|voip_tx|sampling rate|sample rate|channel mask|format:|phone state|UID Policy|Assistants UIDs|Accessibility UIDs' | tail -180\"\necho BEGIN_FLINGER\nsh_y \"dumpsys media.audio_flinger | grep -Ein 'record thread|recordthread|record threads|record tracks|audioStreamIn|frames read:|fast capture|fast track available|no active record clients|hal stream dump|audio input|sample rate|sampling rate|HAL format|channel mask|channel count|effect chain|current io handle|active tracks|standby:|source:|recording' | tail -180\"\necho BEGIN_EFFECTS\nsh_y \"dumpsys audio | grep -Ei 'Audio Focus stack|focus owner|Audio mode|mode owner|Recording activity|active recording|recording config|client format|dev format|device format|silenced:|mic mute|microphone mute' | tail -45\"\necho BEGIN_VENDOR\nsh_y \"getprop ro.soc.model; getprop ro.board.platform; find /vendor/etc/audio /odm/etc /vendor/etc -maxdepth 3 -type f \\\\( -name '*mixer_paths*' -o -name '*audio_policy_configuration*' -o -name '*audio_platform_info*' -o -name '*audio_effects*' \\\\) 2>/dev/null | sort -u | head -70\"\necho END_METADATA\n".encode()
+                  enc=base64.b64encode(src).decode()
+                  ret=run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                  assert "FILEREADY" in ret
+                  try:
+                      for offset in range(0,len(enc),560):
+                          assert "CHUNKOK" in run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                      current=run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                      assert "STAGEOK" in current
+                      args=" ".join(shlex.quote(v) for v in (adb_serial,host,expected))
+                      output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",100)
+                      print("AUDIT_EXIT",re.findall(r"SCRIPTEXIT [0-9]+",output)[-1:] or ["absent"],"verified","VERIFIED_DEVICE" in output,"end","END_METADATA" in output,"markers",re.findall(r"BEGIN_[A-Z]+",output),flush=True)
+                      for item in ("VERIFY_SERIAL_FAILED","VERIFY_MODEL_FAILED"):
+                          if item in output:print(item,flush=True)
+                      # Only fixed relevant metadata fields; discard terminal echoes, secrets,
+                      # command output beyond bounded allowlist, IP/MAC, and unrelated package IDs.
+                      section=""
+                      packages={"local.y700.googlevoice":"Y700_VOICE","com.google.android.googlequicksearchbox":"GOOGLE_RECOGNIZER","com.google.android.tts":"GOOGLE_TTS","local.y700.manager":"Y700_MANAGER","local.y700.beamtrial":"BEAMTRIAL"}
+                      for line in output.splitlines():
+                          ln=line.strip().replace("\t"," ")
+                          if re.fullmatch(r"BEGIN_[A-Z]+",ln): section=ln[6:]; print(section,flush=True); continue
+                          if ln=="END_METADATA":section="";break
+                          if not section:continue
+                          if not ln or any(word in ln.lower() for word in ("bearer","token","http://","https://","secret","apikey","password","notification=")):continue
+                          if len(ln)>450:ln=ln[:450]
+                          for k,v in packages.items():ln=ln.replace(k,v)
+                          ln=re.sub(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b","<IP>",ln)
+                          ln=re.sub(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b","<MAC>",ln)
+                          ln=re.sub(r"\b0x[0-9a-fA-F]{9,}\b","<PTR>",ln)
+                          ln=re.sub(r"\b(?:com|org|net|android|io|app|local)\.[a-zA-Z][\w.]{2,}\b",lambda m: m.group(0) if m.group(0).startswith("android.permission.") else "<OTHER_PACKAGE>",ln)
+                          if re.fullmatch(r"[\w\s.,:;=_/|()<>\x27\x22+\-\[\]{}%*&!?#@]+",ln):
+                              print("META_"+section+" "+ln,flush=True)
+                      assert "SCRIPTEXIT 0" in output and "VERIFIED_DEVICE" in output and "END_METADATA" in output
+                  finally:
+                      try:run("rm -rf \"$td\"")
+                      except Exception:pass
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
+
