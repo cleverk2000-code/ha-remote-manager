@@ -1,0 +1,75 @@
+name: bed-assist-away-read02
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bed-assist-away-read02.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,re
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<600
+          P="switch.mein_cimsil_anbang_peulreogeu_socket"
+          M="switch.anbang_mat_power_active"
+          S="script.anbang_mat_power_cycle"
+          W="sensor.mein_cimsil_anbang_peulreogeu_power"
+          def state(e):return api("/api/states/"+e)["state"]
+          def exp():return ws('homeassistant/expose_entity/list')['exposed_entities']
+          if exp().get(P,{}).get('conversation'):
+           ws('homeassistant/expose_entity',assistants=['conversation'],entity_ids=[P],should_expose=False)
+          z=exp()
+          print("DATA final",state(P),state(M),state(W),z.get(P),z.get(M))
+          assert not z.get(P,{}).get('conversation') and z[M]['conversation']
+          A='/api/config/automation/config/1794581479489'
+          c=api(A)
+          ss={x['entity_id']:x for x in api('/api/states')}
+          print("DATA desc",c.get("description"))
+          for e,x in ss.items():
+           if re.search("공부스탠드|공부 스탠드|mat_power|seutaendeu|온열매트|외출.*조명",e+x["attributes"].get("friendly_name","")):print("DATA",e,x['attributes'].get('friendly_name'),x['state'])
+          def walk(x,p=''):
+           if isinstance(x,dict):
+            if 'action' in x:print("DATA",p,x['action'],str(x.get("target",""))[:150])
+            for k,v in x.items():walk(v,p+'/'+k)
+           elif isinstance(x,list):
+            for j,v in enumerate(x):walk(v,p+'/'+str(j))
+           elif re.search('switch[.]|light[.]|stand|세탁|매트|스탠드|away_light_only|외출조명',str(x)) and len(str(x))>10: print("DATA",p,str(x).replace('\n',' ')[:320])
+          walk(c)
+          PY
