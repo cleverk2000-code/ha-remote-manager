@@ -1,0 +1,87 @@
+name: Read cached Nov 2026 apartment bill encrypted
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/read-apartment-nov2026-enc.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  read:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0 cryptography
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import base64, json, os, re, urllib.request, websocket, zlib
+          from urllib.parse import urlsplit
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs): return None
+
+          uri = urlsplit(os.environ["HA_URL"].strip())
+          token = os.environ["HA_TOKEN"].strip()
+          assert token and uri.scheme == "https" and uri.hostname and uri.path in ("", "/")
+          origin = "https://" + uri.netloc
+          wsorigin = "wss://" + uri.netloc
+          sock = websocket.create_connection(wsorigin + "/api/websocket", timeout=20, redirect_limit=0)
+          try:
+              assert json.loads(sock.recv()).get("type") == "auth_required"
+              sock.send(json.dumps({"type": "auth", "access_token": token}))
+              assert json.loads(sock.recv()).get("type") == "auth_ok"
+              serial = 0
+              def call(typ, **params):
+                  nonlocal serial
+                  serial += 1
+                  sock.send(json.dumps({"id": serial, "type": typ, **params}))
+                  ans = json.loads(sock.recv())
+                  assert ans.get("id") == serial and ans.get("success")
+                  return ans["result"]
+              info = call("supervisor/api", endpoint="/addons/local_apartment/info", method="get", timeout=20)
+              info = info.get("data", info)
+              path = info.get("ingress_entry", "").rstrip("/") + "/"
+              assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/", path)
+              try:
+                  sess = call("hassio/ingress/session", slug="local_apartment")["session"]
+              except Exception:
+                  r = call("supervisor/api", endpoint="/ingress/session", method="post", timeout=20)
+                  sess = r.get("data", r)["session"]
+              op = urllib.request.build_opener(NoRedirect())
+              req = urllib.request.Request(origin + path + "state", headers={"Cookie": "ingress_session=" + sess})
+              with op.open(req, timeout=20) as res:
+                  assert res.status == 200
+                  st = json.loads(res.read(8000000))
+
+              # Read-only slice of already-cached local data for 2026-09, 2026-10, 2026-11. Zero Apti calls.
+              months = ["2026-09", "2026-10", "2026-11"]
+              slice_data = {
+                  "fees": {m: st.get("fees", {}).get(m) for m in months},
+                  "manual_reports": {m: st.get("manual_reports", {}).get(m) for m in months},
+                  "combined_items": {m: list(st.get("combined_records", {}).get(m, {}).get("items", {}).values()) for m in months},
+                  "energy_comparisons": {m: st.get("energy_comparisons", {}).get(m) for m in months},
+                  "energy_server_comparisons": {m: st.get("energy_server_comparisons", {}).get(m) for m in months},
+                  "profiles": {m: st.get("manual_reports", {}).get(m, {}).get("profile") for m in sorted(st.get("manual_reports", {})) if st.get("manual_reports", {}).get(m, {}).get("profile")},
+                  "available_months": sorted(set(st.get("fees", {})) | set(st.get("manual_reports", {}))),
+              }
+              raw = zlib.compress(json.dumps(slice_data, ensure_ascii=False).encode("utf-8"))
+              pub = serialization.load_pem_public_key(base64.b64decode("LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FROEFNSUlCQ2dLQ0FRRUFyeDZHeTR4QmVCcTJYMm80RGxObQpzRnlqSzZWYm5Mc05xQnJmT1EzWnNyWVJwdkN5L2NoR0kwdUY3VVZIUytwSll2VXQ0aVc2REREWHlPVDFLRDgxCml3S2IvRXV6OVk1cW5VMkRWUzBCR3l2WkU2VlFpaVlKRDZrZkUxZHZad2lpM01tLythWWdONTdBekFLNE1qTVIKRHdwQVMvMVFpNzBhdHhwcmwzSVNlVXYzWi9DQ0JoRXp6d093VU9uWS9Pdm0xZWZPM3hBbW05d3hVbWthMTJ1UQpDYmI1bld6dEp0RE1yUnhDakIzSjFYSkQ0dGhLenF2UzFydUd4TC9LUkNuaUdKdUNzMkFlbWxoN1Z6U2RZcjFNCm00NXIzTEVTZ2ZyaXdXcUtMUEVrbkFoZ2RmMitFK0NyaVhFeSt2a1FUWkdkc1hWZGhLeWhlTkZkSGdweVhIYncKc3dJREFRQUIKLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg=="))
+              aes_key = os.urandom(32)
+              nonce = os.urandom(12)
+              ct = AESGCM(aes_key).encrypt(nonce, raw, b"apt-nov2026-cmp")
+              ek = pub.encrypt(aes_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=b"apt-nov2026-cmp"))
+              blob = json.dumps({"ek": base64.b64encode(ek).decode(), "ct": base64.b64encode(nonce + ct).decode()})
+              print("ENC_PAYLOAD_BEGIN")
+              print(blob)
+              print("ENC_PAYLOAD_END")
+          finally:
+              sock.close()
+          PY
