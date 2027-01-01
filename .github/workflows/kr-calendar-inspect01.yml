@@ -1,0 +1,53 @@
+name: KR calendar inspect01
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kr-calendar-inspect01.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0 holidays
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,copy,urllib.request,time
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=30) as r:
+                  raw=r.read().decode()
+                  try: return json.loads(raw)
+                  except ValueError: return raw
+import re
+          states=lambda:{s['entity_id']:s for s in api('/api/states')}
+          ss=states()
+          autos={s['attributes']['id']:e for e,s in ss.items() if e.startswith('automation.') and s['attributes'].get('id') and re.search('난방|무드|외출|소등|heating|mood|away|귀가|조명',e+s['attributes'].get('friendly_name',''))}
+          path=lambda i:'/api/config/automation/config/'+i
+          print('DATA',api('/api/config')['time_zone'],[e for e in ss if 'workday' in e])
+          for i,e in autos.items():
+           c=api(path(i))
+           print('DATA',i,c['alias'])
+           def walk(x,p=''):
+            if isinstance(x,dict):
+             for k,v in x.items():walk(v,p+'/'+k)
+            elif isinstance(x,list):
+             for j,v in enumerate(x):walk(v,p+'/'+str(j))
+            elif 'weekday' in p or re.search('weekday|%w|%u|%a',str(x)):print('DATA',p,str(x).replace('\n',' ')[:1300])
+           walk(c)
+          PY
