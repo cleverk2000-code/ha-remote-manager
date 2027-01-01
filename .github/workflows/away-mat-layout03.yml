@@ -1,0 +1,72 @@
+name: away-mat-layout03
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/away-mat-layout03.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,re
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<600
+          P="switch.mein_cimsil_anbang_peulreogeu_socket"
+          M="switch.anbang_mat_power_active"
+          S="script.anbang_mat_power_cycle"
+          W="sensor.mein_cimsil_anbang_peulreogeu_power"
+          def state(e):return api("/api/states/"+e)["state"]
+          A='/api/config/automation/config/1794581479489'
+          c=api(A)
+          ss={x['entity_id']:x for x in api('/api/states')}
+          for e,s in ss.items():
+           if e.startswith("automation.") and s['attributes'].get("id") and re.search('외출|전체 소등|일괄소등|현관|복도.*버튼|조명.*소등',s['attributes'].get('friendly_name','')):
+            i=s['attributes']['id']
+            print("DATA auto",i,s['attributes']['friendly_name'])
+            x=api('/api/config/automation/config/'+i)
+            def walk(v,p=''):
+             if isinstance(v,dict):
+              for k,t in v.items():walk(t,p+'/'+k)
+             elif isinstance(v,list):
+              for j,t in enumerate(v):walk(t,p+'/'+str(j))
+             elif re.search('away_light_only|blanket|장판|lights_to|off_lights|states.light|study_lamp|setagsil|light.turn_off|away_request|light_only|notify[.]|세탁실|socket',str(v)):print('DATA',p,str(v).replace('\n',' ')[:600])
+            walk(x)
+          print("DATA mats",str(c['actions'][5]['then'][2]['parallel'][2])[:2000])
+          print("DATA lamp",str(api('/api/config/script/config/dwains_study_lamp_off'))[:1200])
+          PY
