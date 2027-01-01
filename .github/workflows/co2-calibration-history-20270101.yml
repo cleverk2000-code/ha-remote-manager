@@ -1,0 +1,217 @@
+name: co2-calibration-history-20270101
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/co2-calibration-history-20270101.yml']
+permissions: {}
+jobs:
+  read:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0 cryptography
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os, json, zlib, base64, urllib.request, urllib.error
+          from urllib.parse import urlsplit, urlencode, quote
+          from datetime import datetime, timedelta, timezone
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          stage = "guard"
+          try:
+              now = datetime.now(timezone.utc)
+              stamp = json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+              assert abs((now - datetime.fromisoformat(stamp)).total_seconds()) < 3600
+
+              u = urlsplit(os.environ["HA_URL"].strip())
+              token = os.environ["HA_TOKEN"].strip()
+              assert token and u.scheme == "https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("", "/")
+              base = "https://" + u.netloc
+
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, *args, **kwargs):
+                      return None
+
+              opener = urllib.request.build_opener(NoRedirect())
+
+              def api(p, payload=None, timeout=90):
+                  req = urllib.request.Request(
+                      base + p,
+                      data=None if payload is None else json.dumps(payload).encode(),
+                      headers={
+                          "Authorization": "Bearer " + token,
+                          "Content-Type": "application/json",
+                          "Cache-Control": "no-cache",
+                      },
+                  )
+                  with opener.open(req, timeout=timeout) as r:
+                      return json.loads(r.read())
+
+              def send(out):
+                  k = os.urandom(32)
+                  pub = serialization.load_der_public_key(
+                      base64.b64decode(
+                          "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA00A64IBsCysPe4A1qHmXCEEVdPil05zZu0JVH2Q752joTc5rvMjq9nNohLjGiqeRAfSc7pT84h/dWfC+d/jLcuggN4KPUlQr4uu19FflDUWd+hd1/r68qW71CW4o27xgiKUnRQJQpvCYnSEgh+d3hLLnRidQH9t5Nfl88SwWrOpN9frGyx3hpuBI7TMc+iN2QMmo3aOi8B/FdD/WcMyM5V9N49dKWvkxxBbsqeaeWmojMfdA3n623I/LtBolJozMxas6lgi2y+uWydh3kqf3v019Atszt0a8Km0OK2HzcZsjbofDgfk7soZ9/sVxkgreFX3+IhRWzmuYKRcZihqObwIDAQAB"
+                      )
+                  )
+                  payload = zlib.compress(json.dumps(out, ensure_ascii=False).encode(), level=9)
+                  blob = pub.encrypt(
+                      k,
+                      padding.OAEP(
+                          mgf=padding.MGF1(hashes.SHA256()),
+                          algorithm=hashes.SHA256(),
+                          label=None,
+                      ),
+                  ) + AESGCM(k).encrypt(bytes(12), payload, None)
+                  b = base64.b64encode(blob).decode()
+                  for i in range(0, len(b), 1500):
+                      print("SEALED", b[i : i + 1500])
+
+              targets = [
+                  "sensor.jubang_gonggijilceugjeonggi_isanhwatanso",
+                  "sensor.nobito_2c09hb_carbon_dioxide",
+              ]
+
+              out = {"now_utc": now.isoformat(), "targets": targets}
+
+              stage = "states"
+              all_states = api("/api/states", timeout=45)
+              states_map = {x["entity_id"]: x for x in all_states}
+              prefixes = ("jubang_gonggijilceugjeonggi", "nobito_2c09hb")
+              related_ids = sorted(
+                  eid for eid in states_map
+                  if any(p in eid for p in prefixes) or eid in targets
+              )
+              out["states"] = {eid: states_map[eid] for eid in related_ids if eid in states_map}
+
+              stage = "history_co2"
+              out["history_co2"] = {}
+              for days in (14, 7, 3):
+                  try:
+                      start = (now - timedelta(days=days)).isoformat()
+                      path = (
+                          "/api/history/period/"
+                          + quote(start, safe="")
+                          + "?"
+                          + urlencode({
+                              "filter_entity_id": ",".join(targets),
+                              "end_time": now.isoformat(),
+                              "minimal_response": "",
+                              "no_attributes": "",
+                          })
+                      )
+                      h = api(path, timeout=120)
+                      out["history_co2_days"] = days
+                      for rows in h:
+                          if not rows:
+                              continue
+                          eid = rows[0].get("entity_id")
+                          pts = []
+                          for r in rows:
+                              ts = r.get("last_changed") or r.get("last_updated")
+                              st = r.get("state")
+                              if ts is not None:
+                                  pts.append([ts, st])
+                          out["history_co2"][eid] = pts
+                      break
+                  except Exception as ex:
+                      out.setdefault("history_co2_errors", []).append(f"{days}d:{type(ex).__name__}")
+
+              stage = "history_siblings"
+              sib_ids = [
+                  eid for eid in related_ids
+                  if eid not in targets
+                  and eid.startswith("sensor.")
+                  and any(k in eid for k in ("temp", "ondo", "hum", "seubdo", "voc", "tvoc", "pm", "hcho", "air", "battery"))
+              ]
+              out["history_siblings"] = {}
+              if sib_ids:
+                  try:
+                      start = (now - timedelta(days=14)).isoformat()
+                      path = (
+                          "/api/history/period/"
+                          + quote(start, safe="")
+                          + "?"
+                          + urlencode({
+                              "filter_entity_id": ",".join(sib_ids),
+                              "end_time": now.isoformat(),
+                              "minimal_response": "",
+                              "no_attributes": "",
+                          })
+                      )
+                      h = api(path, timeout=120)
+                      for rows in h:
+                          if not rows:
+                              continue
+                          eid = rows[0].get("entity_id")
+                          pts = []
+                          for r in rows:
+                              ts = r.get("last_changed") or r.get("last_updated")
+                              st = r.get("state")
+                              if ts is not None:
+                                  pts.append([ts, st])
+                          out["history_siblings"][eid] = pts
+                  except Exception as ex:
+                      out["history_siblings_error"] = type(ex).__name__
+
+              stage = "ws"
+              try:
+                  import websocket
+                  w = websocket.create_connection("wss://" + u.netloc + "/api/websocket", timeout=60, redirect_limit=0)
+                  assert json.loads(w.recv())["type"] == "auth_required"
+                  w.send(json.dumps({"type": "auth", "access_token": token}))
+                  assert json.loads(w.recv())["type"] == "auth_ok"
+                  seq = 0
+                  def ws(kind, **kw):
+                      nonlocal seq
+                      seq += 1
+                      w.send(json.dumps({"id": seq, "type": kind, **kw}))
+                      while True:
+                          d = json.loads(w.recv())
+                          if d.get("id") == seq:
+                              return d.get("result") if d.get("success") else {"_error": d.get("error")}
+                  er = ws("config/entity_registry/list")
+                  if isinstance(er, list):
+                      rel_set = set(related_ids)
+                      er_match = [e for e in er if e.get("entity_id") in rel_set]
+                      out["entity_registry"] = er_match
+                      dev_ids = {e.get("device_id") for e in er_match if e.get("device_id")}
+                      dr = ws("config/device_registry/list")
+                      if isinstance(dr, list):
+                          out["device_registry"] = [d for d in dr if d.get("id") in dev_ids]
+                  out["stats_5min"] = ws(
+                      "recorder/statistics_during_period",
+                      start_time=(now - timedelta(days=14)).isoformat(),
+                      end_time=now.isoformat(),
+                      statistic_ids=targets,
+                      period="5minute",
+                      types=["mean", "min", "max"],
+                  )
+                  out["stats_hour"] = ws(
+                      "recorder/statistics_during_period",
+                      start_time=(now - timedelta(days=90)).isoformat(),
+                      end_time=now.isoformat(),
+                      statistic_ids=targets,
+                      period="hour",
+                      types=["mean", "min", "max"],
+                  )
+                  w.close()
+              except Exception as ex:
+                  out["ws_error"] = type(ex).__name__
+
+              stage = "seal"
+              print("SUMMARY", "co2_counts", {k: len(v) for k, v in out["history_co2"].items()}, "sib_counts", {k: len(v) for k, v in out["history_siblings"].items()})
+              send(out)
+          except urllib.error.HTTPError as ex:
+              print("FAILED_STAGE", stage, "HTTP", ex.code)
+              raise SystemExit(1)
+          except Exception as ex:
+              print("FAILED_STAGE", stage, type(ex).__name__)
+              raise SystemExit(1)
+          PY
