@@ -40,7 +40,7 @@ jobs:
               assert json.loads(sock.recv()).get("type") == "auth_ok"
               serial = 0
               def call(typ, **params):
-                  nonlocal serial
+                  global serial
                   serial += 1
                   sock.send(json.dumps({"id": serial, "type": typ, **params}))
                   ans = json.loads(sock.recv())
