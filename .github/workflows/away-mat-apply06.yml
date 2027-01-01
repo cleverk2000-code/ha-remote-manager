@@ -1,0 +1,105 @@
+name: away-mat-apply06
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/away-mat-apply06.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,re
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<600
+          P="switch.mein_cimsil_anbang_peulreogeu_socket"
+          M="switch.anbang_mat_power_active"
+          S="script.anbang_mat_power_cycle"
+          W="sensor.mein_cimsil_anbang_peulreogeu_power"
+          def state(e):return api("/api/states/"+e)["state"]
+          A='/api/config/automation/config/1794581479489'
+          c=api(A)
+          ss={x['entity_id']:x for x in api('/api/states')}
+          B='/api/config/automation/config/1796222710017'
+          b=api(B)
+          import copy
+          old={A:c,B:b}
+          new=copy.deepcopy(old)
+          a=new[A]['actions']
+          l=new[B]['actions']
+          ids=[P,"switch.haneulibang_haneulibang_peulreogeu_socket"]
+          lamp="switch.zigbee_switch_switch_3"
+          assert a[3]['variables']['main_relay_switches']==[lamp] and set(a[3]['variables']['blanket_switches'])==set(ids)
+          par=a[5]['then'][2]['parallel']
+          assert par[2]['sequence'][0]['then'][2]['delay']=={'seconds':10}
+          par[2]['sequence'][0]['then'][2]['delay']={'seconds':2}
+          par[1]['sequence'][2]['delay']={'seconds':1}
+          q=l[7]['parallel']
+          assert q[1]['sequence'][0]['target']['entity_id']==lamp
+          assert 'entry_lights_only_off' in l[2]['variables']
+          q[1]['sequence'][1]['delay']={'seconds':"{{ 1 if entry_lights_only_off else 2 }}"}
+          for s in [S,'script.haneulibang_mat_power_cycle']:
+           assert state(s)=='off'
+           q.append({'if':[{'condition':'template','value_template':'{{ entry_lights_only_off }}'}],'then':[{'action':s,'continue_on_error':True}]})
+          for p in [A,B]:
+           new[p]['description']+=' 외출 시 하늘이방 공부스탠드 1초, 안방·하늘이방 온열매트 2초 차단 후 복전. 세탁실 가전(세탁기·건조기·음식물처리기)은 전원 제어 제외.'
+          for v in [l[6]['variables'],a[5]['then'][1]['variables']]:
+           t=v['all_lights']
+           assert t.endswith('| list }}')
+           v['all_lights']=t[:-9]+"| reject('equalto', 'light.haneulibang_study_lamp') | list }}"
+           print('DATA template',v['all_lights'])
+          for p,x in new.items():
+           assert not any(z in str(x['actions']) for z in ['switch.setagsil','binary_sensor.setagsil'])
+           e=next(k for k,y in ss.items() if k.startswith('automation.') and y['attributes'].get('id')==p.split('/')[-1])
+           assert ss[e]['state']=='on' and not ss[e]['attributes'].get('current')
+          done=[]
+          try:
+           for p,x in new.items():
+            assert api(p)==old[p]
+            api(p,x)
+            done.append(p)
+            time.sleep(2)
+            assert api(p)['actions']==x['actions']
+            print('DATA verified',p)
+          except Exception:
+           for p in done:
+            if api(p)['actions']==new[p]['actions']:api(p,old[p])
+           print('DATA rollback')
+           raise
+          print('DATA active',[(k,y['state']) for k,y in [(s['entity_id'],s) for s in api('/api/states')] if k.startswith('automation.') and y['attributes'].get('id') in [p.split('/')[-1] for p in new]])
+          PY
