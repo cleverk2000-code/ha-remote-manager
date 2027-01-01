@@ -8,7 +8,7 @@ jobs:
   read:
     if: github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 3
     steps:
       - run: python3 -m pip install --quiet websocket-client==1.8.0 cryptography
       - env:
@@ -16,12 +16,16 @@ jobs:
           HA_TOKEN: ${{ secrets.HA_TOKEN }}
         run: |
           python3 -u - <<'PY'
-          import os, json, zlib, base64, urllib.request, urllib.error
+          import os, json, time, zlib, base64, urllib.request, urllib.error
           from urllib.parse import urlsplit, urlencode, quote
           from datetime import datetime, timedelta, timezone
           from cryptography.hazmat.primitives import hashes, serialization
           from cryptography.hazmat.primitives.asymmetric import padding
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          t0 = time.time()
+          def mark(msg):
+              print(f"T+{time.time()-t0:.1f}s {msg}")
 
           stage = "guard"
           try:
@@ -40,7 +44,7 @@ jobs:
 
               opener = urllib.request.build_opener(NoRedirect())
 
-              def api(p, payload=None, timeout=90):
+              def api(p, payload=None, timeout=30):
                   req = urllib.request.Request(
                       base + p,
                       data=None if payload is None else json.dumps(payload).encode(),
@@ -81,7 +85,8 @@ jobs:
               out = {"now_utc": now.isoformat(), "targets": targets}
 
               stage = "states"
-              all_states = api("/api/states", timeout=45)
+              mark("states_start")
+              all_states = api("/api/states", timeout=20)
               states_map = {x["entity_id"]: x for x in all_states}
               prefixes = ("jubang_gonggijilceugjeonggi", "nobito_2c09hb")
               related_ids = sorted(
@@ -89,10 +94,12 @@ jobs:
                   if any(p in eid for p in prefixes) or eid in targets
               )
               out["states"] = {eid: states_map[eid] for eid in related_ids if eid in states_map}
+              mark(f"states_done count={len(out['states'])}")
 
               stage = "history_co2"
               out["history_co2"] = {}
-              for days in (14, 7, 3):
+              for days in (10, 5, 2):
+                  mark(f"history_start days={days}")
                   try:
                       start = (now - timedelta(days=days)).isoformat()
                       path = (
@@ -106,7 +113,7 @@ jobs:
                               "no_attributes": "",
                           })
                       )
-                      h = api(path, timeout=120)
+                      h = api(path, timeout=35)
                       out["history_co2_days"] = days
                       for rows in h:
                           if not rows:
@@ -119,51 +126,17 @@ jobs:
                               if ts is not None:
                                   pts.append([ts, st])
                           out["history_co2"][eid] = pts
+                      mark(f"history_done days={days} counts={ {k: len(v) for k, v in out['history_co2'].items()} }")
                       break
                   except Exception as ex:
                       out.setdefault("history_co2_errors", []).append(f"{days}d:{type(ex).__name__}")
-
-              stage = "history_siblings"
-              sib_ids = [
-                  eid for eid in related_ids
-                  if eid not in targets
-                  and eid.startswith("sensor.")
-                  and any(k in eid for k in ("temp", "ondo", "hum", "seubdo", "voc", "tvoc", "pm", "hcho", "air", "battery"))
-              ]
-              out["history_siblings"] = {}
-              if sib_ids:
-                  try:
-                      start = (now - timedelta(days=14)).isoformat()
-                      path = (
-                          "/api/history/period/"
-                          + quote(start, safe="")
-                          + "?"
-                          + urlencode({
-                              "filter_entity_id": ",".join(sib_ids),
-                              "end_time": now.isoformat(),
-                              "minimal_response": "",
-                              "no_attributes": "",
-                          })
-                      )
-                      h = api(path, timeout=120)
-                      for rows in h:
-                          if not rows:
-                              continue
-                          eid = rows[0].get("entity_id")
-                          pts = []
-                          for r in rows:
-                              ts = r.get("last_changed") or r.get("last_updated")
-                              st = r.get("state")
-                              if ts is not None:
-                                  pts.append([ts, st])
-                          out["history_siblings"][eid] = pts
-                  except Exception as ex:
-                      out["history_siblings_error"] = type(ex).__name__
+                      mark(f"history_err days={days} {type(ex).__name__}")
 
               stage = "ws"
+              mark("ws_start")
               try:
                   import websocket
-                  w = websocket.create_connection("wss://" + u.netloc + "/api/websocket", timeout=60, redirect_limit=0)
+                  w = websocket.create_connection("wss://" + u.netloc + "/api/websocket", timeout=15, redirect_limit=0)
                   assert json.loads(w.recv())["type"] == "auth_required"
                   w.send(json.dumps({"type": "auth", "access_token": token}))
                   assert json.loads(w.recv())["type"] == "auth_ok"
@@ -195,19 +168,21 @@ jobs:
                   )
                   out["stats_hour"] = ws(
                       "recorder/statistics_during_period",
-                      start_time=(now - timedelta(days=90)).isoformat(),
+                      start_time=(now - timedelta(days=60)).isoformat(),
                       end_time=now.isoformat(),
                       statistic_ids=targets,
                       period="hour",
                       types=["mean", "min", "max"],
                   )
                   w.close()
+                  mark("ws_done")
               except Exception as ex:
                   out["ws_error"] = type(ex).__name__
+                  mark(f"ws_err {type(ex).__name__}")
 
               stage = "seal"
-              print("SUMMARY", "co2_counts", {k: len(v) for k, v in out["history_co2"].items()}, "sib_counts", {k: len(v) for k, v in out["history_siblings"].items()})
               send(out)
+              mark("seal_done")
           except urllib.error.HTTPError as ex:
               print("FAILED_STAGE", stage, "HTTP", ex.code)
               raise SystemExit(1)
