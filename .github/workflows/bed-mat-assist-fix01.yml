@@ -1,0 +1,87 @@
+name: bed-mat-assist-fix01
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bed-mat-assist-fix01.yml']
+permissions: {}
+concurrency:
+  group: dwains-layout-mutation
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error,hashlib
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip()); token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not (u.username or u.password or u.query or u.fragment) and u.path in ("","/")
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def raw(p,payload=None,timeout=35):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Cache-Control":"no-cache"})
+              with opener.open(req,timeout=timeout) as r: return r.read()
+          def api(p,payload=None,timeout=35): return json.loads(raw(p,payload,timeout))
+          w=websocket.create_connection("wss://"+u.netloc+"/api/websocket",timeout=110,redirect_limit=0)
+          assert json.loads(w.recv())["type"]=="auth_required"
+          w.send(json.dumps({"type":"auth","access_token":token})); assert json.loads(w.recv())["type"]=="auth_ok"
+          seq=0
+          def ws(kind,**args):
+              global seq
+              seq+=1; w.send(json.dumps({"id":seq,"type":kind,**args}))
+              while True:
+                  d=json.loads(w.recv())
+                  if d.get("id")==seq:
+                      if not d.get("success"): raise RuntimeError(kind+" "+str(d.get("error",{}).get("code")))
+                      return d.get("result")
+          import datetime,re
+          stamp=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["head_commit"]["timestamp"]
+          assert abs((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(stamp)).total_seconds())<600
+          P="switch.mein_cimsil_anbang_peulreogeu_socket"
+          M="switch.anbang_mat_power_active"
+          S="script.anbang_mat_power_cycle"
+          W="sensor.mein_cimsil_anbang_peulreogeu_power"
+          def state(e):return api("/api/states/"+e)["state"]
+          entry="01MASGG4BWVAVPFYQGT8PEJYKG"
+          url="/api/config/config_entries/options/flow"
+          f=api(url,{"handler":entry})
+          p=url+"/"+f["flow_id"]
+          def vals(schema):
+           d={}
+           for x in schema:
+            if x.get('type')=='section':
+             print('DATA section',str(x)[:490])
+             v=vals(x['schema'])
+            else:v=x.get('description',{}).get('suggested_value',x.get('default'))
+            if v is not None:d[x['name']]=v
+           return d
+          data=vals(f['data_schema'])
+          assert data['turn_off']==[{'action':'switch.turn_off','target':{'entity_id':P}}]
+          assert state(S)=="off"
+          data['turn_off']=[{'action':S}]
+          r=api(p,data)
+          print("DATA save",r['type'],r.get('errors'))
+          assert r['type']=='create_entry'
+          time.sleep(3)
+          v=api(url,{"handler":entry})
+          saved=vals(v['data_schema'])
+          print('DATA saved',saved['turn_off'],saved==data)
+          assert saved['turn_off']==data['turn_off'] and saved['value_template']==data['value_template']
+          opener.open(urllib.request.Request(base+url+'/'+v['flow_id'],method='DELETE',headers={'Authorization':'Bearer '+token}),timeout=15)
+          def exp():return ws('homeassistant/expose_entity/list')['exposed_entities']
+          if exp().get(P,{}).get('conversation'):
+           ws('homeassistant/expose_entity',assistant='conversation',entity_ids=[P],expose=False)
+          z=exp()
+          print("DATA final",state(P),state(M),state(W),z.get(P),z.get(M))
+          assert not z.get(P,{}).get('conversation') and z[M]['conversation']
+          PY
