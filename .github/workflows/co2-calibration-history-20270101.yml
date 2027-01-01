@@ -169,7 +169,7 @@ jobs:
                   assert json.loads(w.recv())["type"] == "auth_ok"
                   seq = 0
                   def ws(kind, **kw):
-                      nonlocal seq
+                      global seq
                       seq += 1
                       w.send(json.dumps({"id": seq, "type": kind, **kw}))
                       while True:
