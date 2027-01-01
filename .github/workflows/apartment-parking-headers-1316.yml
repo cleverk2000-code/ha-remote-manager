@@ -1,0 +1,153 @@
+name: Apartment parking headers 1.3.16
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apartment-parking-headers-1316.yml']
+permissions: {}
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0 cryptography
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket,hashlib
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+
+          def main():
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+                  info=supervisor("/addons/core_ssh/info")
+                  assert info.get("state")=="started" and info.get("ingress"),"Existing Terminal ingress unavailable"
+                  path,cookie=connect_ingress("core_ssh",info)
+                  assert b"ttyd" in admin(path,cookie,"").lower(),"Unknown terminal client"
+                  auth=json.loads(admin(path,cookie,"token")).get("token","")
+                  assert isinstance(auth,str) and len(auth)<1024
+                  term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                  term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                  tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                  count=0
+                  def run(line,timeout=30):
+                      nonlocal count
+                      count+=1
+                      suffix=str(count)+"END"
+                      needle=(tag+suffix).encode()
+                      command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                      assert len(command)<=900 and "\r" not in command and "\n" not in command
+                      term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                      end=time.monotonic()+timeout;buf=b""
+                      while time.monotonic()<end:
+                          term.settimeout(max(.3,end-time.monotonic()))
+                          raw=term.recv()
+                          if isinstance(raw,str): raw=raw.encode()
+                          if raw[:1]!=b"0":continue
+                          buf=(buf+raw[1:])[-40000:]
+                          if needle in buf:
+                              buf=buf[:buf.rindex(needle)]
+                              return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                      raise RuntimeError("Terminal result timed out")
+                  check=run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                  assert "BASHOK" in check,"Existing Terminal lacks Bash"
+                  slug='local_apartment'
+                  def api(path,body=None,t=60):
+                      args=dict(endpoint=path,method="post",timeout=t)
+                      if body is not None:args['data']=body
+                      sock.settimeout(t+20)
+                      return call('supervisor/api',**args)
+                  def checked(line):
+                      if 'APPDONE' not in run(line+" && printf '\\n%s%s\\n' APP DONE"):raise RuntimeError("stage failed")
+                  def show():
+                      result=supervisor('/addons/'+slug+'/info')
+                      print('APT app',result.get('state'),result.get('version'),result.get('ingress'),result.get('ingress_panel'),flush=True)
+                      return result
+                  old=show()
+                  assert old['version'] in ('1.3.14','1.3.15') and old['state']=='started'
+                  apppath,key=connect_ingress(slug,old)
+                  before=json.loads(admin(apppath,key,'state'))
+                  assert not before['busy'] and os.environ.get('GITHUB_RUN_ATTEMPT')=='1','Busy or retry blocked'
+                  checked("dst=/local_apps/apartment && test -d $dst && test ! -L $dst && grep -Eq '^version: \"1\.3\.' $dst/config.yaml && td=$(mktemp -d /tmp/aptparkhdr.XXXXXXXX)")
+                  enc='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'
+                  for i in range(0,len(enc),720):
+                      checked("printf '%s' '"+enc[i:i+720]+"' >> \"$td/src.b64\"")
+                  backup="/config/.apartment-parkhdr-v1316-"+os.environ["GITHUB_RUN_ID"]+".tgz"
+                  checked("base64 -d \"$td/src.b64\" > \"$td/a.tgz\"")
+                  checked("(umask 077; tar -czf "+backup+" -C \"$dst\" config.yaml client.py) && tar -xzf \"$td/a.tgz\" -C \"$dst\" && rm -rf \"$td\"")
+                  checked("cd \"$dst\" && printf '%s\\n' '3ec549080038b0f34850975c55e72e8673a3d40e8dcd021a811e1b0584425345  config.yaml' '3021c92b9b2ed483f321461a77fae8338e6dc9838b5b44c7d039363e7b5ad8dd  client.py' | sha256sum -c -")
+                  api('/store/reload',t=160)
+                  assert supervisor('/store/addons/'+slug).get('version_latest')=='1.3.16'
+                  api('/store/addons/'+slug+'/update',t=520)
+                  for attempt in range(24):
+                      try:
+                          res=show()
+                          if res['state']!='started':
+                              api('/addons/'+slug+'/start',t=100);time.sleep(4);continue
+                          apppath,key=connect_ingress(slug,res)
+                          html=admin(apppath,key,'')
+                          after=json.loads(admin(apppath,key,'state'))
+                          break
+                      except urllib.error.URLError:
+                          if attempt==23:raise
+                          time.sleep(5)
+                  assert res['version']=='1.3.16' and res['state']=='started' and not after['busy']
+                  assert hashlib.sha256(html).hexdigest()=='69e1ffd5372b2bcce8ab09900b3389efa04ac544f26de5aceddaad151464f781'
+                  for k in ('manual_reports','fees','combined_records','combined_receipts','favorites','parking_months','queue','rules','monthly_billing','connected','parking_lookup_paused','energy_comparisons','energy_server_comparisons','refresh_settings'):
+                      assert before.get(k)==after.get(k),'Cached state changed: '+k
+                  print('APARTMENT_APP_INSTALLED 1.3.16; existing records/config unchanged',flush=True)
+              finally:
+                  if term:term.close()
+                  sock.close()
+          main()
+          PY
