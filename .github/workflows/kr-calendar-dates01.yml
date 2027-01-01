@@ -1,0 +1,49 @@
+name: KR calendar dates01
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kr-calendar-dates01.yml']
+permissions: {}
+concurrency:
+  group: ha-away-automation
+  cancel-in-progress: false
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install --quiet websocket-client==1.8.0 holidays
+      - env:
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,copy,urllib.request,time
+          from urllib.parse import urlsplit
+          import websocket
+          u=urlsplit(os.environ["HA_URL"].strip())
+          token=os.environ["HA_TOKEN"].strip()
+          assert token and u.scheme=="https" and u.hostname and not u.username and not u.password and u.path in ("","/") and not u.query and not u.fragment
+          base="https://"+u.netloc
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api(p,payload=None):
+              req=urllib.request.Request(base+p,data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
+              with opener.open(req,timeout=30) as r:
+                  raw=r.read().decode()
+                  try: return json.loads(raw)
+                  except ValueError: return raw
+          import re
+          states=lambda:{s['entity_id']:s for s in api('/api/states')}
+          ss=states()
+          autos={s['attributes']['id']:e for e,s in ss.items() if e.startswith('automation.') and s['attributes'].get('id') and re.search('난방|무드|외출|소등|heating|mood|away|귀가|조명',e+s['attributes'].get('friendly_name',''))}
+          path=lambda i:'/api/config/automation/config/'+i
+          for i in ['1796222710017','1796210696365','1794131877514']:
+           c=api(path(i))
+           print('DATA',i,str(c['triggers'])[:1200])
+           if i=='1796222710017':print('DATA',str(c['actions'][:3])[:2700])
+          for e in ['binary_sensor.workday_sensor','binary_sensor.workday_sensor_ga']:
+           for date in ['2027-02-08','2027-02-09','2027-03-01','2027-03-02','2027-08-16','2027-01-04']:
+            print('DATA',e,date,api('/api/services/workday/check_date?return_response',{'entity_id':e,'check_date':date})['service_response'])
+          PY
