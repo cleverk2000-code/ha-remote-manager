@@ -1,0 +1,321 @@
+name: y700-install-manager-102-voice-2789
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/y700-install-manager-102-voice-2789.yml']
+  workflow_dispatch: {}
+permissions:
+  actions: read
+concurrency:
+  group: y700-device-test
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: python -m pip install --quiet websocket-client==1.8.0
+      - name: Verify exact releases and shared certificate before connecting
+        run: |
+          set -eu
+          base=https://github.com/cleverk2000-code/y700-voice-ha-apk/releases/download/google-v2.7.89
+          B=$(ls -d "$ANDROID_HOME"/build-tools/*|sort -V|tail -1)
+          check_apk(){
+            curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' "$base/$1" -o "$1"
+            echo "$2  $1"|sha256sum -c
+            "$B/apksigner" verify --print-certs "$1" |grep -F "certificate SHA-256 digest: 5a65d5e44d55932b3ac6b7827c9546dd71abe47ca090b10a8a3a468ec5a1bcda"
+            "$B/aapt" dump badging "$1"|grep -F "package: name='$3' versionCode='$4' versionName='$5'"
+          }
+          check_apk Y700-Manager-1.0.2.apk f367f789e648dae863bb9cff3c00b84d9433b31aa1de2f113cba842069d5b28c local.y700.manager 3 1.0.2
+          check_apk Y700-GoogleVoice-2.7.89.apk b74ab2dc629414deeace11600a6fc253e933ce41469c43dcfb75a4239ad74441 local.y700.googlevoice 135 2.7.89
+      - env:
+          HA_LAN_CONFIG: ${{ secrets.HA_LAN_CONFIG }}
+          HA_URL: ${{ secrets.HA_URL }}
+          HA_TOKEN: ${{ secrets.HA_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json,os,re,urllib.request,urllib.error,time,websocket
+          from urllib.parse import urlsplit
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+
+          def main():
+              import datetime,shlex,base64,ipaddress,hashlib
+              ev=json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+              if "head_commit" in ev and ev["head_commit"]:
+                  now=datetime.datetime.now(datetime.timezone.utc)
+                  stamp=ev["head_commit"]["timestamp"]
+                  assert abs((now-datetime.datetime.fromisoformat(stamp)).total_seconds())<3600
+              uri=urlsplit(os.environ["HA_URL"].strip())
+              token=os.environ["HA_TOKEN"].strip()
+              assert token and uri.scheme=="https" and uri.hostname and not (uri.username or uri.password or uri.query or uri.fragment) and uri.path in ("","/"), "Invalid HA origin"
+              origin="https://"+uri.netloc
+              wsorigin="wss://"+uri.netloc
+              sock=websocket.create_connection(wsorigin+"/api/websocket",timeout=20,redirect_limit=0)
+              term=None
+              try:
+                  assert json.loads(sock.recv()).get("type")=="auth_required"
+                  sock.send(json.dumps({"type":"auth","access_token":token}))
+                  assert json.loads(sock.recv()).get("type")=="auth_ok","HA authentication denied"
+                  serial=0
+                  def call(typ,**params):
+                      nonlocal serial
+                      serial+=1
+                      sock.send(json.dumps({"id":serial,"type":typ,**params}))
+                      answer=json.loads(sock.recv())
+                      if answer.get("id")!=serial or not answer.get("success"):
+                          raise RuntimeError("HA request failed: "+str(answer.get("error",{}).get("code","unexpected_response")))
+                      return answer["result"]
+                  def supervisor(endpoint,method="get",timeout=30):
+                      sock.settimeout(timeout+15)
+                      result=call("supervisor/api",endpoint=endpoint,method=method,timeout=timeout)
+                      return result.get("data",result)
+                  op=urllib.request.build_opener(NoRedirect())
+                  def connect_ingress(slug,info):
+                      path=info.get("ingress_entry","").rstrip("/")+"/"
+                      assert re.fullmatch(r"/api/hassio_ingress/[A-Za-z0-9_-]+/",path),"Unexpected ingress path"
+                      try: sess=call("hassio/ingress/session",slug=slug)["session"]
+                      except RuntimeError: sess=supervisor("/ingress/session","post",30)["session"]
+                      assert re.fullmatch(r"[A-Za-z0-9_.~-]+",sess)
+                      return path,"ingress_session="+sess
+                  def admin(path,cookie,suffix,payload=None,csrf=None):
+                      headers={"Cookie":cookie}
+                      if payload is not None:
+                          headers.update({"Content-Type":"application/json","X-PhotoFrame-Request":csrf})
+                      req=urllib.request.Request(origin+path+suffix,data=payload,headers=headers)
+                      for attempt in range(2):
+                          try:
+                              with op.open(req,timeout=50 if payload is not None else 13) as response:
+                                  assert response.status==200
+                                  return response.read(1500000)
+                          except urllib.error.URLError:
+                              if payload is not None or attempt:raise
+                              time.sleep(1)
+
+                  mgrslug="53652749_y700_manager"
+                  m_info=supervisor("/addons/"+mgrslug+"/info")
+                  assert m_info.get("state")=="started"
+                  m_path,m_cookie=connect_ingress(mgrslug,m_info)
+                  def manager_status():
+                      request=urllib.request.Request(origin+m_path+"command",data=json.dumps({"op":"status"}).encode(),headers={"Cookie":m_cookie,"Content-Type":"application/json","X-Y700":"1"})
+                      for attempt in range(6):
+                          try:
+                              with op.open(request,timeout=20) as res: return json.load(res)
+                          except (urllib.error.URLError,TimeoutError,ConnectionError):
+                              if attempt==5:raise
+                              time.sleep(5)
+                  before=manager_status()
+                  assert before.get("version") in ("2.7.83","2.7.84","2.7.85","2.7.86","2.7.87","2.7.88","2.7.89") and before.get("micSaved")=="beamform"
+                  print("BEFORE_INSTALL",before.get("version"),"manager",before.get("manager"),"mode",before.get("installMode"),"secure",before.get("secureSettings"),"owner",before.get("deviceOwner"),"installerMatch",before.get("installerMatches"),bool(before.get("paused")),bool(before.get("voice")),bool(before.get("motion")),bool(before.get("frame")),flush=True)
+                  assert before.get("voice") and not before.get("paused") and before.get("manager") in ("1.0.1","1.0.2")
+                  KEYS=("pitch","wakeWanted","gain","sensitivity","rate","speaker","engine","fade","micSaved","microphone","overlay","boxConfigured")
+                  print("ORIGINAL_SETTINGS_VERIFIED",flush=True)
+
+                  # Check if Atlas ADB mDNS is reachable first.
+                  expected=json.loads(os.environ["HA_LAN_CONFIG"])["Y700_SERIAL"]
+                  assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}",expected)
+                  adb_data=None
+                  req=urllib.request.Request(origin+"/api/services/y700adb/status?return_response",data=b"{}",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
+                  for attempt in range(2):
+                      try:
+                          with op.open(req,timeout=20) as resp:
+                              d=json.load(resp)["service_response"]
+                          if d.get("hardware_serial")==expected and d.get("model")=="TB320FC" and re.fullmatch(r"[a-zA-Z0-9_.:-]+",d.get("serial","")):
+                              adb_data=d
+                              break
+                      except Exception as ex:
+                          print("ADB_CHECK_ATTEMPT",attempt,type(ex).__name__,getattr(ex,"code",None),flush=True)
+                          time.sleep(3)
+
+                  if adb_data is not None:
+                      print("INSTALL_PATH ATLAS_ADB_DIRECT",flush=True)
+                      adb_serial=adb_data["serial"]
+                      atlas=supervisor("/addons/e22a62a5_adb_server/info")
+                      assert atlas.get("state")=="started"
+                      host=atlas.get("ip_address")
+                      try:host=str(ipaddress.IPv4Address(host))
+                      except (ValueError,TypeError):host="e22a62a5-adb-server"
+                      info=supervisor("/addons/core_ssh/info")
+                      assert info.get("state")=="started" and info.get("ingress")
+                      path,cookie=connect_ingress("core_ssh",info)
+                      assert b"ttyd" in admin(path,cookie,"").lower()
+                      auth=json.loads(admin(path,cookie,"token")).get("token","")
+                      term=websocket.create_connection(wsorigin+path+"ws",timeout=20,redirect_limit=0,cookie=cookie,origin=origin,subprotocols=["tty"])
+                      term.send_binary(json.dumps({"AuthToken":auth,"columns":180,"rows":24}).encode())
+                      tag="YVT"+os.environ["GITHUB_RUN_ID"]+"X"
+                      count=0
+                      def run(line,timeout=30):
+                          nonlocal count
+                          count+=1
+                          suffix=str(count)+"END"
+                          needle=(tag+suffix).encode()
+                          command=line+"; printf '\\n%s%s\\n' "+tag+" "+suffix
+                          assert len(command)<=900 and "\r" not in command and "\n" not in command
+                          term.send_binary(b"0"+command.encode("ascii")+b"\r")
+                          end=time.monotonic()+timeout;buf=b""
+                          while time.monotonic()<end:
+                              term.settimeout(max(.3,end-time.monotonic()))
+                              raw=term.recv()
+                              if isinstance(raw,str): raw=raw.encode()
+                              if raw[:1]!=b"0":continue
+                              buf=(buf+raw[1:])[-160000:]
+                              if needle in buf:
+                                  buf=buf[:buf.rindex(needle)]
+                                  return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]",b"",buf).decode("utf-8","replace").replace("\r","")
+                          raise RuntimeError("Terminal result timed out")
+                      assert "BASHOK" in run("test -x /bin/bash && printf '\\n%s%s\\n' BASH OK")
+                      src=(
+                          "#!/bin/sh\nset -eu\n"
+                          "serial=\"$1\"; host=\"$2\"; expect=\"$3\"; voice_sha=\"$4\"; mgr_sha=\"$5\"\n"
+                          "app=local.y700.googlevoice\nmgr=local.y700.manager\n"
+                          "sh_y(){\n"
+                          " bash -c '\n"
+                          "   set -e\n"
+                          "   exec 3<>\"/dev/tcp/$1/5037\"\n"
+                          "   send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n"
+                          "   send \"host:transport:$2\"; send \"shell:$3\"; timeout 105 cat <&3\n"
+                          " ' _ \"$host\" \"$serial\" \"$*\"\n"
+                          "}\n"
+                          "test \"$(sh_y getprop ro.serialno|tr -d '\\r\\n')\" = \"$expect\"\n"
+                          "test \"$(sh_y getprop ro.product.model|tr -d '\\r\\n')\" = TB320FC\n"
+                          "hash_pkg(){\n"
+                          " path=$(sh_y pm path \"$1\"|head -1|tr -d '\\r\\n'|cut -d: -f2)\n"
+                          " case \"$path\" in /data/app/*/base.apk) sh_y sha256sum \"$path\"|cut -d' ' -f1;; *) return 1;; esac\n"
+                          "}\n"
+                          "none_value(){ case \"$1\" in ''|null|'[]') return 0;; *) return 1;;esac; }\n"
+                          "role_none(){\n"
+                          " holder=$(sh_y \"cmd role get-role-holders --user 0 android.app.role.ASSISTANT\"|tr -d '\\r\\n')\n"
+                          " assistant=$(sh_y \"settings --user 0 get secure assistant\"|tr -d '\\r\\n')\n"
+                          " interaction=$(sh_y \"settings --user 0 get secure voice_interaction_service\"|tr -d '\\r\\n')\n"
+                          " none_value \"$holder\" && none_value \"$assistant\" && none_value \"$interaction\"\n"
+                          "}\n"
+                          "version_of(){ sh_y \"dumpsys package $1 | grep versionName=\"|head -1|tr -d '[:space:]'|sed -n 's/.*versionName=\\([0-9][0-9.]*\\).*/\\1/p'; }\n"
+                          "install_apk(){\n"
+                          " file=\"$1\"; expected_sha=\"$2\"; target_pkg=\"$3\"; expected_ver=\"$4\"; installer_arg=\"$5\"\n"
+                          " test \"$(sha256sum \"$file\"|awk '{print $1}')\" = \"$expected_sha\" || return 2\n"
+                          " actual=$(timeout 120 bash -c '\n"
+                          "   set -e\n"
+                          "   exec 3<>\"/dev/tcp/$1/5037\"\n"
+                          "   send(){ LC_ALL=C printf \"%04x%s\" \"${#1}\" \"$1\" >&3; IFS= read -r -N 4 -t 10 result <&3; test \"$result\" = OKAY; }\n"
+                          "   send \"host:transport:$2\"\n"
+                          "   send \"exec:cmd package install -r $4 -S $(wc -c < \"$3\" | tr -d \" \")\"\n"
+                          "   cat \"$3\" >&3\n"
+                          "   timeout 95 cat <&3\n"
+                          " ' _ \"$host\" \"$serial\" \"$file\" \"$installer_arg\") || return 2\n"
+                          " printf '%s' \"$actual\"|grep -q Success || return 2\n"
+                          " for i in 1 2 3 4 5;do\n"
+                          "   if [ \"$(version_of \"$target_pkg\")\" = \"$expected_ver\" ];then return 0;fi\n"
+                          "   sleep 2\n"
+                          " done\n"
+                          " return 2\n"
+                          "}\n"
+                          "test \"$(sh_y am get-current-user|tr -d '[:space:]')\" = 0\n"
+                          "role_none\n"
+                          "td=\"$(dirname \"$0\")\"\n"
+                          "base='https://github.com/cleverk2000-code/y700-voice-ha-apk/releases/download/google-v2.7.89'\n"
+                          "curl -fLsS --max-time 90 --proto '=https' --proto-redir '=https' \"$base/Y700-Manager-1.0.2.apk\" -o \"$td/manager.apk\"\n"
+                          "test \"$(sha256sum \"$td/manager.apk\"|awk '{print $1}')\" = \"$mgr_sha\"\n"
+                          "curl -fLsS --max-time 130 --proto '=https' --proto-redir '=https' \"$base/Y700-GoogleVoice-2.7.89.apk\" -o \"$td/voice.apk\"\n"
+                          "test \"$(sha256sum \"$td/voice.apk\"|awk '{print $1}')\" = \"$voice_sha\"\n"
+                          "echo YM_APKS_STAGED\n"
+                          "awake=0\n"
+                          "sh_y dumpsys power | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON' && awake=1 || true\n"
+                          "FOTOO_COMPONENT=local.y700.googlevoice/local.y700.sensevoice.FotooDateService\n"
+                          "_fotoo_identity() { [ \"$(sh_y getprop ro.serialno | tr -d '\\r\\n')\" = \"$expect\" ] && [ \"$(sh_y getprop ro.product.model | tr -d '\\r\\n')\" = TB320FC ] && [ \"$(sh_y am get-current-user | tr -d '\\r\\n')\" = 0 ]; }\n"
+                          "_fotoo_services() { sh_y \"settings --user 0 get secure enabled_accessibility_services\" | tr -d '\\r\\n'; }\n"
+                          "_fotoo_global() { sh_y \"settings --user 0 get secure accessibility_enabled\" | tr -d '\\r\\n'; }\n"
+                          "_fotoo_before=$(_fotoo_services); _fotoo_was_enabled=0\n"
+                          "case \":$_fotoo_before:\" in *\":$FOTOO_COMPONENT:\"*) _fotoo_was_enabled=1;; esac\n"
+                          "_fotoo_before_global=$(_fotoo_global)\n"
+                          "fotoo_guard_restore(){\n"
+                          " _fotoo_identity || return 1\n"
+                          " [ \"$_fotoo_was_enabled\" = 1 ] || return 0\n"
+                          " _cur=$(_fotoo_services)\n"
+                          " case \"$_cur\" in null|'') _list=\"\";; *) _list=$_cur;; esac\n"
+                          " case \":$_list:\" in *\":$FOTOO_COMPONENT:\"*) ;; *) sh_y \"settings --user 0 put secure enabled_accessibility_services '${_list:+$_list:}$FOTOO_COMPONENT'\" >/dev/null || return 1;; esac\n"
+                          " [ \"$_fotoo_before_global\" = 1 ] && [ \"$(_fotoo_global)\" != 1 ] && sh_y \"settings --user 0 put secure accessibility_enabled 1\" >/dev/null || true\n"
+                          " c=0; while [ \"$c\" -lt 10 ]; do\n"
+                          "   if sh_y \"dumpsys accessibility\" | grep -q FotooDateService && sh_y \"dumpsys activity services $app\" | grep -q FotooDateService; then echo FOTOO_ACCESSIBILITY_RESTORED_AND_ACTIVE; return 0; fi\n"
+                          "   c=$((c+1)); sleep 1\n"
+                          " done; return 1\n"
+                          "}\n"
+                          "restore(){ trap - EXIT INT TERM; fotoo_guard_restore || echo YM_ACCESS_CHECK_FAILED; sh_y am start -W -n \"$app/local.y700.sensevoice.MainActivity\" >/dev/null || true; sleep 5; [ \"$awake\" = 0 ] && sh_y input keyevent KEYCODE_SLEEP >/dev/null || true; }\n"
+                          "trap restore EXIT INT TERM\n"
+                          "sh_y input keyevent KEYCODE_WAKEUP >/dev/null\n"
+                          "install_apk \"$td/manager.apk\" \"$mgr_sha\" \"$mgr\" 1.0.2 \"\"\n"
+                          "test \"$(hash_pkg \"$mgr\")\" = \"$mgr_sha\"\n"
+                          "echo YM_MANAGER_VERIFIED\n"
+                          "sh_y \"pm grant $mgr android.permission.WRITE_SECURE_SETTINGS\" >/dev/null\n"
+                          "sh_y \"dumpsys package $mgr | grep -F WRITE_SECURE_SETTINGS\" | grep -q 'granted=true' && echo YM_SECURE_SETTINGS_GRANTED\n"
+                          "if install_apk \"$td/voice.apk\" \"$voice_sha\" \"$app\" 2.7.89 \"-i $mgr\"; then\n"
+                          "  echo YM_VOICE_INSTALLER_OWNER_SET\n"
+                          "else\n"
+                          "  install_apk \"$td/voice.apk\" \"$voice_sha\" \"$app\" 2.7.89 \"\"\n"
+                          "fi\n"
+                          "test \"$(hash_pkg \"$app\")\" = \"$voice_sha\"\n"
+                          "echo YM_VOICE_VERIFIED\n"
+                          "sh_y am start -W -n \"$app/local.y700.sensevoice.MainActivity\" | grep -q 'Status: ok'\n"
+                          "sleep 5\n"
+                          "fotoo_guard_restore\n"
+                          "trap - EXIT INT TERM\n"
+                          "if [ \"$awake\" = 0 ];then sh_y input keyevent KEYCODE_SLEEP >/dev/null; sleep 3; fi\n"
+                          "role_none\n"
+                          "echo YM_ASSISTANT_UNCHANGED\n"
+                      ).encode()
+                      enc=base64.b64encode(src).decode()
+                      assert "FILEREADY" in run("umask 077; td=$(mktemp -d /tmp/yv-core.XXXXXXXX) && printf '\\n%s%s\\n' FILE READY")
+                      try:
+                          for offset in range(0,len(enc),560):
+                              assert "CHUNKOK" in run("printf '%s' '"+enc[offset:offset+560]+"' >> \"$td/script.b64\" && printf '\\n%s%s\\n' CHUNK OK")
+                          assert "STAGEOK" in run("base64 -d \"$td/script.b64\" > \"$td/run.sh\" && (printf '%s  %s\\n' '"+hashlib.sha256(src).hexdigest()+"' \"$td/run.sh\" | sha256sum -c >/dev/null) && printf '\\n%s%s\\n' STAGE OK")
+                          args=" ".join(shlex.quote(v) for v in (
+                              adb_serial,host,expected,
+                              "b74ab2dc629414deeace11600a6fc253e933ce41469c43dcfb75a4239ad74441",
+                              "f367f789e648dae863bb9cff3c00b84d9433b31aa1de2f113cba842069d5b28c"
+                          ))
+                          output=run("/bin/sh \"$td/run.sh\" "+args+"; code=$?; printf '\\n%s%s %s\\n' SCRIPT EXIT \"$code\"",360)
+                          for line in output.splitlines():
+                              ln=line.strip()
+                              if re.fullmatch(r"(?:(?:KO|YM|FOTOO)_[A-Za-z0-9_=]+|SCRIPTEXIT)(?: [0-9]+)?",ln):
+                                  print(ln,flush=True)
+                          assert "SCRIPTEXIT 0" in output
+                      finally:
+                          try:run("rm -rf \"$td\"")
+                          except Exception:pass
+                      for _ in range(8):
+                          t=manager_status()
+                          if t.get("version")=="2.7.89" and t.get("manager")=="1.0.2" and t.get('voice') and t.get('frame') and t.get('motion'):break
+                          time.sleep(5)
+                      assert t.get("version")=="2.7.89" and t.get("manager")=="1.0.2" and all(t.get(k)==before.get(k) for k in KEYS)
+                      print("INSTALLED_VERSION",t.get("version"),"MANAGER",t.get("manager"),"MODE",t.get("installMode"),"SECURE",t.get("secureSettings"),"INSTALLER_MATCH",t.get("installerMatches"),"OWNER",t.get("deviceOwner"),"FOTOO_ACCESS",t.get("fotooAccessibility"),"ORIGINAL_SETTINGS_MATCH",flush=True)
+                      time.sleep(14)
+                      u=manager_status()
+                      print("STEREO_CHECK",u.get("micSaved"),u.get("micPath"),u.get("micFrames"),u.get("micPairDifferent"),flush=True)
+                      assert u["micPath"]==t["micPath"]=="beamform" and u["micPairDifferent"] and u["micFrames"]>t["micFrames"]+500
+                  else:
+                      print("INSTALL_PATH MANAGER_UPDATE_ADB_OFFLINE",flush=True)
+                      update=urllib.request.Request(origin+m_path+"command",data=json.dumps({"op":"update","version":"2.7.89"}).encode(),headers={"Cookie":m_cookie,"Content-Type":"application/json","X-Y700":"1"})
+                      with op.open(update,timeout=25) as result:result.read()
+                      state="idle"
+                      after=before
+                      for _ in range(45):
+                          time.sleep(4)
+                          after=manager_status()
+                          state=after.get("update")
+                          print("MANAGER_UPDATE",state if state in ("idle","ready","rejected","downloading","installing") else "other","ver",after.get("version"),"res",after.get("installResult"),flush=True)
+                          if state in ("ready","rejected") or (state=="idle" and after.get("version")=="2.7.89"):break
+                      print("ACTIVE_VERSION",after.get("version"),"MANAGER",after.get("manager"),"INSTALL_RESULT",after.get("installResult"),"FOTOO_RESTORE",after.get("fotooRestore"),"FOTOO_ACCESS",after.get("fotooAccessibility"),"TARGET 2.7.89",flush=True)
+                      assert (state=="ready" or (state=="idle" and after.get("version")=="2.7.89")) and all(after.get(k)==before.get(k) for k in KEYS)
+                      if after.get("version")=="2.7.89":
+                          print("VERIFIED_2789_INSTALLED_BY_MANAGER_SILENT",flush=True)
+                      else:
+                          print("VERIFIED_2789_STAGED_ADB_OFFLINE",flush=True)
+              finally:
+                  if term:term.close()
+                  sock.close()
+          try:main()
+          except Exception as exc:
+              print("FAILED",type(exc).__name__,"http_status",getattr(exc,"code",None),"line",__import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
+              raise SystemExit(1)
+          PY
